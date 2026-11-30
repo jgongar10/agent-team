@@ -4,7 +4,7 @@ This repository implements `agent-team`, a zero-dependency Python 3.11+ multi-ag
 
 ## Architecture Overview
 - `src/agent_team/models.py` — Pure dataclasses for configuration, DAG tasks, attempts, reviews, and run state.
-- `src/agent_team/config.py` — `team.toml` loader + built-in CLI (`claude`, `codex`, `gemini`, `opencode`, `aider`) and HTTP (`openai`, `openrouter`, `ollama`, `gemini`, `anthropic`) presets.
+- `src/agent_team/config.py` — `team.toml` loader (repo + global `~/.config/agent-team/team.toml`) + built-in CLI (`antigravity`, `claude`, `codex`, `opencode`, `aider`) and HTTP (`openai`, `openrouter`, `ollama`, `gemini`, `anthropic`) presets.
 - `src/agent_team/adapters/` — Pluggable execution adapters (`cli.py`, `http.py`, `mock.py`).
 - `src/agent_team/git_ops.py` — Isolated `git worktree` management, commits, integration merges, and `gh pr create`.
 - `src/agent_team/verifier.py` — Objective verification runner executing project shell checks with timeouts.

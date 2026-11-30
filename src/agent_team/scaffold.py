@@ -111,17 +111,21 @@ def run_doctor(target_dir: Path, config_override: str | Path | None = None) -> t
         lines.append("[WARN] gh CLI not installed (needed only for --open-pr)")
 
     # 2. Git repo check
+    repo_root: Path | None = None
     try:
         repo_root = git_ops.resolve_repo_root(target_dir.resolve())
         head_sha = git_ops.resolve_commit_sha(repo_root, "HEAD")
         lines.append(f"[OK]   Git repository: {repo_root} (HEAD {head_sha[:8]})")
     except git_ops.GitError as exc:
-        lines.append(f"[FAIL] Not a valid git repo with commits: {exc}")
-        return False, lines
+        if config_override is not None:
+            lines.append(f"[WARN] Current directory is not a git repo (run inside a git project to execute tasks)")
+        else:
+            lines.append(f"[FAIL] Not a valid git repo with commits: {exc}")
+            healthy = False
 
     # 3. Config + agent readiness
     try:
-        cfg_path = find_config_path(repo_root, config_override)
+        cfg_path = find_config_path(repo_root or target_dir.resolve(), config_override)
         cfg = load_config(cfg_path)
         lines.append(f"[OK]   Config loaded: {cfg_path} (preset='{cfg.preset}')")
     except ConfigError as exc:

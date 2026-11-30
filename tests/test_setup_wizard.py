@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -194,6 +195,52 @@ class SetupWizardTests(unittest.TestCase):
             self.assertEqual(loaded.agents["custom_cli"].input_mode, "file")
             self.assertEqual(loaded.agents["custom_anth"].api_style, "anthropic")
             self.assertEqual(loaded.verify_cmds, ['python3 -c "print(1)"'])
+
+    def test_global_mode_saves_to_xdg_config_with_antigravity(self) -> None:
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                xdg = Path(tmp) / "xdg"
+                os.environ["XDG_CONFIG_HOME"] = str(xdg)
+                answers = iter(
+                    [
+                        # Paso 2: policies (accept defaults)
+                        "1", "", "", "", "", "", "", "", "",
+                        # Paso 3: agent 1 -> cli antigravity
+                        "1", "antigravity", "", "600", "agy_lead",
+                        # add agent 2 -> cli opencode
+                        "2", "1", "opencode", "", "600", "opencode_worker",
+                        # continue
+                        "1",
+                        # Paso 4: roles + tournament
+                        "agy_lead", "agy_lead", "opencode_worker", "agy_lead", "agy_lead", "agy_lead", "1,2",
+                        # Paso 5: verify (none + default timeout)
+                        "", "",
+                        # Paso 6: save
+                        "1",
+                        # Paso 8: doctor
+                        "s",
+                    ]
+                )
+                io = WizardIO(input_fn=lambda _: next(answers), output_fn=lambda _: None, use_color=False)
+                code = run_setup_wizard(Path(tmp), global_mode=True, io=io)
+                self.assertEqual(code, 0)
+
+                global_cfg = xdg / "agent-team" / "team.toml"
+                self.assertTrue(global_cfg.is_file())
+                # Must not pollute target dir with AGENTS.md or .github
+                self.assertFalse((Path(tmp) / "AGENTS.md").exists())
+                self.assertFalse((Path(tmp) / ".github").exists())
+
+                loaded = load_config(global_cfg)
+                self.assertEqual(loaded.agents["agy_lead"].preset, "antigravity")
+                self.assertEqual(loaded.agents["agy_lead"].command[0], "agy")
+                self.assertEqual(loaded.roles["worker"], "opencode_worker")
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
 
     def test_detect_verify_suggestions_for_node_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

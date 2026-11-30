@@ -92,7 +92,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_setup(args: argparse.Namespace) -> int:
     target = Path(args.path).expanduser().resolve()
-    return run_setup_wizard(target)
+    return run_setup_wizard(target, global_mode=args.global_mode)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -209,6 +209,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Interactive step-by-step menu to configure your entire agent team",
     )
     p_setup.add_argument("path", nargs="?", default=".", help="Target repository directory")
+    p_setup.add_argument(
+        "-g",
+        "--global",
+        dest="global_mode",
+        action="store_true",
+        help="Save as global user profile (~/.config/agent-team/team.toml)",
+    )
     p_setup.set_defaults(func=_cmd_setup)
 
     p_run = sub.add_parser("run", help="Start a new multi-agent run")

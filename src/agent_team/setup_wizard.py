@@ -17,6 +17,7 @@ from agent_team.config import (
     HTTP_PRESETS,
     VALID_PRESETS,
     build_mock_config,
+    global_config_path,
     load_config,
 )
 from agent_team.presets import Orchestrator
@@ -63,6 +64,7 @@ class WizardState:
     """Complete interactive setup state prior to generating team.toml."""
 
     repo_root: Path
+    global_mode: bool = False
     with_agents_md: bool = True
     with_workflow: bool = True
     force_overwrite: bool = True
@@ -409,7 +411,7 @@ def _prompt_add_agent(io: WizardIO, env_info: dict[str, object], existing_names:
     adapter = io.ask_choice(
         "Tipo de adaptador para este agente",
         [
-            ("cli", "CLI local (Claude Code, Codex, Gemini CLI, OpenCode, Aider o comando custom)"),
+            ("cli", "CLI local (Antigravity/agy, Claude Code, Codex, OpenCode, Aider o custom)"),
             ("http", "API HTTP directa (OpenAI, OpenRouter, Anthropic, Gemini API, Ollama o custom)"),
             ("mock", "Mock local (simulador sin gastar tokens, útil para pruebas)"),
         ],
@@ -710,12 +712,17 @@ def _configure_policies_section(io: WizardIO, state: WizardState) -> None:
 def _print_summary(io: WizardIO, state: WizardState, rendered_toml: str) -> None:
     io.println("")
     io.println(io.bold("Resumen de configuración:"))
-    io.println(f"  Repositorio:  {state.repo_root}")
+    if state.global_mode:
+        io.println(f"  Destino:      Perfil global ({global_config_path()})")
+    else:
+        io.println(f"  Repositorio:  {state.repo_root}")
     io.println(f"  Preset:       {state.preset} (paralelo={state.max_parallel}, intentos={state.max_attempts}, escalar tras={state.escalate_after})")
     io.println(f"  Verificación: {', '.join(state.verify_cmds) if state.verify_cmds else '(ningún comando)'}")
-    io.println(f"  AGENTS.md:    {'sí' if state.with_agents_md else 'no'}  |  GitHub Action: {'sí' if state.with_workflow else 'no'}")
+    if not state.global_mode:
+        io.println(f"  AGENTS.md:    {'sí' if state.with_agents_md else 'no'}  |  GitHub Action: {'sí' if state.with_workflow else 'no'}")
     io.println("")
-    io.println(io.bold("Vista previa de `.agent-team/team.toml`:"))
+    target_label = str(global_config_path()) if state.global_mode else ".agent-team/team.toml"
+    io.println(io.bold(f"Vista previa de `{target_label}`:"))
     io.println(io.dim("-" * 68))
     for line in rendered_toml.rstrip("\n").splitlines():
         io.println(f"  {line}")
@@ -725,6 +732,7 @@ def _print_summary(io: WizardIO, state: WizardState, rendered_toml: str) -> None
 def run_setup_wizard(
     initial_path: Path | None = None,
     *,
+    global_mode: bool = False,
     io: WizardIO | None = None,
 ) -> int:
     """Run the interactive step-by-step configuration menu and write validated files."""
@@ -737,42 +745,76 @@ def run_setup_wizard(
             "Te iré preguntando cada opción paso a paso hasta dejar tu equipo listo.",
         )
 
-        # Paso 1: Repositorio y archivos plantilla
-        io.step_header(1, total_steps, "Repositorio destino y archivos base")
+        # Paso 1: Destino (perfil global o repositorio Git) y archivos plantilla
+        io.step_header(1, total_steps, "Destino y archivos base")
         start_dir = (initial_path or Path.cwd()).expanduser().resolve()
+        home_dir = Path.home().resolve()
+        is_git_here = True
         try:
             detected_root = git_ops.resolve_repo_root(start_dir)
         except git_ops.GitError:
             detected_root = start_dir
+            is_git_here = False
 
-        raw_path = io.ask_text("Directorio del repositorio destino", default=str(detected_root))
-        target_dir = Path(raw_path).expanduser().resolve()
-        if not target_dir.exists():
-            if io.ask_bool(f"El directorio {target_dir} no existe. ¿Crearlo?", default=True):
-                target_dir.mkdir(parents=True, exist_ok=True)
-            else:
-                io.println(io.yellow("Cancelado."))
-                return 1
+        if not global_mode and not is_git_here and start_dir == home_dir:
+            io.println(
+                io.yellow(
+                    "  ! Estás en tu carpeta personal ($HOME), que no es un repositorio Git.\n"
+                    "    No conviene crear AGENTS.md ni .github/ sueltos en $HOME."
+                )
+            )
+            scope = io.ask_choice(
+                "¿Dónde quieres guardar la configuración?",
+                [
+                    ("global", f"Perfil global reutilizable ({global_config_path()}) — válido para todos tus repos"),
+                    ("project", "Elegir la ruta de un repositorio Git concreto (ej. ~/Projects/mi-repo)"),
+                ],
+                default_index=1,
+            )
+            if scope == "global":
+                global_mode = True
 
-        try:
-            repo_root = git_ops.resolve_repo_root(target_dir)
-            io.println(io.green(f"  ✓ Repositorio Git detectado: {repo_root}"))
-        except git_ops.GitError:
-            repo_root = target_dir
-            io.println(io.yellow("  ! Aviso: este directorio aún no es un repo Git (recuerda ejecutar `git init`)."))
+        if global_mode:
+            cfg_target = global_config_path()
+            repo_root = cfg_target.parent
+            io.println(io.green(f"  ✓ Modo perfil global: {cfg_target}"))
+            if cfg_target.is_file():
+                if not io.ask_bool(
+                    f"Ya existe {cfg_target}. ¿Sobrescribirlo con la nueva configuración?",
+                    default=True,
+                ):
+                    io.println(io.yellow("Configuración cancelada sin cambios."))
+                    return 0
+            with_agents_md = False
+            with_workflow = False
+        else:
+            raw_path = io.ask_text("Directorio del repositorio destino", default=str(detected_root))
+            target_dir = Path(raw_path).expanduser().resolve()
+            if not target_dir.exists():
+                if io.ask_bool(f"El directorio {target_dir} no existe. ¿Crearlo?", default=True):
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                else:
+                    io.println(io.yellow("Cancelado."))
+                    return 1
 
-        existing_cfg = repo_root / ".agent-team" / "team.toml"
-        force_overwrite = True
-        if existing_cfg.is_file():
-            if not io.ask_bool(
-                f"Ya existe {existing_cfg}. ¿Sobrescribirlo con la nueva configuración?",
-                default=True,
-            ):
-                io.println(io.yellow("Configuración cancelada sin cambios."))
-                return 0
+            try:
+                repo_root = git_ops.resolve_repo_root(target_dir)
+                io.println(io.green(f"  ✓ Repositorio Git detectado: {repo_root}"))
+            except git_ops.GitError:
+                repo_root = target_dir
+                io.println(io.yellow("  ! Aviso: este directorio aún no es un repo Git (recuerda ejecutar `git init`)."))
 
-        with_agents_md = io.ask_bool("¿Crear/mantener plantilla AGENTS.md en el repositorio?", default=True)
-        with_workflow = io.ask_bool("¿Instalar workflow de GitHub Actions (.github/workflows/agent-team.yml)?", default=True)
+            existing_cfg = repo_root / ".agent-team" / "team.toml"
+            if existing_cfg.is_file():
+                if not io.ask_bool(
+                    f"Ya existe {existing_cfg}. ¿Sobrescribirlo con la nueva configuración?",
+                    default=True,
+                ):
+                    io.println(io.yellow("Configuración cancelada sin cambios."))
+                    return 0
+
+            with_agents_md = io.ask_bool("¿Crear/mantener plantilla AGENTS.md en el repositorio?", default=True)
+            with_workflow = io.ask_bool("¿Instalar workflow de GitHub Actions (.github/workflows/agent-team.yml)?", default=True)
 
         # Detección silenciosa del entorno
         env_info = detect_environment(repo_root)
@@ -787,9 +829,10 @@ def run_setup_wizard(
 
         state = WizardState(
             repo_root=repo_root,
+            global_mode=global_mode,
             with_agents_md=with_agents_md,
             with_workflow=with_workflow,
-            force_overwrite=force_overwrite,
+            force_overwrite=True,
         )
 
         # Paso 2: Topología y políticas
@@ -852,16 +895,22 @@ def run_setup_wizard(
 
         # Paso 7: Escribir archivos y validar con load_config()
         io.step_header(7, total_steps, "Guardando y validando configuración")
-        scaffold_results = init_project(
-            state.repo_root,
-            force=False,
-            with_workflow=state.with_workflow,
-            with_agents_md=state.with_agents_md,
-        )
-        cfg_path = state.repo_root / ".agent-team" / "team.toml"
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(rendered_toml, encoding="utf-8")
-        scaffold_results[".agent-team/team.toml"] = "written"
+        if state.global_mode:
+            cfg_path = global_config_path()
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(rendered_toml, encoding="utf-8")
+            scaffold_results = {str(cfg_path): "written"}
+        else:
+            scaffold_results = init_project(
+                state.repo_root,
+                force=False,
+                with_workflow=state.with_workflow,
+                with_agents_md=state.with_agents_md,
+            )
+            cfg_path = state.repo_root / ".agent-team" / "team.toml"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(rendered_toml, encoding="utf-8")
+            scaffold_results[".agent-team/team.toml"] = "written"
 
         # Validate generated file through the real config loader
         loaded = load_config(cfg_path)
@@ -882,11 +931,12 @@ def run_setup_wizard(
                 io.println(f"  {line}")
 
         can_dry_run = False
-        try:
-            git_ops.resolve_commit_sha(state.repo_root, "HEAD")
-            can_dry_run = True
-        except git_ops.GitError:
-            can_dry_run = False
+        if not state.global_mode:
+            try:
+                git_ops.resolve_commit_sha(state.repo_root, "HEAD")
+                can_dry_run = True
+            except git_ops.GitError:
+                can_dry_run = False
 
         if can_dry_run and io.ask_bool(
             "¿Ejecutar un smoke test `--dry-run --cleanup` (sin gastar tokens) para verificar worktrees?",
@@ -902,7 +952,10 @@ def run_setup_wizard(
 
         io.println("")
         io.println(io.bold("¡Todo listo! Ya puedes lanzar tu equipo con:"))
-        io.println(io.cyan(f'  agent-team run "Describe tu objetivo aquí" --repo "{state.repo_root}"'))
+        if state.global_mode:
+            io.println(io.cyan('  cd /ruta/a/tu/proyecto-git && agent-team run "Describe tu objetivo aquí"'))
+        else:
+            io.println(io.cyan(f'  agent-team run "Describe tu objetivo aquí" --repo "{state.repo_root}"'))
         return 0
 
     except (KeyboardInterrupt, EOFError):

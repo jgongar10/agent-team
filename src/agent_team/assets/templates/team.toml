@@ -42,7 +42,7 @@ candidates = ["fast_cli", "frontier_cli"]
 
 # -----------------------------------------------------------------------------
 # Agent definitions — mix local CLIs and direct HTTP APIs freely!
-# Built-in CLI presets:  claude | codex | gemini | opencode | aider
+# Built-in CLI presets:  antigravity (agy) | claude | codex | opencode | aider
 # Built-in HTTP presets: openai | openrouter | ollama | gemini | anthropic
 # -----------------------------------------------------------------------------
 
@@ -70,10 +70,10 @@ timeout_seconds = 180
 # preset = "opencode"
 # model = "openai/gpt-4.1-mini"
 
-# [agents.gemini_cli]
+# [agents.antigravity_cli]
 # adapter = "cli"
-# preset = "gemini"
-# model = "gemini-2.5-pro"
+# preset = "antigravity"
+# model = "gemini-4-neon-xhigh"
 
 # [agents.openrouter_api]
 # adapter = "http"

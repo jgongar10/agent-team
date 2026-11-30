@@ -17,6 +17,19 @@ VALID_INPUT_MODES = ("stdin", "arg", "file")
 # Default CLI command templates for popular headless coding agents.
 # Placeholders supported in command elements: {model}, {prompt_file}, {workdir}, {role}
 CLI_PRESETS: dict[str, dict[str, Any]] = {
+    "antigravity": {
+        "command": [
+            "agy",
+            "--output-format",
+            "text",
+            "--mode",
+            "auto",
+            "--disable-slash-commands",
+            "-p",
+        ],
+        "model_flag": "--model",
+        "input_mode": "arg",
+    },
     "claude": {
         "command": ["claude", "-p", "--output-format", "text"],
         "model_flag": "--model",
@@ -25,11 +38,6 @@ CLI_PRESETS: dict[str, dict[str, Any]] = {
     "codex": {
         "command": ["codex", "exec", "--full-auto", "-"],
         "model_flag": "--model",
-        "input_mode": "stdin",
-    },
-    "gemini": {
-        "command": ["gemini", "-p", ""],
-        "model_flag": "-m",
         "input_mode": "stdin",
     },
     "opencode": {
@@ -42,6 +50,11 @@ CLI_PRESETS: dict[str, dict[str, Any]] = {
         "model_flag": "--model",
         "input_mode": "file",
     },
+}
+
+CLI_PRESET_ALIASES: dict[str, str] = {
+    "agy": "antigravity",
+    "gemini": "antigravity",
 }
 
 # Default HTTP API presets (OpenAI-compatible + native Anthropic).
@@ -113,6 +126,7 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
 
     if adapter == "cli":
         if preset:
+            preset = CLI_PRESET_ALIASES.get(preset, preset)
             if preset not in CLI_PRESETS:
                 raise ConfigError(
                     f"Agent '{name}' references unknown CLI preset '{preset}'. "
@@ -188,8 +202,15 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
     )
 
 
+def global_config_path() -> Path:
+    """Return the user-wide default config path (~/.config/agent-team/team.toml)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return (base / "agent-team" / "team.toml").resolve()
+
+
 def find_config_path(repo_root: Path, explicit: str | Path | None = None) -> Path:
-    """Resolve team.toml path from explicit argument or standard project locations."""
+    """Resolve team.toml from explicit path, project repo, or global user profile."""
     if explicit is not None:
         path = Path(explicit).expanduser().resolve()
         if not path.is_file():
@@ -199,12 +220,13 @@ def find_config_path(repo_root: Path, explicit: str | Path | None = None) -> Pat
     candidates = [
         repo_root / ".agent-team" / "team.toml",
         repo_root / "team.toml",
+        global_config_path(),
     ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
     raise ConfigError(
-        "No team.toml found. Run `agent-team init` in your repository or pass `--config <path>`."
+        "No team.toml found. Run `agent-team setup` in your repository (or globally) or pass `--config <path>`."
     )
 
 

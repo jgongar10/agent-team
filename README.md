@@ -13,7 +13,7 @@ Combina lo mejor de *"Workflow as Code"* y el aislamiento real con **`git worktr
   2. **`pipeline`**: flujo secuencial determinista `spec -> implement -> verify -> review` con bucle acotado de corrección y escalado.
   3. **`tournament`** (*best-of-N*): ejecuta varios candidatos/modelos en paralelo sobre el mismo objetivo en worktrees separados, corre la verificación en cada uno y un juez (`judge`) con contexto limpio elige la rama ganadora.
 - **Agnóstico de proveedor (CLIs + APIs HTTP + Mock):**
-  - **Adaptador `cli`**: presets para `claude`, `codex`, `gemini`, `opencode`, `aider` o cualquier comando headless personalizado.
+  - **Adaptador `cli`**: presets para `antigravity` (`agy`), `claude`, `codex`, `opencode`, `aider` o cualquier comando headless personalizado.
   - **Adaptador `http`**: llamadas directas vía `urllib` (sin SDKs externos) a APIs compatibles con OpenAI (`openai`, `openrouter`, `ollama`, `gemini`) y API nativa de `anthropic`, incluyendo protocolo seguro de edición de archivos para roles `worker`/`escalator`.
   - **Adaptador `mock` (`--dry-run`)**: valida el flujo completo, DAG, worktrees y commits sin gastar tokens.
 - **Plantillas portables (`agent-team init`)**: instala `.agent-team/team.toml`, roles editables en `.agent-team/roles/*.md`, esquema JSON de tareas, `AGENTS.md` y `.github/workflows/agent-team.yml` en cualquier repositorio.
@@ -42,8 +42,11 @@ pip install -e .
 ```bash
 cd /ruta/a/tu/proyecto
 
-# 1. Abre el menú interactivo paso a paso (configura topología, agentes, roles, tests y valida todo)
+# 1. Abre el menú interactivo paso a paso:
+#    - Dentro de un proyecto Git: guarda en .agent-team/team.toml
 agent-team setup
+#    - O como perfil global reutilizable (~/.config/agent-team/team.toml):
+agent-team setup --global
 # (también funciona con `agent-team menu` o `agent-team init --interactive`)
 
 # 2. O si prefieres generar la plantilla por defecto sin preguntas:

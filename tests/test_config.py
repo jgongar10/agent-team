@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -104,15 +105,69 @@ adapter = "mock"
             with self.assertRaises(ConfigError):
                 load_config(cfg_path)
 
-    def test_find_config_path_checks_standard_locations(self) -> None:
+    def test_antigravity_preset_and_aliases(self) -> None:
+        toml_text = """
+[team]
+preset = "pipeline"
+
+[roles]
+lead = "agy_main"
+worker = "agy_alias"
+
+[agents.agy_main]
+adapter = "cli"
+preset = "antigravity"
+model = "gemini-4-neon-xhigh"
+
+[agents.agy_alias]
+adapter = "cli"
+preset = "agy"
+"""
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with self.assertRaises(ConfigError):
-                find_config_path(root)
-            cfg_file = root / ".agent-team" / "team.toml"
-            cfg_file.parent.mkdir(parents=True)
-            cfg_file.write_text("[agents.a]\nadapter='mock'\n", encoding="utf-8")
-            self.assertEqual(find_config_path(root), cfg_file.resolve())
+            cfg_path = Path(tmp) / "team.toml"
+            cfg_path.write_text(toml_text, encoding="utf-8")
+            cfg = load_config(cfg_path)
+
+            main_ag = cfg.agent_for_role("lead")
+            self.assertEqual(main_ag.preset, "antigravity")
+            self.assertEqual(main_ag.command[0], "agy")
+            self.assertEqual(main_ag.input_mode, "arg")
+            self.assertEqual(main_ag.command[-1], "-p")
+            self.assertIn("--model", main_ag.command)
+            self.assertIn("gemini-4-neon-xhigh", main_ag.command)
+
+            alias_ag = cfg.agent_for_role("worker")
+            self.assertEqual(alias_ag.preset, "antigravity")
+            self.assertEqual(alias_ag.command[0], "agy")
+
+    def test_find_config_path_checks_standard_locations_and_global_fallback(self) -> None:
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                root.mkdir()
+                xdg_dir = Path(tmp) / "xdg"
+                os.environ["XDG_CONFIG_HOME"] = str(xdg_dir)
+
+                with self.assertRaises(ConfigError):
+                    find_config_path(root)
+
+                # Global fallback
+                global_cfg = xdg_dir / "agent-team" / "team.toml"
+                global_cfg.parent.mkdir(parents=True)
+                global_cfg.write_text("[agents.a]\nadapter='mock'\n", encoding="utf-8")
+                self.assertEqual(find_config_path(root), global_cfg.resolve())
+
+                # Project-local overrides global
+                cfg_file = root / ".agent-team" / "team.toml"
+                cfg_file.parent.mkdir(parents=True)
+                cfg_file.write_text("[agents.a]\nadapter='mock'\n", encoding="utf-8")
+                self.assertEqual(find_config_path(root), cfg_file.resolve())
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
 
 
 if __name__ == "__main__":
