@@ -1,0 +1,255 @@
+"""Dynamic model discovery for CLI coding agents and HTTP API providers."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+
+from agent_team.config import HTTP_PRESETS
+
+
+@dataclass(frozen=True)
+class ModelOption:
+    """A selectable model entry returned by discovery or curated fallbacks."""
+
+    id: str
+    label: str = ""
+
+    def display(self) -> str:
+        if self.label and self.label != self.id:
+            return f"{self.id:<34} {self.label}"
+        return self.id
+
+
+CURATED_CLI_MODELS: dict[str, list[ModelOption]] = {
+    "antigravity": [
+        ModelOption("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+        ModelOption("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ModelOption("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+        ModelOption("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+        ModelOption("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+        ModelOption("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+    ],
+    "claude": [
+        ModelOption("sonnet", "Claude Sonnet (equilibrado)"),
+        ModelOption("opus", "Claude Opus (máximo razonamiento)"),
+        ModelOption("haiku", "Claude Haiku (rápido y económico)"),
+    ],
+    "codex": [
+        ModelOption("gpt-5.2-codex", "GPT-5.2 Codex"),
+        ModelOption("gpt-5.1-codex", "GPT-5.1 Codex"),
+        ModelOption("gpt-5.1-codex-mini", "GPT-5.1 Codex Mini (rápido)"),
+        ModelOption("o3", "o3 (razonamiento)"),
+    ],
+    "opencode": [
+        ModelOption("opencode/claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ModelOption("opencode/deepseek-v4.1-flash-free", "DeepSeek v4.1 Flash (free)"),
+        ModelOption("opencode/beam-free", "Beam (free)"),
+    ],
+    "aider": [
+        ModelOption("sonnet", "Claude Sonnet"),
+        ModelOption("gpt-4.1", "GPT-4.1"),
+        ModelOption("deepseek", "DeepSeek"),
+    ],
+}
+
+CURATED_HTTP_MODELS: dict[str, list[ModelOption]] = {
+    "openai": [
+        ModelOption("gpt-4.1", "GPT-4.1 (recomendado)"),
+        ModelOption("gpt-4.1-mini", "GPT-4.1 Mini (rápido/barato)"),
+        ModelOption("o3", "o3 (razonamiento)"),
+        ModelOption("o4-mini", "o4-mini"),
+    ],
+    "openrouter": [
+        ModelOption("anthropic/claude-sonnet-4", "Claude Sonnet 4"),
+        ModelOption("openai/gpt-4.1", "GPT-4.1"),
+        ModelOption("google/gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ModelOption("deepseek/deepseek-chat-v3", "DeepSeek V3"),
+        ModelOption("qwen/qwen-2.5-coder-32b-instruct", "Qwen 2.5 Coder 32B"),
+    ],
+    "anthropic": [
+        ModelOption("claude-sonnet-4-20250514", "Claude Sonnet 4"),
+        ModelOption("claude-opus-4-20250514", "Claude Opus 4"),
+        ModelOption("claude-3-5-haiku-latest", "Claude 3.5 Haiku (rápido)"),
+    ],
+    "gemini": [
+        ModelOption("gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ModelOption("gemini-2.5-flash", "Gemini 2.5 Flash (rápido)"),
+    ],
+    "ollama": [
+        ModelOption("qwen2.5-coder:14b", "Qwen 2.5 Coder 14B"),
+        ModelOption("qwen2.5-coder:7b", "Qwen 2.5 Coder 7B"),
+        ModelOption("llama3.1:8b", "Llama 3.1 8B"),
+    ],
+}
+
+
+def parse_agy_models_output(output: str) -> list[ModelOption]:
+    """Parse `agy models` tab-separated output into ModelOption entries."""
+    models: list[ModelOption] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("fetching") or line.lower().startswith("available"):
+            continue
+        if "\t" in line:
+            slug, label = line.split("\t", 1)
+            slug = slug.strip()
+            label = label.strip()
+        else:
+            parts = line.split(None, 1)
+            slug = parts[0].strip()
+            label = parts[1].strip() if len(parts) > 1 else ""
+        if slug and not slug.startswith("-") and slug not in seen:
+            seen.add(slug)
+            models.append(ModelOption(id=slug, label=label))
+    return models
+
+
+def parse_opencode_models_output(output: str) -> list[ModelOption]:
+    """Parse `opencode models` one-slug-per-line output into ModelOption entries."""
+    models: list[ModelOption] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or " " in line or "/" not in line:
+            continue
+        if line not in seen:
+            seen.add(line)
+            models.append(ModelOption(id=line, label=""))
+    return models
+
+
+def parse_ollama_list_output(output: str) -> list[ModelOption]:
+    """Parse `ollama list` table output into installed ModelOption entries."""
+    models: list[ModelOption] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.upper().startswith("NAME"):
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        slug = parts[0].strip()
+        size = f"{parts[2]} {parts[3]}" if len(parts) >= 4 else ""
+        if slug and slug not in seen:
+            seen.add(slug)
+            models.append(ModelOption(id=slug, label=f"local ({size})" if size else "local"))
+    return models
+
+
+def _run_quick_cmd(argv: list[str], timeout: float = 8.0) -> str:
+    if not shutil.which(argv[0]):
+        return ""
+    try:
+        proc = subprocess.run(
+            argv,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _fetch_openai_compat_models(
+    api_base: str,
+    api_key: str | None,
+    timeout: float = 5.0,
+) -> list[ModelOption]:
+    url = f"{api_base.rstrip('/')}/models"
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return []
+
+    raw_data = payload.get("data", []) if isinstance(payload, dict) else []
+    models: list[ModelOption] = []
+    seen: set[str] = set()
+    for item in raw_data:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            models.append(ModelOption(id=mid, label=name if name != mid else ""))
+    models.sort(key=lambda m: m.id)
+    return models
+
+
+def discover_models(
+    adapter: str,
+    preset: str | None,
+    *,
+    api_base: str | None = None,
+    api_key_env: str | None = None,
+    api_style: str = "openai",
+    allow_network: bool = True,
+) -> tuple[list[ModelOption], str]:
+    """Return (models, source_label) discovered live or from curated fallbacks."""
+    if adapter == "cli":
+        if preset == "antigravity":
+            live = parse_agy_models_output(_run_quick_cmd(["agy", "models"], timeout=8.0))
+            if live:
+                return live, "agy models"
+        elif preset == "opencode":
+            live = parse_opencode_models_output(_run_quick_cmd(["opencode", "models"], timeout=8.0))
+            if live:
+                return live, "opencode models"
+
+        curated = list(CURATED_CLI_MODELS.get(preset or "", []))
+        return curated, "sugeridos"
+
+    if adapter == "http":
+        if preset == "ollama":
+            live = parse_ollama_list_output(_run_quick_cmd(["ollama", "list"], timeout=5.0))
+            if live:
+                return live, "ollama list"
+            if allow_network and api_base:
+                live = _fetch_openai_compat_models(api_base, None, timeout=3.0)
+                if live:
+                    return live, "ollama API"
+
+        if allow_network and api_style == "openai" and api_base:
+            key = os.environ.get(api_key_env, "").strip() if api_key_env else None
+            if key or not api_key_env:
+                live = _fetch_openai_compat_models(api_base, key, timeout=5.0)
+                if live:
+                    return live, f"{preset or 'API'} /models"
+
+        curated = list(CURATED_HTTP_MODELS.get(preset or "", []))
+        if not curated and preset and preset in HTTP_PRESETS:
+            default_model = str(HTTP_PRESETS[preset]["default_model"])
+            curated = [ModelOption(id=default_model, label="por defecto")]
+        return curated, "sugeridos"
+
+    return [], ""
+
+
+def filter_models(models: list[ModelOption], query: str) -> list[ModelOption]:
+    """Filter ModelOption list by case-insensitive substring tokens."""
+    tokens = [tok.lower() for tok in query.split() if tok.strip()]
+    if not tokens:
+        return list(models)
+    matched: list[ModelOption] = []
+    for item in models:
+        haystack = f"{item.id} {item.label}".lower()
+        if all(tok in haystack for tok in tokens):
+            matched.append(item)
+    return matched

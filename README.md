@@ -138,7 +138,7 @@ Tu repo (rama actual intacta)
 
 | Comando | Descripción |
 | :--- | :--- |
-| `agent-team setup` / `menu` | Menú interactivo paso a paso para configurar todo el equipo y validarlo |
+| `agent-team setup` / `menu` | Menú rápido de 4 pasos con selector de modelos en vivo (+ `--global` y menú avanzado opcional) |
 | `agent-team init [ruta]` | Inicializa `.agent-team/team.toml`, roles, `AGENTS.md` y GitHub Action (`-i` abre el menú) |
 | `agent-team doctor` | Verifica `git`, `gh`, configuración, binarios CLI y variables de entorno |
 | `agent-team run "<objetivo>"` | Lanza una ejecución (`--preset`, `--dry-run`, `--max-parallel`, `--no-review`, `--open-pr`, `--cleanup`) |

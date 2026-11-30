@@ -1,4 +1,4 @@
-"""Automated tests for the interactive `agent-team setup` / `menu` wizard."""
+"""Automated tests for the streamlined 4-step `agent-team setup` wizard."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from agent_team.config import load_config
+from agent_team.model_discovery import ModelOption
 from agent_team.setup_wizard import (
     AgentDraft,
     WizardIO,
@@ -32,63 +33,58 @@ def _init_git_repo(root: Path) -> Path:
     return root
 
 
+def _fake_discover(adapter: str, preset: str | None, **_kwargs):
+    if preset == "antigravity":
+        return (
+            [
+                ModelOption("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+                ModelOption("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+            ],
+            "agy models",
+        )
+    if preset == "opencode":
+        return (
+            [
+                ModelOption("opencode/claude-sonnet-5-5", ""),
+                ModelOption("opencode/deepseek-v4.1-flash-free", ""),
+                ModelOption("ollama/qwen3.5:9b", ""),
+            ],
+            "opencode models",
+        )
+    if preset == "openrouter":
+        return (
+            [
+                ModelOption("anthropic/claude-sonnet-4", "Claude Sonnet 4"),
+                ModelOption("deepseek/deepseek-chat-v3", "DeepSeek V3"),
+            ],
+            "openrouter /models",
+        )
+    return [ModelOption("default-model", "Default")], "sugeridos"
+
+
 class SetupWizardTests(unittest.TestCase):
-    def test_full_interactive_wizard_with_cli_and_http_agents_and_dry_run(self) -> None:
+    def test_quick_4_step_lead_workers_with_model_filter_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_git_repo(Path(tmp))
-
-            # Script every prompt in order from Step 1 to Step 8
             answers = iter(
                 [
-                    # Paso 1: repo, AGENTS.md, workflow
-                    "",          # default repo path
-                    "s",         # AGENTS.md
-                    "s",         # GitHub workflow
-                    # Paso 2: preset & policies
-                    "1",         # lead-workers
-                    "HEAD",      # base_ref
-                    "4",         # max_parallel
-                    "5",         # max_attempts
-                    "2",         # escalate_after
-                    "s",         # review_enabled
-                    "s",         # auto_merge_integration
-                    "n",         # fail_fast
-                    "n",         # cleanup_worktrees
-                    # Paso 3: agents -> agent 1 (CLI claude)
-                    "1",         # adapter: cli
-                    "claude",    # preset: claude
-                    "claude-sonnet-4",  # model
-                    "900",       # timeout
-                    "lead_claude",      # alias
-                    # menu after 1st agent -> add 2nd agent (HTTP openrouter)
-                    "2",         # add another agent
-                    "2",         # adapter: http
-                    "openrouter",  # preset: openrouter
-                    "anthropic/claude-sonnet-4",  # model
-                    "0.0",       # temperature
-                    "240",       # timeout
-                    "rev_or",    # alias
-                    # menu after 2nd agent -> continue
-                    "1",         # continue
-                    # Paso 4: roles (lead, spec, worker, escalator, reviewer, judge) + tournament
-                    "lead_claude",  # lead
-                    "lead_claude",  # spec
-                    "rev_or",       # worker
-                    "lead_claude",  # escalator
-                    "rev_or",       # reviewer
-                    "rev_or",       # judge
-                    "1,2",          # tournament candidates
-                    # Paso 5: verify commands (auto-detected tests/ -> accept, add custom, finish)
-                    "s",            # accept detected verify command
-                    "n",            # don't clear list
-                    "ruff check .", # extra custom verify command
-                    "",             # finish adding verify commands
-                    "180",          # verify timeout
-                    # Paso 6: review & save
-                    "1",            # save
-                    # Paso 8: doctor + dry-run
-                    "s",            # run doctor
-                    "s",            # run dry-run smoke test
+                    # Paso 1: destino (accept detected repo)
+                    "",
+                    # Paso 2: receta -> lead-workers (default)
+                    "",
+                    # Paso 3: Agente principal -> cli:antigravity, pick #1 (gemini-4-neon-xhigh)
+                    "cli:antigravity",
+                    "1",
+                    # Paso 3: Agente trabajador -> cli:opencode, filter "flash", then Enter selects top match!
+                    "cli:opencode",
+                    "flash",
+                    "",
+                    # Paso 4: accept auto-detected verify commands
+                    "s",
+                    # Resumen -> 1 (Guardar y comprobar)
+                    "1",
+                    # Post-save: dry-run smoke test
+                    "s",
                 ]
             )
             transcript: list[str] = []
@@ -98,7 +94,7 @@ class SetupWizardTests(unittest.TestCase):
                 return next(answers)
 
             io = WizardIO(input_fn=fake_input, output_fn=transcript.append, use_color=False)
-            code = run_setup_wizard(repo, io=io)
+            code = run_setup_wizard(repo, io=io, discover_models_fn=_fake_discover)
 
             self.assertEqual(code, 0, "\n".join(transcript[-30:]))
             cfg_path = repo / ".agent-team" / "team.toml"
@@ -108,36 +104,95 @@ class SetupWizardTests(unittest.TestCase):
 
             loaded = load_config(cfg_path)
             self.assertEqual(loaded.preset, "lead-workers")
-            self.assertEqual(loaded.max_parallel, 4)
-            self.assertEqual(loaded.max_attempts, 5)
+            # Best-practice defaults automatically applied
+            self.assertEqual(loaded.max_parallel, 3)
+            self.assertEqual(loaded.max_attempts, 4)
             self.assertEqual(loaded.escalate_after, 2)
-            self.assertEqual(loaded.verify_timeout_seconds, 180)
-            self.assertIn("ruff check .", loaded.verify_cmds)
-            self.assertEqual(loaded.roles["lead"], "lead_claude")
-            self.assertEqual(loaded.roles["worker"], "rev_or")
-            self.assertEqual(loaded.roles["reviewer"], "rev_or")
-            self.assertEqual(loaded.tournament_candidates, ["lead_claude", "rev_or"])
-            self.assertEqual(loaded.agents["lead_claude"].preset, "claude")
-            self.assertEqual(loaded.agents["rev_or"].preset, "openrouter")
+            self.assertTrue(loaded.review_enabled)
+            # Lead & worker models selected via live picker + filter
+            self.assertEqual(loaded.agents["antigravity_lead"].model, "gemini-4-neon-xhigh")
+            self.assertEqual(loaded.agents["opencode_worker"].model, "opencode/deepseek-v4.1-flash-free")
+            self.assertEqual(loaded.roles["lead"], "antigravity_lead")
+            self.assertEqual(loaded.roles["escalator"], "antigravity_lead")
+            self.assertEqual(loaded.roles["reviewer"], "antigravity_lead")
+            self.assertEqual(loaded.roles["worker"], "opencode_worker")
+            self.assertIn("Smoke test completado", "\n".join(transcript))
 
-            full_output = "\n".join(transcript)
-            self.assertIn("Smoke test completado", full_output)
+    def test_global_mode_and_advanced_menu_override(self) -> None:
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                xdg = Path(tmp) / "xdg"
+                os.environ["XDG_CONFIG_HOME"] = str(xdg)
+                answers = iter(
+                    [
+                        # Paso 2: lead-workers
+                        "1",
+                        # Paso 3: lead = cli:antigravity (Enter = CLI default)
+                        "cli:antigravity",
+                        "",
+                        # Paso 3: worker = http:openrouter, pick #2 (deepseek)
+                        "http:openrouter",
+                        "2",
+                        # Resumen -> 3 (Ajustes avanzados)
+                        "3",
+                        # Advanced -> exec (change parallel=5, attempts=6, escalate=3)
+                        "exec",
+                        "main",
+                        "5",
+                        "6",
+                        "3",
+                        # Advanced -> flags (review=n, auto_merge=s, fail_fast=s, cleanup=s)
+                        "flags",
+                        "n",
+                        "s",
+                        "s",
+                        "s",
+                        # Advanced -> back
+                        "back",
+                        # Resumen -> save
+                        "save",
+                    ]
+                )
+                io = WizardIO(input_fn=lambda _: next(answers), output_fn=lambda _: None, use_color=False)
+                code = run_setup_wizard(Path(tmp), global_mode=True, io=io, discover_models_fn=_fake_discover)
+                self.assertEqual(code, 0)
 
-    def test_cancel_in_review_writes_no_files(self) -> None:
+                global_cfg = xdg / "agent-team" / "team.toml"
+                self.assertTrue(global_cfg.is_file())
+                self.assertFalse((Path(tmp) / "AGENTS.md").exists())
+
+                loaded = load_config(global_cfg)
+                self.assertEqual(loaded.base_ref, "main")
+                self.assertEqual(loaded.max_parallel, 5)
+                self.assertEqual(loaded.max_attempts, 6)
+                self.assertEqual(loaded.escalate_after, 3)
+                self.assertFalse(loaded.review_enabled)
+                self.assertTrue(loaded.fail_fast)
+                self.assertTrue(loaded.cleanup_worktrees)
+                self.assertIsNone(loaded.agents["antigravity_lead"].model)
+                self.assertEqual(loaded.agents["openrouter_worker"].model, "deepseek/deepseek-chat-v3")
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+    def test_cancel_in_summary_writes_no_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_git_repo(Path(tmp))
             answers = iter(
                 [
-                    "", "n", "n",                      # step 1
-                    "2", "", "", "", "", "n", "", "", "",  # step 2 (pipeline, no review)
-                    "3", "m1", "1",                    # step 3 (mock agent + continue)
-                    "1", "1", "1", "1", "1",           # step 4 (roles, reviewer skipped)
-                    "n", "", "",                       # step 5 (reject detected, no custom, default timeout)
-                    "6",                               # step 6 -> cancel
+                    "",           # repo path
+                    "2",          # pipeline (1 agent)
+                    "mock:mock",  # mock agent
+                    "n",          # skip detected verify
+                    "",           # no custom verify
+                    "4",          # cancel
                 ]
             )
             io = WizardIO(input_fn=lambda _: next(answers), output_fn=lambda _: None, use_color=False)
-            code = run_setup_wizard(repo, io=io)
+            code = run_setup_wizard(repo, io=io, discover_models_fn=_fake_discover)
             self.assertEqual(code, 0)
             self.assertFalse((repo / ".agent-team" / "team.toml").exists())
 
@@ -149,7 +204,7 @@ class SetupWizardTests(unittest.TestCase):
                 raise KeyboardInterrupt()
 
             io = WizardIO(input_fn=abort_input, output_fn=lambda _: None, use_color=False)
-            code = run_setup_wizard(repo, io=io)
+            code = run_setup_wizard(repo, io=io, discover_models_fn=_fake_discover)
             self.assertEqual(code, 130)
 
     def test_render_team_toml_round_trips_custom_cli_and_custom_http(self) -> None:
@@ -195,52 +250,6 @@ class SetupWizardTests(unittest.TestCase):
             self.assertEqual(loaded.agents["custom_cli"].input_mode, "file")
             self.assertEqual(loaded.agents["custom_anth"].api_style, "anthropic")
             self.assertEqual(loaded.verify_cmds, ['python3 -c "print(1)"'])
-
-    def test_global_mode_saves_to_xdg_config_with_antigravity(self) -> None:
-        old_xdg = os.environ.get("XDG_CONFIG_HOME")
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                xdg = Path(tmp) / "xdg"
-                os.environ["XDG_CONFIG_HOME"] = str(xdg)
-                answers = iter(
-                    [
-                        # Paso 2: policies (accept defaults)
-                        "1", "", "", "", "", "", "", "", "",
-                        # Paso 3: agent 1 -> cli antigravity
-                        "1", "antigravity", "", "600", "agy_lead",
-                        # add agent 2 -> cli opencode
-                        "2", "1", "opencode", "", "600", "opencode_worker",
-                        # continue
-                        "1",
-                        # Paso 4: roles + tournament
-                        "agy_lead", "agy_lead", "opencode_worker", "agy_lead", "agy_lead", "agy_lead", "1,2",
-                        # Paso 5: verify (none + default timeout)
-                        "", "",
-                        # Paso 6: save
-                        "1",
-                        # Paso 8: doctor
-                        "s",
-                    ]
-                )
-                io = WizardIO(input_fn=lambda _: next(answers), output_fn=lambda _: None, use_color=False)
-                code = run_setup_wizard(Path(tmp), global_mode=True, io=io)
-                self.assertEqual(code, 0)
-
-                global_cfg = xdg / "agent-team" / "team.toml"
-                self.assertTrue(global_cfg.is_file())
-                # Must not pollute target dir with AGENTS.md or .github
-                self.assertFalse((Path(tmp) / "AGENTS.md").exists())
-                self.assertFalse((Path(tmp) / ".github").exists())
-
-                loaded = load_config(global_cfg)
-                self.assertEqual(loaded.agents["agy_lead"].preset, "antigravity")
-                self.assertEqual(loaded.agents["agy_lead"].command[0], "agy")
-                self.assertEqual(loaded.roles["worker"], "opencode_worker")
-        finally:
-            if old_xdg is None:
-                os.environ.pop("XDG_CONFIG_HOME", None)
-            else:
-                os.environ["XDG_CONFIG_HOME"] = old_xdg
 
     def test_detect_verify_suggestions_for_node_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

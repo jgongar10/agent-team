@@ -1,4 +1,4 @@
-"""Interactive step-by-step configuration menu (`agent-team setup` / `agent-team menu`)."""
+"""Streamlined interactive configuration menu (`agent-team setup` / `agent-team menu`)."""
 
 from __future__ import annotations
 
@@ -20,31 +20,33 @@ from agent_team.config import (
     global_config_path,
     load_config,
 )
+from agent_team.model_discovery import ModelOption, discover_models, filter_models
 from agent_team.presets import Orchestrator
 from agent_team.scaffold import init_project, run_doctor
 
 InputFn = Callable[[str], str]
 OutputFn = Callable[[str], None]
+DiscoverModelsFn = Callable[..., tuple[list[ModelOption], str]]
 
 PRESET_DESCRIPTIONS: dict[str, str] = {
-    "lead-workers": "Líder planifica DAG + trabajadores paralelos en git worktrees + escalado + revisor (Recomendado)",
-    "pipeline": "Flujo secuencial determinista: Spec -> Implementación -> Verificación -> Review",
-    "tournament": "Best-of-N: varios modelos compiten en paralelo en worktrees y un juez elige el ganador",
+    "lead-workers": "Líder fuerte + Trabajador rápido en paralelo (worktrees + escalado + review) — Recomendado",
+    "pipeline": "Un solo agente secuencial: Spec -> Código -> Tests -> Review",
+    "tournament": "Torneo best-of-N: varios modelos compiten en paralelo y un juez elige el mejor",
 }
 
 ROLE_DESCRIPTIONS: dict[str, str] = {
-    "lead": "Planifica y descompone el objetivo en un DAG de tareas (lead-workers)",
-    "spec": "Redacta la especificación técnica inicial (pipeline)",
-    "worker": "Ejecuta cada tarea en su propio git worktree aislado",
+    "lead": "Planifica y divide el objetivo en tareas paralelas (lead-workers)",
+    "spec": "Redacta la especificación técnica (pipeline)",
+    "worker": "Ejecuta cada tarea en su git worktree aislado",
     "escalator": "Modelo senior que entra automáticamente tras fallos repetidos o conflictos",
     "reviewer": "Revisa el diff con contexto limpio y aprueba o pide cambios",
-    "judge": "Compara candidatos y elige la rama ganadora (tournament)",
+    "judge": "Elige la rama ganadora en modo tournament",
 }
 
 
 @dataclass
 class AgentDraft:
-    """Mutable agent draft collected during the interactive wizard."""
+    """Mutable agent configuration collected during setup."""
 
     name: str
     adapter: str  # "cli" | "http" | "mock"
@@ -61,13 +63,12 @@ class AgentDraft:
 
 @dataclass
 class WizardState:
-    """Complete interactive setup state prior to generating team.toml."""
+    """Complete setup state with opinionated best-practice defaults."""
 
     repo_root: Path
     global_mode: bool = False
     with_agents_md: bool = True
     with_workflow: bool = True
-    force_overwrite: bool = True
     preset: str = "lead-workers"
     base_ref: str = "HEAD"
     max_parallel: int = 3
@@ -127,7 +128,7 @@ class WizardIO:
         self.output_fn(text)
 
     def banner(self, title: str, subtitle: str = "") -> None:
-        bar = "=" * 68
+        bar = "=" * 70
         self.println(self.cyan(bar))
         self.println(self.bold(f"  {title}"))
         if subtitle:
@@ -137,7 +138,7 @@ class WizardIO:
     def step_header(self, step: int, total: int, title: str) -> None:
         self.println("")
         self.println(self.bold(self.cyan(f"[Paso {step}/{total}] {title}")))
-        self.println(self.dim("-" * 68))
+        self.println(self.dim("-" * 70))
 
     def ask_text(
         self,
@@ -199,19 +200,6 @@ class WizardIO:
                 continue
             return val
 
-    def ask_float_optional(self, prompt: str, *, default: float | None = None) -> float | None:
-        hint = f" [{default}]" if default is not None else " [enter para omitir]"
-        while True:
-            raw = self.input_fn(f"{prompt}{hint}: ").strip()
-            if raw == "":
-                return default
-            if raw.lower() in ("none", "null", "-"):
-                return None
-            try:
-                return float(raw)
-            except ValueError:
-                self.println(self.yellow("  Introduce un número decimal válido (ej. 0.0) o pulsa Enter."))
-
     def ask_choice(
         self,
         prompt: str,
@@ -235,50 +223,14 @@ class WizardIO:
                     return value
             self.println(self.yellow(f"  Elige un número entre 1 y {len(options)}."))
 
-    def ask_multi_choice(
-        self,
-        prompt: str,
-        options: list[tuple[str, str]],
-        *,
-        default_indices: list[int],
-    ) -> list[str]:
-        default_str = ",".join(str(i) for i in default_indices)
-        for idx, (_value, label) in enumerate(options, start=1):
-            marker = self.green("*") if idx in default_indices else " "
-            self.println(f"  {marker} {idx}) {label}")
-        while True:
-            raw = self.input_fn(f"{prompt} (separados por coma o 'todos') [{default_str}]: ").strip()
-            if raw == "":
-                chosen_indices = list(default_indices)
-            elif raw.lower() in ("todos", "all", "*"):
-                chosen_indices = list(range(1, len(options) + 1))
-            else:
-                parts = [p.strip() for p in raw.split(",") if p.strip()]
-                if not parts or not all(p.isdigit() for p in parts):
-                    self.println(self.yellow("  Introduce números separados por coma (ej. 1,2) o 'todos'."))
-                    continue
-                chosen_indices = [int(p) for p in parts]
-                if any(i < 1 or i > len(options) for i in chosen_indices):
-                    self.println(self.yellow(f"  Cada número debe estar entre 1 y {len(options)}."))
-                    continue
-            deduped: list[str] = []
-            for idx in chosen_indices:
-                val = options[idx - 1][0]
-                if val not in deduped:
-                    deduped.append(val)
-            if not deduped:
-                self.println(self.yellow("  Debes elegir al menos una opción."))
-                continue
-            return deduped
-
 
 def detect_environment(repo_root: Path) -> dict[str, object]:
-    """Detect installed CLI coding agents, set API keys, and project verification commands."""
+    """Detect installed CLI coding agents, ready HTTP providers/Ollama, and project tests."""
     detected_clis = {
         name: shutil.which(pdef["command"][0])
         for name, pdef in sorted(CLI_PRESETS.items())
     }
-    detected_http = {}
+    detected_http: dict[str, bool] = {}
     for name, pdef in sorted(HTTP_PRESETS.items()):
         env_var = pdef["api_key_env"]
         if env_var:
@@ -339,9 +291,9 @@ def _toml_list(values: list[str]) -> str:
 
 
 def render_team_toml(state: WizardState) -> str:
-    """Render WizardState into a clean, well-commented, guaranteed-valid team.toml."""
+    """Render WizardState into a clean, guaranteed-valid team.toml."""
     lines: list[str] = [
-        "# Generado interactivamente por `agent-team setup`",
+        "# Generado por `agent-team setup`",
         "",
         "[team]",
         f"preset = {_toml_str(state.preset)}",
@@ -374,7 +326,6 @@ def render_team_toml(state: WizardState) -> str:
         )
 
     for name, agent in state.agents.items():
-        # Quote TOML key only if it contains non-bare characters
         safe_key = name if all(ch.isalnum() or ch in ("_", "-") for ch in name) else _toml_str(name)
         lines.extend(["", f"[agents.{safe_key}]", f"adapter = {_toml_str(agent.adapter)}"])
         if agent.preset:
@@ -400,127 +351,250 @@ def render_team_toml(state: WizardState) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _validate_agent_alias(alias: str) -> str | None:
-    if not all(ch.isalnum() or ch in ("_", "-") for ch in alias):
-        return "Usa solo letras, números, '-' o '_' para el nombre del agente."
-    return None
+def _unique_alias(base: str, existing: set[str]) -> str:
+    clean = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in base).strip("_-") or "agent"
+    if clean not in existing:
+        return clean
+    idx = 2
+    while f"{clean}_{idx}" in existing:
+        idx += 1
+    return f"{clean}_{idx}"
 
 
-def _prompt_add_agent(io: WizardIO, env_info: dict[str, object], existing_names: set[str]) -> AgentDraft:
-    io.println("")
-    adapter = io.ask_choice(
-        "Tipo de adaptador para este agente",
-        [
-            ("cli", "CLI local (Antigravity/agy, Claude Code, Codex, OpenCode, Aider o custom)"),
-            ("http", "API HTTP directa (OpenAI, OpenRouter, Anthropic, Gemini API, Ollama o custom)"),
-            ("mock", "Mock local (simulador sin gastar tokens, útil para pruebas)"),
-        ],
-        default_index=1,
+def _pick_model(
+    io: WizardIO,
+    *,
+    adapter: str,
+    preset: str | None,
+    allow_default_none: bool,
+    discover_fn: DiscoverModelsFn,
+    api_base: str | None = None,
+    api_key_env: str | None = None,
+    api_style: str = "openai",
+    page_size: int = 14,
+) -> str | None:
+    """Interactive model selector with live discovery and instant keyword filtering."""
+    io.println(io.dim(f"  Buscando modelos disponibles para {preset or adapter}..."))
+    all_models, source = discover_fn(
+        adapter,
+        preset,
+        api_base=api_base,
+        api_key_env=api_key_env,
+        api_style=api_style,
     )
 
-    if adapter == "mock":
-        default_alias = "mock_agent" if "mock_agent" not in existing_names else f"mock_{len(existing_names) + 1}"
-        alias = io.ask_text(
-            "Nombre/alias para este agente",
-            default=default_alias,
-            validator=_validate_agent_alias,
+    if not all_models:
+        if allow_default_none:
+            raw = io.ask_text("Modelo opcional (Enter = default del CLI)", default="", allow_empty=True)
+            return raw or None
+        return io.ask_text("Nombre del modelo")
+
+    active_list = list(all_models)
+    active_filter = ""
+    show_all = False
+
+    while True:
+        shown = active_list if show_all else active_list[:page_size]
+        header = f"Modelos ({source}, {len(active_list)} disponibles"
+        if active_filter:
+            header += f", filtro='{active_filter}'"
+        header += "):"
+        io.println("")
+        io.println(io.bold(header))
+
+        default_is_zero = allow_default_none and not active_filter
+        if allow_default_none:
+            zero_marker = io.green("*") if default_is_zero else " "
+            io.println(f"  {zero_marker} 0) Usar el modelo por defecto del CLI")
+        for idx, opt in enumerate(shown, start=1):
+            marker = io.green("*") if (not default_is_zero and idx == 1) else " "
+            io.println(f"  {marker} {idx}) {opt.display()}")
+
+        if len(active_list) > len(shown):
+            io.println(
+                io.dim(
+                    f"  ... mostrando {len(shown)} de {len(active_list)}. "
+                    "Escribe una palabra para filtrar (ej. flash, free, neon, sonnet, qwen), "
+                    "'todos' para ver todos, o 'otro' para escribir uno manual."
+                )
+            )
+        else:
+            io.println(
+                io.dim("  Tip: escribe un número, una palabra para filtrar, 'reset' o 'otro' para manual.")
+            )
+
+        default_hint = "0" if default_is_zero else "1"
+        raw = io.input_fn(f"Elige modelo o filtra [{default_hint}]: ").strip()
+
+        if raw == "":
+            return None if default_is_zero else shown[0].id
+        if raw == "0" and allow_default_none:
+            return None
+        if raw.isdigit():
+            pos = int(raw)
+            if 1 <= pos <= len(shown):
+                return shown[pos - 1].id
+            io.println(io.yellow(f"  Número fuera de rango (1..{len(shown)})."))
+            continue
+
+        low = raw.lower()
+        if low in ("todos", "all"):
+            show_all = True
+            continue
+        if low in ("reset", "*"):
+            active_list = list(all_models)
+            active_filter = ""
+            show_all = False
+            continue
+        if low in ("otro", "manual", "custom"):
+            manual = io.ask_text("Escribe el ID exacto del modelo")
+            return manual
+
+        # Exact ID match
+        for item in all_models:
+            if raw == item.id:
+                return item.id
+
+        # Instant keyword filter
+        filtered = filter_models(all_models, raw)
+        if not filtered:
+            io.println(
+                io.yellow(
+                    f"  Sin coincidencias para '{raw}'. Prueba otra palabra, 'reset' o 'otro'."
+                )
+            )
+            continue
+        active_list = filtered
+        active_filter = raw
+        show_all = len(filtered) <= 25
+
+
+def _build_unified_provider_options(
+    io: WizardIO,
+    env_info: dict[str, object],
+    *,
+    allow_same_as: str | None = None,
+) -> list[tuple[str, str]]:
+    """Build a single clean provider list with detected/installed tools first."""
+    clis: dict[str, str | None] = env_info["clis"]  # type: ignore[assignment]
+    http_ready: dict[str, bool] = env_info["http"]  # type: ignore[assignment]
+
+    ready_opts: list[tuple[str, str]] = []
+    other_opts: list[tuple[str, str]] = []
+
+    if allow_same_as:
+        ready_opts.append(
+            ("same", f"Usar el mismo agente principal ({allow_same_as}) — más simple")
         )
+
+    for name in ("antigravity", "claude", "codex", "opencode", "aider"):
+        if name not in CLI_PRESETS:
+            continue
+        binary = CLI_PRESETS[name]["command"][0]
+        if clis.get(name):
+            ready_opts.append(
+                (f"cli:{name}", f"{name:<13} [CLI: {binary:<8}] — {io.green('✓ instalado')}")
+            )
+        else:
+            other_opts.append(
+                (f"cli:{name}", f"{name:<13} [CLI: {binary:<8}] — {io.dim('no detectado')}")
+            )
+
+    for name in ("ollama", "openrouter", "openai", "anthropic", "gemini"):
+        if name not in HTTP_PRESETS:
+            continue
+        env_var = HTTP_PRESETS[name]["api_key_env"]
+        tag = "local" if name == "ollama" else f"API {env_var}"
+        if http_ready.get(name):
+            ready_opts.append(
+                (f"http:{name}", f"{name:<13} [HTTP: {tag}] — {io.green('✓ listo')}")
+            )
+        else:
+            other_opts.append(
+                (f"http:{name}", f"{name:<13} [HTTP: {tag}] — {io.dim('sin clave/servicio')}")
+            )
+
+    other_opts.extend(
+        [
+            ("cli:custom", "CLI custom    (escribir comando propio)"),
+            ("http:custom", "API custom    (endpoint OpenAI-compatible o Anthropic)"),
+            ("mock:mock", "mock          (simulador local sin gastar tokens)"),
+        ]
+    )
+    return ready_opts + other_opts
+
+
+def _prompt_agent_quick(
+    io: WizardIO,
+    *,
+    purpose_title: str,
+    alias_suffix: str,
+    env_info: dict[str, object],
+    existing_names: set[str],
+    discover_fn: DiscoverModelsFn,
+    allow_same_as: str | None = None,
+) -> AgentDraft | None:
+    """Ask only provider + filterable model (2 clicks); returns None if 'same' selected."""
+    io.println("")
+    io.println(io.bold(purpose_title))
+    options = _build_unified_provider_options(io, env_info, allow_same_as=allow_same_as)
+    default_idx = 2 if (allow_same_as and len(options) > 1) else 1
+    chosen = io.ask_choice("Elige herramienta/proveedor", options, default_index=default_idx)
+
+    if chosen == "same":
+        return None
+
+    kind, preset = chosen.split(":", 1)
+
+    if kind == "mock":
+        alias = _unique_alias(f"mock_{alias_suffix}", existing_names)
         return AgentDraft(name=alias, adapter="mock", timeout_seconds=60)
 
-    if adapter == "cli":
-        clis: dict[str, str | None] = env_info["clis"]  # type: ignore[assignment]
-        cli_options: list[tuple[str, str]] = []
-        default_idx = 1
-        found_first = False
-        for idx, (preset_name, pdef) in enumerate(sorted(CLI_PRESETS.items()), start=1):
-            found = clis.get(preset_name)
-            status = io.green("✓ instalado") if found else io.dim("no detectado en PATH")
-            if found and not found_first:
-                default_idx = idx
-                found_first = True
-            cli_options.append(
-                (preset_name, f"{preset_name:<10} ({' '.join(pdef['command'])}) — {status}")
-            )
-        cli_options.append(("custom", "custom     (definir comando personalizado)"))
-
-        chosen = io.ask_choice("Elige el CLI", cli_options, default_index=default_idx)
-        if chosen == "custom":
+    if kind == "cli":
+        if preset == "custom":
             raw_cmd = io.ask_text(
-                "Comando completo (soporta {prompt_file}, {workdir}, {model}, {role})",
+                "Comando completo (soporta {prompt_file}, {workdir}, {model})",
                 default="my-agent --prompt-file {prompt_file}",
             )
-            input_mode = io.ask_choice(
-                "¿Cómo recibe el prompt este comando?",
-                [
-                    ("stdin", "stdin — por entrada estándar"),
-                    ("file", "file  — usando el placeholder {prompt_file}"),
-                    ("arg", "arg   — añadido como último argumento"),
-                ],
-                default_index=2 if "{prompt_file}" in raw_cmd else 1,
-            )
-            model = io.ask_text("Modelo opcional (Enter para omitir)", default="", allow_empty=True) or None
-            timeout = io.ask_int("Timeout en segundos", default=600, min_value=10)
-            default_alias = shlex.split(raw_cmd)[0].replace(".", "_")
-            if default_alias in existing_names:
-                default_alias = f"{default_alias}_{len(existing_names) + 1}"
-            alias = io.ask_text("Nombre/alias para este agente", default=default_alias, validator=_validate_agent_alias)
+            input_mode = "file" if "{prompt_file}" in raw_cmd else "stdin"
+            argv = shlex.split(raw_cmd)
+            alias = _unique_alias(f"{argv[0]}_{alias_suffix}", existing_names)
             return AgentDraft(
                 name=alias,
                 adapter="cli",
                 preset=None,
-                command=shlex.split(raw_cmd),
+                command=argv,
                 input_mode=input_mode,
-                model=model,
-                timeout_seconds=timeout,
+                timeout_seconds=600,
             )
 
-        model = io.ask_text(
-            f"Modelo para '{chosen}' (Enter para usar el default del CLI)",
-            default="",
-            allow_empty=True,
-        ) or None
-        timeout = io.ask_int("Timeout en segundos", default=600, min_value=10)
-        default_alias = f"{chosen}_cli"
-        if default_alias in existing_names:
-            default_alias = f"{chosen}_{len(existing_names) + 1}"
-        alias = io.ask_text("Nombre/alias para este agente", default=default_alias, validator=_validate_agent_alias)
+        model = _pick_model(
+            io,
+            adapter="cli",
+            preset=preset,
+            allow_default_none=True,
+            discover_fn=discover_fn,
+        )
+        alias = _unique_alias(f"{preset}_{alias_suffix}", existing_names)
         return AgentDraft(
             name=alias,
             adapter="cli",
-            preset=chosen,
+            preset=preset,
             model=model,
-            timeout_seconds=timeout,
+            timeout_seconds=600,
         )
 
-    # HTTP adapter
-    http_status: dict[str, bool] = env_info["http"]  # type: ignore[assignment]
-    http_options: list[tuple[str, str]] = []
-    default_idx = 1
-    found_first = False
-    for idx, (preset_name, pdef) in enumerate(sorted(HTTP_PRESETS.items()), start=1):
-        ready = http_status.get(preset_name, False)
-        env_label = pdef["api_key_env"] or "sin clave"
-        badge = io.green(f"✓ {env_label}") if ready else io.dim(f"env: {env_label}")
-        if ready and not found_first:
-            default_idx = idx
-            found_first = True
-        http_options.append(
-            (preset_name, f"{preset_name:<11} (default: {pdef['default_model']}) — {badge}")
-        )
-    http_options.append(("custom", "custom      (endpoint OpenAI-compatible o Anthropic propio)"))
-
-    chosen = io.ask_choice("Elige el proveedor HTTP", http_options, default_index=default_idx)
-    if chosen == "custom":
+    # HTTP provider
+    if preset == "custom":
         api_style = io.ask_choice(
             "Formato de API",
             [
-                ("openai", "openai    — OpenAI Chat Completions (/chat/completions)"),
-                ("anthropic", "anthropic — Anthropic Messages (/messages)"),
+                ("openai", "OpenAI-compatible (/chat/completions)"),
+                ("anthropic", "Anthropic Messages (/messages)"),
             ],
             default_index=1,
         )
         api_base = io.ask_text("URL base de la API", default="https://api.openai.com/v1")
-        model = io.ask_text("Nombre del modelo", default="gpt-4.1")
         api_key_env = (
             io.ask_text(
                 "Variable de entorno con la API key (Enter si no requiere)",
@@ -529,204 +603,305 @@ def _prompt_add_agent(io: WizardIO, env_info: dict[str, object], existing_names:
             )
             or None
         )
-        temp = io.ask_float_optional("Temperatura (ej. 0.0 o 0.2)", default=0.0)
-        timeout = io.ask_int("Timeout en segundos", default=180, min_value=10)
-        default_alias = f"http_{len(existing_names) + 1}"
-        alias = io.ask_text("Nombre/alias para este agente", default=default_alias, validator=_validate_agent_alias)
+        model = _pick_model(
+            io,
+            adapter="http",
+            preset=None,
+            allow_default_none=False,
+            discover_fn=discover_fn,
+            api_base=api_base,
+            api_key_env=api_key_env,
+            api_style=api_style,
+        )
+        alias = _unique_alias(f"http_{alias_suffix}", existing_names)
         return AgentDraft(
             name=alias,
             adapter="http",
             preset=None,
+            model=model,
             api_base=api_base,
             api_key_env=api_key_env,
             api_style=api_style,
-            model=model,
-            temperature=temp,
-            timeout_seconds=timeout,
+            temperature=0.0,
+            timeout_seconds=240,
         )
 
-    pdef = HTTP_PRESETS[chosen]
-    model = io.ask_text("Modelo a usar", default=str(pdef["default_model"]))
-    api_base = pdef["api_base"]
-    if chosen == "ollama":
-        api_base = io.ask_text("URL base de Ollama", default=str(pdef["api_base"]))
-    api_key_env = pdef["api_key_env"]
-    temp = io.ask_float_optional("Temperatura (ej. 0.0 para más determinismo)", default=0.0)
-    timeout = io.ask_int("Timeout en segundos", default=240, min_value=10)
-    default_alias = f"{chosen}_api"
-    if default_alias in existing_names:
-        default_alias = f"{chosen}_{len(existing_names) + 1}"
-    alias = io.ask_text("Nombre/alias para este agente", default=default_alias, validator=_validate_agent_alias)
+    pdef = HTTP_PRESETS[preset]
+    api_base = str(pdef["api_base"])
+    api_key_env = str(pdef["api_key_env"]) if pdef["api_key_env"] else None
+    api_style = str(pdef["api_style"])
+    model = _pick_model(
+        io,
+        adapter="http",
+        preset=preset,
+        allow_default_none=False,
+        discover_fn=discover_fn,
+        api_base=api_base,
+        api_key_env=api_key_env,
+        api_style=api_style,
+    )
+    alias = _unique_alias(f"{preset}_{alias_suffix}", existing_names)
     return AgentDraft(
         name=alias,
         adapter="http",
-        preset=chosen,
+        preset=preset,
         model=model,
-        api_base=str(api_base),
-        api_key_env=str(api_key_env) if api_key_env else None,
-        api_style=str(pdef["api_style"]),
-        temperature=temp,
-        timeout_seconds=timeout,
+        api_base=api_base,
+        api_key_env=api_key_env,
+        api_style=api_style,
+        temperature=0.0,
+        timeout_seconds=240,
     )
 
 
-def _configure_agents_section(io: WizardIO, state: WizardState, env_info: dict[str, object]) -> None:
-    io.println("Define los agentes que formarán tu equipo (puedes mezclar CLIs locales y APIs HTTP).")
-    io.println(io.dim("Tip: suele funcionar muy bien tener un agente rápido/barato para worker y uno frontera para lead/escalator/reviewer."))
-
-    while True:
-        if state.agents:
-            io.println("\nAgentes actuales:")
-            for name, ag in state.agents.items():
-                detail = ag.preset or (" ".join(ag.command) if ag.command else ag.adapter)
-                model_txt = f", model={ag.model}" if ag.model else ""
-                io.println(f"  - {io.bold(name)} ({ag.adapter}: {detail}{model_txt})")
-
-            action = io.ask_choice(
-                "¿Qué quieres hacer con la lista de agentes?",
-                [
-                    ("continue", "Continuar al siguiente paso"),
-                    ("add", "Añadir otro agente"),
-                    ("remove", "Eliminar un agente existente"),
-                ],
-                default_index=1 if len(state.agents) >= 2 else 2,
-            )
-            if action == "continue":
-                break
-            if action == "remove":
-                if len(state.agents) == 1:
-                    io.println(io.yellow("  Debes mantener al menos 1 agente."))
-                    continue
-                to_del = io.ask_choice(
-                    "Agente a eliminar",
-                    [(n, n) for n in state.agents],
-                    default_index=1,
-                )
-                del state.agents[to_del]
-                continue
-
-        draft = _prompt_add_agent(io, env_info, set(state.agents.keys()))
-        state.agents[draft.name] = draft
-        io.println(io.green(f"  ✓ Agente '{draft.name}' añadido."))
-
-
-def _configure_roles_section(io: WizardIO, state: WizardState) -> None:
-    agent_names = list(state.agents.keys())
-    options = [
-        (
-            name,
-            f"{name:<18} ({ag.adapter}:{ag.preset or 'custom'}"
-            + (f", {ag.model}" if ag.model else "")
-            + ")",
-        )
-        for name, ag in state.agents.items()
-    ]
-
-    for role in ("lead", "spec", "worker", "escalator", "reviewer", "judge"):
-        if role == "reviewer" and not state.review_enabled:
-            continue
-        io.println("")
-        io.println(io.bold(f"Rol `{role}`") + io.dim(f" — {ROLE_DESCRIPTIONS[role]}"))
-        current = state.roles.get(role)
-        if current in agent_names:
-            default_idx = agent_names.index(current) + 1
-        elif role == "worker" and len(agent_names) >= 2:
-            default_idx = 2
-        else:
-            default_idx = 1
-        state.roles[role] = io.ask_choice(f"Agente para `{role}`", options, default_index=default_idx)
-
-    if len(agent_names) >= 2 or state.preset == "tournament":
-        io.println("")
-        io.println(io.bold("Candidatos de `tournament`") + io.dim(" (compiten en paralelo en modo best-of-N)"))
-        default_indices = [
-            agent_names.index(c) + 1 for c in state.tournament_candidates if c in agent_names
-        ] or list(range(1, min(len(agent_names), 3) + 1))
-        state.tournament_candidates = io.ask_multi_choice(
-            "Elige candidatos para tournament",
-            options,
-            default_indices=default_indices,
-        )
-    else:
-        state.tournament_candidates = list(agent_names)
-
-
-def _configure_verify_section(io: WizardIO, state: WizardState, suggestions: list[str]) -> None:
-    if suggestions and not state.verify_cmds:
-        io.println("Comandos de verificación detectados automáticamente en tu proyecto:")
-        for cmd in suggestions:
-            io.println(f"  - {io.cyan(cmd)}")
-        if io.ask_bool("¿Usar estos comandos detectados?", default=True):
-            state.verify_cmds = list(suggestions)
-
-    if state.verify_cmds:
-        io.println("\nComandos de verificación actuales:")
-        for idx, cmd in enumerate(state.verify_cmds, start=1):
-            io.println(f"  {idx}. {cmd}")
-        if io.ask_bool("¿Quieres limpiar la lista y escribirlos desde cero?", default=False):
-            state.verify_cmds = []
-
-    io.println(io.dim("Añade comandos de verificación (ej. pytest -q, npm test, ruff check .). Pulsa Enter vacío para terminar."))
-    while True:
-        cmd = io.ask_text("Añadir comando de verificación", default="", allow_empty=True)
-        if not cmd:
-            break
-        if cmd not in state.verify_cmds:
-            state.verify_cmds.append(cmd)
-            io.println(io.green(f"  ✓ Añadido: {cmd}"))
-
-    state.verify_timeout_seconds = io.ask_int(
-        "Timeout por comando de verificación (segundos)",
-        default=state.verify_timeout_seconds,
-        min_value=10,
-    )
-
-
-def _configure_policies_section(io: WizardIO, state: WizardState) -> None:
+def _configure_recipe_and_agents(
+    io: WizardIO,
+    state: WizardState,
+    env_info: dict[str, object],
+    discover_fn: DiscoverModelsFn,
+    total_steps: int,
+) -> None:
+    io.step_header(2, total_steps, "Receta de equipo (topología)")
     preset_options = [(p, f"{p:<13} — {PRESET_DESCRIPTIONS[p]}") for p in VALID_PRESETS]
     default_idx = list(VALID_PRESETS).index(state.preset) + 1
-    state.preset = io.ask_choice("Topología / preset por defecto", preset_options, default_index=default_idx)
+    state.preset = io.ask_choice("¿Cómo quieres organizar tu equipo?", preset_options, default_index=default_idx)
 
-    state.base_ref = io.ask_text("Rama o ref base desde la que nacen los worktrees", default=state.base_ref)
-    state.max_parallel = io.ask_int("Máximo de agentes en paralelo (max_parallel)", default=state.max_parallel, min_value=1, max_value=32)
-    state.max_attempts = io.ask_int("Máximo de intentos por tarea (max_attempts)", default=state.max_attempts, min_value=1, max_value=20)
-    default_esc = min(state.escalate_after, state.max_attempts)
-    state.escalate_after = io.ask_int(
-        "Escalar a `escalator` tras cuántos fallos del `worker` (escalate_after)",
-        default=default_esc,
-        min_value=0,
-        max_value=state.max_attempts,
-    )
-    state.review_enabled = io.ask_bool("¿Activar revisión independiente tras pasar verificación?", default=state.review_enabled)
-    state.auto_merge_integration = io.ask_bool(
-        "¿Fusionar tareas aprobadas automáticamente a la rama de integración?",
-        default=state.auto_merge_integration,
-    )
-    state.fail_fast = io.ask_bool("¿Detener nuevas tareas si alguna falla (fail_fast)?", default=state.fail_fast)
-    state.cleanup_worktrees = io.ask_bool(
-        "¿Limpiar worktrees temporales automáticamente al terminar cada ejecución?",
-        default=state.cleanup_worktrees,
-    )
+    io.step_header(3, total_steps, "Elegir agentes y modelos")
+    state.agents = {}
+    state.roles = {}
+    state.tournament_candidates = []
+
+    if state.preset == "lead-workers":
+        lead_ag = _prompt_agent_quick(
+            io,
+            purpose_title="1) Agente PRINCIPAL (planifica, escala fallos y revisa el código):",
+            alias_suffix="lead",
+            env_info=env_info,
+            existing_names=set(),
+            discover_fn=discover_fn,
+        )
+        assert lead_ag is not None
+        state.agents[lead_ag.name] = lead_ag
+
+        worker_ag = _prompt_agent_quick(
+            io,
+            purpose_title="2) Agente TRABAJADOR (ejecuta tareas en paralelo — ideal rápido/económico):",
+            alias_suffix="worker",
+            env_info=env_info,
+            existing_names=set(state.agents.keys()),
+            discover_fn=discover_fn,
+            allow_same_as=lead_ag.name,
+        )
+        if worker_ag is None:
+            worker_name = lead_ag.name
+        else:
+            state.agents[worker_ag.name] = worker_ag
+            worker_name = worker_ag.name
+
+        state.roles = {
+            "lead": lead_ag.name,
+            "spec": lead_ag.name,
+            "worker": worker_name,
+            "escalator": lead_ag.name,
+            "reviewer": lead_ag.name,
+            "judge": lead_ag.name,
+        }
+        state.tournament_candidates = list(state.agents.keys())
+
+    elif state.preset == "pipeline":
+        solo_ag = _prompt_agent_quick(
+            io,
+            purpose_title="Agente para todo el pipeline (Spec -> Código -> Tests -> Review):",
+            alias_suffix="main",
+            env_info=env_info,
+            existing_names=set(),
+            discover_fn=discover_fn,
+        )
+        assert solo_ag is not None
+        state.agents[solo_ag.name] = solo_ag
+        state.roles = {role: solo_ag.name for role in ("lead", "spec", "worker", "escalator", "reviewer", "judge")}
+        state.tournament_candidates = [solo_ag.name]
+
+    else:  # tournament
+        cand1 = _prompt_agent_quick(
+            io,
+            purpose_title="Candidato 1 del torneo (compite en paralelo):",
+            alias_suffix="c1",
+            env_info=env_info,
+            existing_names=set(),
+            discover_fn=discover_fn,
+        )
+        assert cand1 is not None
+        state.agents[cand1.name] = cand1
+        state.tournament_candidates.append(cand1.name)
+
+        cand2 = _prompt_agent_quick(
+            io,
+            purpose_title="Candidato 2 del torneo (compite en paralelo):",
+            alias_suffix="c2",
+            env_info=env_info,
+            existing_names=set(state.agents.keys()),
+            discover_fn=discover_fn,
+        )
+        assert cand2 is not None
+        state.agents[cand2.name] = cand2
+        state.tournament_candidates.append(cand2.name)
+
+        while io.ask_bool("¿Añadir otro candidato más al torneo?", default=False):
+            idx = len(state.tournament_candidates) + 1
+            extra = _prompt_agent_quick(
+                io,
+                purpose_title=f"Candidato {idx} del torneo:",
+                alias_suffix=f"c{idx}",
+                env_info=env_info,
+                existing_names=set(state.agents.keys()),
+                discover_fn=discover_fn,
+            )
+            if extra is not None:
+                state.agents[extra.name] = extra
+                state.tournament_candidates.append(extra.name)
+
+        state.roles = {
+            "lead": cand1.name,
+            "spec": cand1.name,
+            "worker": cand2.name,
+            "escalator": cand1.name,
+            "reviewer": cand1.name,
+            "judge": cand1.name,
+        }
 
 
-def _print_summary(io: WizardIO, state: WizardState, rendered_toml: str) -> None:
-    io.println("")
-    io.println(io.bold("Resumen de configuración:"))
+def _configure_verify_quick(io: WizardIO, state: WizardState, suggestions: list[str]) -> None:
     if state.global_mode:
-        io.println(f"  Destino:      Perfil global ({global_config_path()})")
-    else:
-        io.println(f"  Repositorio:  {state.repo_root}")
-    io.println(f"  Preset:       {state.preset} (paralelo={state.max_parallel}, intentos={state.max_attempts}, escalar tras={state.escalate_after})")
-    io.println(f"  Verificación: {', '.join(state.verify_cmds) if state.verify_cmds else '(ningún comando)'}")
-    if not state.global_mode:
-        io.println(f"  AGENTS.md:    {'sí' if state.with_agents_md else 'no'}  |  GitHub Action: {'sí' if state.with_workflow else 'no'}")
+        return
+    if suggestions:
+        io.println("Comandos de verificación detectados en este proyecto:")
+        for cmd in suggestions:
+            io.println(f"  - {io.cyan(cmd)}")
+        if io.ask_bool("¿Usarlos para verificar cada tarea automáticamente?", default=True):
+            state.verify_cmds = list(suggestions)
+            return
+    cmd = io.ask_text(
+        "Comando de tests/verificación (ej. pytest -q, npm test — Enter para omitir)",
+        default="",
+        allow_empty=True,
+    )
+    if cmd:
+        state.verify_cmds = [cmd]
+
+
+def _advanced_menu(
+    io: WizardIO,
+    state: WizardState,
+    env_info: dict[str, object],
+    discover_fn: DiscoverModelsFn,
+) -> None:
+    """Optional advanced settings menu — only visited when the user explicitly requests it."""
+    while True:
+        io.println("")
+        io.println(io.bold(io.cyan("--- Ajustes avanzados ---")))
+        opts: list[tuple[str, str]] = [
+            ("exec", f"Paralelismo, intentos, escalado y rama base (paralelo={state.max_parallel}, intentos={state.max_attempts}, escalar={state.escalate_after}, base={state.base_ref})"),
+            ("flags", f"Revisión, merge y limpieza (review={state.review_enabled}, auto_merge={state.auto_merge_integration}, fail_fast={state.fail_fast}, cleanup={state.cleanup_worktrees})"),
+            ("roles", "Reasignar roles individuales o añadir un agente extra"),
+            ("verify", f"Comandos de verificación y timeout ({len(state.verify_cmds)} cmd, {state.verify_timeout_seconds}s)"),
+            ("preview", "Ver vista previa completa de team.toml"),
+            ("back", "Volver al resumen"),
+        ]
+        if not state.global_mode:
+            opts.insert(
+                4,
+                ("templates", f"Plantillas del proyecto (AGENTS.md={'sí' if state.with_agents_md else 'no'}, GitHub Action={'sí' if state.with_workflow else 'no'})"),
+            )
+
+        pick = io.ask_choice("¿Qué ajuste avanzado quieres cambiar?", opts, default_index=len(opts))
+        if pick == "back":
+            return
+        if pick == "exec":
+            state.base_ref = io.ask_text("Rama/ref base", default=state.base_ref)
+            state.max_parallel = io.ask_int("Máximo en paralelo (max_parallel)", default=state.max_parallel, min_value=1, max_value=32)
+            state.max_attempts = io.ask_int("Máximo de intentos por tarea (max_attempts)", default=state.max_attempts, min_value=1, max_value=20)
+            state.escalate_after = io.ask_int(
+                "Escalar a `escalator` tras cuántos fallos (escalate_after)",
+                default=min(state.escalate_after, state.max_attempts),
+                min_value=0,
+                max_value=state.max_attempts,
+            )
+        elif pick == "flags":
+            state.review_enabled = io.ask_bool("¿Activar revisión independiente (review_enabled)?", default=state.review_enabled)
+            state.auto_merge_integration = io.ask_bool("¿Fusionar automáticamente a la rama de integración?", default=state.auto_merge_integration)
+            state.fail_fast = io.ask_bool("¿Detener nuevas tareas si una falla (fail_fast)?", default=state.fail_fast)
+            state.cleanup_worktrees = io.ask_bool("¿Limpiar worktrees temporales al terminar?", default=state.cleanup_worktrees)
+            if state.review_enabled and "reviewer" not in state.roles and state.agents:
+                state.roles["reviewer"] = state.roles.get("lead") or next(iter(state.agents))
+        elif pick == "roles":
+            if io.ask_bool("¿Añadir un agente adicional al catálogo antes de asignar roles?", default=False):
+                extra = _prompt_agent_quick(
+                    io,
+                    purpose_title="Nuevo agente adicional:",
+                    alias_suffix="extra",
+                    env_info=env_info,
+                    existing_names=set(state.agents.keys()),
+                    discover_fn=discover_fn,
+                )
+                if extra is not None:
+                    state.agents[extra.name] = extra
+            names = list(state.agents.keys())
+            ag_opts = [
+                (n, f"{n:<20} ({ag.preset or ag.adapter}" + (f": {ag.model}" if ag.model else "") + ")")
+                for n, ag in state.agents.items()
+            ]
+            for role in ("lead", "spec", "worker", "escalator", "reviewer", "judge"):
+                if role == "reviewer" and not state.review_enabled:
+                    continue
+                cur = state.roles.get(role)
+                def_idx = names.index(cur) + 1 if cur in names else 1
+                io.println(io.dim(f"\n  {role}: {ROLE_DESCRIPTIONS[role]}"))
+                state.roles[role] = io.ask_choice(f"Agente para `{role}`", ag_opts, default_index=def_idx)
+        elif pick == "verify":
+            if state.verify_cmds:
+                io.println("Comandos actuales: " + ", ".join(state.verify_cmds))
+                if io.ask_bool("¿Limpiar lista actual?", default=False):
+                    state.verify_cmds = []
+            while True:
+                cmd = io.ask_text("Añadir comando (Enter vacío para terminar)", default="", allow_empty=True)
+                if not cmd:
+                    break
+                if cmd not in state.verify_cmds:
+                    state.verify_cmds.append(cmd)
+            state.verify_timeout_seconds = io.ask_int(
+                "Timeout por comando (segundos)",
+                default=state.verify_timeout_seconds,
+                min_value=10,
+            )
+        elif pick == "templates":
+            state.with_agents_md = io.ask_bool("¿Crear plantilla AGENTS.md?", default=state.with_agents_md)
+            state.with_workflow = io.ask_bool("¿Crear .github/workflows/agent-team.yml?", default=state.with_workflow)
+        elif pick == "preview":
+            io.println("")
+            io.println(io.dim("-" * 70))
+            for line in render_team_toml(state).rstrip("\n").splitlines():
+                io.println(f"  {line}")
+            io.println(io.dim("-" * 70))
+
+
+def _print_compact_summary(io: WizardIO, state: WizardState) -> None:
     io.println("")
-    target_label = str(global_config_path()) if state.global_mode else ".agent-team/team.toml"
-    io.println(io.bold(f"Vista previa de `{target_label}`:"))
-    io.println(io.dim("-" * 68))
-    for line in rendered_toml.rstrip("\n").splitlines():
-        io.println(f"  {line}")
-    io.println(io.dim("-" * 68))
+    io.println(io.bold("Resumen del equipo configurado:"))
+    dest = f"Perfil global ({global_config_path()})" if state.global_mode else str(state.repo_root / ".agent-team" / "team.toml")
+    io.println(f"  Destino:      {dest}")
+    io.println(f"  Topología:    {state.preset}")
+    io.println(
+        f"  Políticas:    paralelo={state.max_parallel}, intentos={state.max_attempts}, "
+        f"escalar tras {state.escalate_after} fallos, review={'sí' if state.review_enabled else 'no'}"
+    )
+    io.println(f"  Verificación: {', '.join(state.verify_cmds) if state.verify_cmds else '(sin comandos aún)'}")
+    io.println("  Agentes:")
+    for name, ag in state.agents.items():
+        model_label = ag.model or "(default CLI)"
+        bound = [r for r, target in state.roles.items() if target == name]
+        roles_txt = ", ".join(bound) if bound else "-"
+        io.println(f"    - {io.bold(name):<24} [{ag.preset or ag.adapter}] modelo={model_label}  -> roles: {roles_txt}")
 
 
 def run_setup_wizard(
@@ -734,19 +909,21 @@ def run_setup_wizard(
     *,
     global_mode: bool = False,
     io: WizardIO | None = None,
+    discover_models_fn: DiscoverModelsFn | None = None,
 ) -> int:
-    """Run the interactive step-by-step configuration menu and write validated files."""
+    """Run the streamlined 4-step interactive setup wizard with optional advanced menu."""
     io = io or WizardIO()
-    total_steps = 8
+    discover_fn = discover_models_fn or discover_models
+    total_steps = 4
 
     try:
         io.banner(
-            "agent-team — Menú interactivo de configuración",
-            "Te iré preguntando cada opción paso a paso hasta dejar tu equipo listo.",
+            "agent-team — Configuración rápida del equipo",
+            "Solo 4 pasos con valores recomendados listos (y menú avanzado opcional).",
         )
 
-        # Paso 1: Destino (perfil global o repositorio Git) y archivos plantilla
-        io.step_header(1, total_steps, "Destino y archivos base")
+        # Paso 1/4: Destino
+        io.step_header(1, total_steps, "Destino")
         start_dir = (initial_path or Path.cwd()).expanduser().resolve()
         home_dir = Path.home().resolve()
         is_git_here = True
@@ -759,15 +936,14 @@ def run_setup_wizard(
         if not global_mode and not is_git_here and start_dir == home_dir:
             io.println(
                 io.yellow(
-                    "  ! Estás en tu carpeta personal ($HOME), que no es un repositorio Git.\n"
-                    "    No conviene crear AGENTS.md ni .github/ sueltos en $HOME."
+                    "  ! Estás en tu carpeta personal ($HOME), que no es un repositorio Git."
                 )
             )
             scope = io.ask_choice(
-                "¿Dónde quieres guardar la configuración?",
+                "¿Dónde guardamos la configuración?",
                 [
-                    ("global", f"Perfil global reutilizable ({global_config_path()}) — válido para todos tus repos"),
-                    ("project", "Elegir la ruta de un repositorio Git concreto (ej. ~/Projects/mi-repo)"),
+                    ("global", f"Perfil global ({global_config_path()}) — sirve para todos tus proyectos (Recomendado)"),
+                    ("project", "En un repositorio Git concreto (ej. ~/Projects/mi-repo)"),
                 ],
                 default_index=1,
             )
@@ -777,18 +953,15 @@ def run_setup_wizard(
         if global_mode:
             cfg_target = global_config_path()
             repo_root = cfg_target.parent
-            io.println(io.green(f"  ✓ Modo perfil global: {cfg_target}"))
+            io.println(io.green(f"  ✓ Perfil global: {cfg_target}"))
             if cfg_target.is_file():
-                if not io.ask_bool(
-                    f"Ya existe {cfg_target}. ¿Sobrescribirlo con la nueva configuración?",
-                    default=True,
-                ):
-                    io.println(io.yellow("Configuración cancelada sin cambios."))
+                if not io.ask_bool(f"Ya existe {cfg_target}. ¿Sobrescribirlo?", default=True):
+                    io.println(io.yellow("Cancelado sin cambios."))
                     return 0
             with_agents_md = False
             with_workflow = False
         else:
-            raw_path = io.ask_text("Directorio del repositorio destino", default=str(detected_root))
+            raw_path = io.ask_text("Repositorio destino", default=str(detected_root))
             target_dir = Path(raw_path).expanduser().resolve()
             if not target_dir.exists():
                 if io.ask_bool(f"El directorio {target_dir} no existe. ¿Crearlo?", default=True):
@@ -796,105 +969,72 @@ def run_setup_wizard(
                 else:
                     io.println(io.yellow("Cancelado."))
                     return 1
-
             try:
                 repo_root = git_ops.resolve_repo_root(target_dir)
-                io.println(io.green(f"  ✓ Repositorio Git detectado: {repo_root}"))
+                io.println(io.green(f"  ✓ Repo Git: {repo_root}"))
             except git_ops.GitError:
                 repo_root = target_dir
-                io.println(io.yellow("  ! Aviso: este directorio aún no es un repo Git (recuerda ejecutar `git init`)."))
+                io.println(io.yellow("  ! Aviso: aún no es un repo Git (recuerda ejecutar `git init`)."))
 
             existing_cfg = repo_root / ".agent-team" / "team.toml"
             if existing_cfg.is_file():
-                if not io.ask_bool(
-                    f"Ya existe {existing_cfg}. ¿Sobrescribirlo con la nueva configuración?",
-                    default=True,
-                ):
-                    io.println(io.yellow("Configuración cancelada sin cambios."))
+                if not io.ask_bool(f"Ya existe {existing_cfg}. ¿Sobrescribirlo?", default=True):
+                    io.println(io.yellow("Cancelado sin cambios."))
                     return 0
+            with_agents_md = True
+            with_workflow = True
 
-            with_agents_md = io.ask_bool("¿Crear/mantener plantilla AGENTS.md en el repositorio?", default=True)
-            with_workflow = io.ask_bool("¿Instalar workflow de GitHub Actions (.github/workflows/agent-team.yml)?", default=True)
-
-        # Detección silenciosa del entorno
         env_info = detect_environment(repo_root)
         clis: dict[str, str | None] = env_info["clis"]  # type: ignore[assignment]
         http_ready: dict[str, bool] = env_info["http"]  # type: ignore[assignment]
         installed_clis = [k for k, v in clis.items() if v]
         ready_apis = [k for k, v in http_ready.items() if v]
-        io.println("")
-        io.println(io.dim("Entorno detectado:"))
-        io.println(f"  CLIs locales encontrados: {', '.join(installed_clis) if installed_clis else 'ninguno'}")
-        io.println(f"  APIs/Ollama listas:       {', '.join(ready_apis) if ready_apis else 'ninguna detectada'}")
+        io.println(
+            io.dim(
+                f"  Detectado -> CLIs: {', '.join(installed_clis) or 'ninguno'} | "
+                f"APIs/Ollama: {', '.join(ready_apis) or 'ninguna'}"
+            )
+        )
 
         state = WizardState(
             repo_root=repo_root,
             global_mode=global_mode,
             with_agents_md=with_agents_md,
             with_workflow=with_workflow,
-            force_overwrite=True,
         )
 
-        # Paso 2: Topología y políticas
-        io.step_header(2, total_steps, "Topología, paralelismo y políticas de escalado")
-        _configure_policies_section(io, state)
+        # Paso 2 y Paso 3: Receta + Agentes/Modelos
+        _configure_recipe_and_agents(io, state, env_info, discover_fn, total_steps)
 
-        # Paso 3: Agentes
-        io.step_header(3, total_steps, "Catálogo de agentes (CLIs y/o APIs HTTP)")
-        _configure_agents_section(io, state, env_info)
-
-        # Paso 4: Roles
-        io.step_header(4, total_steps, "Asignación de roles del equipo")
-        _configure_roles_section(io, state)
-
-        # Paso 5: Verificación objetiva
-        io.step_header(5, total_steps, "Comandos de verificación objetiva (tests / lint)")
+        # Paso 4/4: Verificación rápida + Resumen + Guardar / Avanzado
+        io.step_header(4, total_steps, "Verificación y guardar")
         suggestions: list[str] = env_info["verify_suggestions"]  # type: ignore[assignment]
-        _configure_verify_section(io, state, suggestions)
+        _configure_verify_quick(io, state, suggestions)
 
-        # Paso 6: Revisión final con bucle de edición
         while True:
-            io.step_header(6, total_steps, "Revisión final antes de guardar")
-            rendered_toml = render_team_toml(state)
-            _print_summary(io, state, rendered_toml)
-            decision = io.ask_choice(
-                "¿Confirmas esta configuración?",
+            _print_compact_summary(io, state)
+            action = io.ask_choice(
+                "¿Qué quieres hacer?",
                 [
-                    ("save", "Guardar todo y validar configuración"),
-                    ("policies", "Editar topología, paralelismo o políticas"),
-                    ("agents", "Añadir o quitar agentes"),
-                    ("roles", "Reasignar roles"),
-                    ("verify", "Editar comandos de verificación"),
+                    ("save", "Guardar y comprobar configuración (Recomendado)"),
+                    ("agents", "Cambiar receta, agentes o modelos"),
+                    ("advanced", "Ajustes avanzados (paralelismo, escalado, roles, tests, plantillas)"),
                     ("cancel", "Cancelar sin guardar"),
                 ],
                 default_index=1,
             )
-            if decision == "save":
+            if action == "save":
                 break
-            if decision == "cancel":
-                io.println(io.yellow("Configuración cancelada sin escribir archivos."))
+            if action == "cancel":
+                io.println(io.yellow("Cancelado sin escribir archivos."))
                 return 0
-            if decision == "policies":
-                _configure_policies_section(io, state)
-                if state.review_enabled and "reviewer" not in state.roles and state.agents:
-                    state.roles["reviewer"] = state.roles.get("lead") or next(iter(state.agents))
-            elif decision == "agents":
-                _configure_agents_section(io, state, env_info)
-                # Ensure roles and tournament candidates still reference existing agents
-                fallback = next(iter(state.agents))
-                for role, assigned in list(state.roles.items()):
-                    if assigned not in state.agents:
-                        state.roles[role] = fallback
-                state.tournament_candidates = [
-                    c for c in state.tournament_candidates if c in state.agents
-                ] or list(state.agents.keys())
-            elif decision == "roles":
-                _configure_roles_section(io, state)
-            elif decision == "verify":
-                _configure_verify_section(io, state, suggestions)
+            if action == "agents":
+                _configure_recipe_and_agents(io, state, env_info, discover_fn, total_steps)
+            elif action == "advanced":
+                _advanced_menu(io, state, env_info, discover_fn)
 
-        # Paso 7: Escribir archivos y validar con load_config()
-        io.step_header(7, total_steps, "Guardando y validando configuración")
+        # Guardar y validar con load_config()
+        rendered_toml = render_team_toml(state)
         if state.global_mode:
             cfg_path = global_config_path()
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -912,52 +1052,50 @@ def run_setup_wizard(
             cfg_path.write_text(rendered_toml, encoding="utf-8")
             scaffold_results[".agent-team/team.toml"] = "written"
 
-        # Validate generated file through the real config loader
         loaded = load_config(cfg_path)
+        io.println("")
         for rel, status in scaffold_results.items():
             io.println(f"  [{status:<9}] {rel}")
         io.println(
             io.green(
-                f"\n  ✓ Validación correcta: {cfg_path} "
+                f"\n  ✓ Guardado y validado: {cfg_path} "
                 f"(preset='{loaded.preset}', agentes={len(loaded.agents)})"
             )
         )
 
-        # Paso 8: Diagnóstico y dry-run opcional
-        io.step_header(8, total_steps, "Comprobación final")
-        if io.ask_bool("¿Ejecutar `agent-team doctor` ahora?", default=True):
-            _healthy, lines = run_doctor(state.repo_root, config_override=cfg_path)
-            for line in lines:
-                io.println(f"  {line}")
+        # Diagnóstico automático rápido
+        _healthy, lines = run_doctor(state.repo_root, config_override=cfg_path)
+        io.println("")
+        for line in lines:
+            io.println(f"  {line}")
 
-        can_dry_run = False
+        # Dry-run opcional solo si estamos en un repo Git con commits
         if not state.global_mode:
             try:
                 git_ops.resolve_commit_sha(state.repo_root, "HEAD")
-                can_dry_run = True
+                has_commits = True
             except git_ops.GitError:
-                can_dry_run = False
-
-        if can_dry_run and io.ask_bool(
-            "¿Ejecutar un smoke test `--dry-run --cleanup` (sin gastar tokens) para verificar worktrees?",
-            default=False,
-        ):
-            mock_cfg = build_mock_config(preset=state.preset)
-            orch = Orchestrator(repo_root=state.repo_root, config=mock_cfg, log=io.println)
-            res = orch.run("Setup wizard smoke test", cleanup_override=True)
-            if res.status == "completed":
-                io.println(io.green(f"  ✓ Smoke test completado ({res.run_id})."))
-            else:
-                io.println(io.red(f"  ✗ Smoke test falló: {res.error}"))
+                has_commits = False
+            if has_commits and io.ask_bool(
+                "\n¿Probar ahora con un `--dry-run --cleanup` (sin gastar tokens)?",
+                default=False,
+            ):
+                mock_cfg = build_mock_config(preset=state.preset)
+                orch = Orchestrator(repo_root=state.repo_root, config=mock_cfg, log=io.println)
+                res = orch.run("Setup wizard smoke test", cleanup_override=True)
+                if res.status == "completed":
+                    io.println(io.green(f"  ✓ Smoke test completado ({res.run_id})."))
+                else:
+                    io.println(io.red(f"  ✗ Smoke test falló: {res.error}"))
 
         io.println("")
-        io.println(io.bold("¡Todo listo! Ya puedes lanzar tu equipo con:"))
+        io.println(io.bold("¡Listo! Ya puedes lanzar tu equipo con:"))
         if state.global_mode:
-            io.println(io.cyan('  cd /ruta/a/tu/proyecto-git && agent-team run "Describe tu objetivo aquí"'))
+            io.println(io.cyan('  cd /ruta/a/tu/proyecto-git && agent-team run "Tu objetivo"'))
         else:
-            io.println(io.cyan(f'  agent-team run "Describe tu objetivo aquí" --repo "{state.repo_root}"'))
+            io.println(io.cyan(f'  agent-team run "Tu objetivo" --repo "{state.repo_root}"'))
         return 0
 
     except (KeyboardInterrupt, EOFError):
-        io.println("\n" + io.yellow("Configuración cancelada por el usuario."))
+        io.println("\n" + io.yellow("Configuración cancelada."))
         return 130
