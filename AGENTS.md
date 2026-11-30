@@ -11,7 +11,7 @@ This repository implements `agent-team`, a zero-dependency Python 3.11+ multi-ag
 - `src/agent_team/scheduler.py` — DAG validator, parallel `ThreadPoolExecutor` scheduler, automatic escalation (`worker -> escalator`), and fresh-context review loop.
 - `src/agent_team/presets.py` — High-level `Orchestrator` implementing `lead-workers`, `pipeline`, and `tournament`.
 - `src/agent_team/state.py` — Atomic `.agent-team/runs/<run-id>/run.json` persistence and audit artifact storage.
-- `src/agent_team/scaffold.py`, `model_discovery.py`, `setup_wizard.py` & `cli.py` — `init`, live model discovery, 4-step `setup`/`menu` wizard, `doctor`, and full CLI surface.
+- `src/agent_team/scaffold.py`, `model_discovery.py`, `tui.py`, `setup_wizard.py` & `cli.py` — `init`, live model discovery, arrow-key TUI widgets, 4-step `setup`/`menu` wizard, `doctor`, and full CLI surface.
 - `src/agent_team/assets/` — Packaged role prompts (`roles/*.md`) and templates (`templates/*`).
 
 ## Constraints

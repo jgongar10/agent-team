@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from agent_team import git_ops
+from agent_team import git_ops, tui
 from agent_team.config import (
     CLI_PRESETS,
     HTTP_PRESETS,
@@ -93,6 +93,7 @@ class WizardIO:
         input_fn: InputFn | None = None,
         output_fn: OutputFn | None = None,
         use_color: bool | None = None,
+        interactive_keys: bool | None = None,
     ) -> None:
         self.input_fn: InputFn = input_fn or input
         self.output_fn: OutputFn = output_fn or (lambda text="": print(text, flush=True))
@@ -100,6 +101,12 @@ class WizardIO:
             self.use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         else:
             self.use_color = use_color
+        if interactive_keys is None:
+            self.interactive_keys = (
+                input_fn is None and output_fn is None and tui.is_interactive_tty()
+            )
+        else:
+            self.interactive_keys = interactive_keys
 
     def _style(self, text: str, code: str) -> str:
         if not self.use_color:
@@ -163,6 +170,8 @@ class WizardIO:
             return value
 
     def ask_bool(self, prompt: str, *, default: bool = True) -> bool:
+        if self.interactive_keys:
+            return tui.confirm_menu(prompt, default=default, use_color=self.use_color)
         hint = "S/n" if default else "s/N"
         while True:
             raw = self.input_fn(f"{prompt} [{hint}]: ").strip().lower()
@@ -207,6 +216,13 @@ class WizardIO:
         *,
         default_index: int = 1,
     ) -> str:
+        if self.interactive_keys:
+            return tui.select_menu(
+                prompt,
+                options,
+                default_index=max(0, default_index - 1),
+                use_color=self.use_color,
+            )
         for idx, (_value, label) in enumerate(options, start=1):
             marker = self.green("*") if idx == default_index else " "
             self.println(f"  {marker} {idx}) {label}")
@@ -388,6 +404,24 @@ def _pick_model(
             raw = io.ask_text("Modelo opcional (Enter = default del CLI)", default="", allow_empty=True)
             return raw or None
         return io.ask_text("Nombre del modelo")
+
+    if io.interactive_keys:
+        pinned_top = (
+            ("__DEFAULT__", "Usar el modelo por defecto del CLI") if allow_default_none else None
+        )
+        pinned_bottom = ("__MANUAL__", "Escribir otro ID manualmente...")
+        picked = tui.searchable_select_menu(
+            f"Modelo ({source})",
+            [(opt.id, opt.display()) for opt in all_models],
+            pinned_top=pinned_top,
+            pinned_bottom=pinned_bottom,
+            use_color=io.use_color,
+        )
+        if picked == "__DEFAULT__":
+            return None
+        if picked == "__MANUAL__":
+            return io.ask_text("Escribe el ID exacto del modelo")
+        return picked
 
     active_list = list(all_models)
     active_filter = ""
