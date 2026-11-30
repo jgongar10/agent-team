@@ -42,11 +42,12 @@ pip install -e .
 ```bash
 cd /ruta/a/tu/proyecto
 
-# 1. Instala .agent-team/team.toml, roles, AGENTS.md y workflow de GitHub Actions
-agent-team init
+# 1. Abre el menú interactivo paso a paso (configura topología, agentes, roles, tests y valida todo)
+agent-team setup
+# (también funciona con `agent-team menu` o `agent-team init --interactive`)
 
-# 2. Comprueba git, gh, CLIs instalados y variables de entorno de APIs
-agent-team doctor
+# 2. O si prefieres generar la plantilla por defecto sin preguntas:
+agent-team init
 
 # 3. Prueba el flujo completo (DAG + git worktrees + integración) sin gastar tokens
 agent-team run "Añadir módulo de utilidades" --dry-run
@@ -134,7 +135,8 @@ Tu repo (rama actual intacta)
 
 | Comando | Descripción |
 | :--- | :--- |
-| `agent-team init [ruta]` | Inicializa `.agent-team/team.toml`, roles, `AGENTS.md` y GitHub Action |
+| `agent-team setup` / `menu` | Menú interactivo paso a paso para configurar todo el equipo y validarlo |
+| `agent-team init [ruta]` | Inicializa `.agent-team/team.toml`, roles, `AGENTS.md` y GitHub Action (`-i` abre el menú) |
 | `agent-team doctor` | Verifica `git`, `gh`, configuración, binarios CLI y variables de entorno |
 | `agent-team run "<objetivo>"` | Lanza una ejecución (`--preset`, `--dry-run`, `--max-parallel`, `--no-review`, `--open-pr`, `--cleanup`) |
 | `agent-team resume <run-id>` | Reanuda una ejecución interrumpida o parcialmente completada |

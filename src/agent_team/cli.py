@@ -19,6 +19,7 @@ from agent_team.config import (
 from agent_team.models import RunState
 from agent_team.presets import Orchestrator
 from agent_team.scaffold import init_project, run_doctor
+from agent_team.setup_wizard import run_setup_wizard
 from agent_team.state import RunStore
 
 
@@ -71,6 +72,8 @@ def _load_or_mock_config(repo_root: Path, args: argparse.Namespace):
 
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.path).expanduser().resolve()
+    if args.interactive:
+        return run_setup_wizard(target)
     results = init_project(
         target,
         force=args.force,
@@ -81,10 +84,15 @@ def _cmd_init(args: argparse.Namespace) -> int:
     for rel, status in results.items():
         print(f"  [{status:<9}] {rel}")
     print("\nNext steps:")
-    print("  1. Edit .agent-team/team.toml to choose your agents and verify commands.")
+    print("  1. Run `agent-team setup` for an interactive configuration menu, or edit .agent-team/team.toml.")
     print("  2. Run `agent-team doctor` to verify tools & API keys.")
     print('  3. Test safely with `agent-team run "Smoke test" --dry-run`.')
     return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    target = Path(args.path).expanduser().resolve()
+    return run_setup_wizard(target)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -189,10 +197,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Bootstrap team.toml, role prompts, AGENTS.md, and CI workflow")
     p_init.add_argument("path", nargs="?", default=".", help="Target repository directory")
+    p_init.add_argument("-i", "--interactive", action="store_true", help="Launch step-by-step interactive setup menu")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing files")
     p_init.add_argument("--no-workflow", action="store_true", help="Skip .github/workflows/agent-team.yml")
     p_init.add_argument("--no-agents-md", action="store_true", help="Skip AGENTS.md template")
     p_init.set_defaults(func=_cmd_init)
+
+    p_setup = sub.add_parser(
+        "setup",
+        aliases=["menu"],
+        help="Interactive step-by-step menu to configure your entire agent team",
+    )
+    p_setup.add_argument("path", nargs="?", default=".", help="Target repository directory")
+    p_setup.set_defaults(func=_cmd_setup)
 
     p_run = sub.add_parser("run", help="Start a new multi-agent run")
     p_run.add_argument("goal", help="High-level objective for the agent team")
