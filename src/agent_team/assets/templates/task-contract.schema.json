@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jgongar10/agent-team/task-contract.schema.json",
+  "title": "Agent Team Task Plan Contract",
+  "type": "object",
+  "required": ["tasks"],
+  "properties": {
+    "plan_summary": {
+      "type": "string",
+      "description": "High-level architectural summary of the task breakdown."
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "description"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]*$",
+            "description": "Unique slug identifier used for DAG dependencies and git branch names."
+          },
+          "title": {
+            "type": "string",
+            "description": "Short imperative task title."
+          },
+          "description": {
+            "type": "string",
+            "description": "Self-contained implementation brief for the isolated worker."
+          },
+          "depends_on": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "scope_files": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "acceptance_criteria": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "verify_cmds": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          }
+        }
+      }
+    }
+  }
+}

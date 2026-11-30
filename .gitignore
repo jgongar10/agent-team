@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+.coverage
+
+# Agent Team runtime artifacts
+.agent-team/runs/
+.agent-team/worktrees/
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

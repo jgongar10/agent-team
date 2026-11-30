@@ -1,0 +1,96 @@
+# =============================================================================
+# agent-team configuration (.agent-team/team.toml)
+# =============================================================================
+# Edit [roles], [verify], and [agents.*] to match your preferred CLIs / APIs.
+# Run `agent-team doctor` to check binaries and API keys before launching a run.
+# Run `agent-team run "Your goal" --dry-run` to test the full git worktree flow offline.
+
+[team]
+# Presets: "lead-workers" | "pipeline" | "tournament"
+preset = "lead-workers"
+base_ref = "HEAD"
+max_parallel = 3
+max_attempts = 4
+# Attempts 1..escalate_after run on `worker`; attempts > escalate_after escalate to `escalator`.
+escalate_after = 2
+review_enabled = true
+auto_merge_integration = true
+cleanup_worktrees = false
+fail_fast = false
+
+[verify]
+# Objective verification commands executed in each task's isolated git worktree.
+# Replace these with your project's real test / lint / typecheck commands.
+commands = [
+  # "pytest -q",
+  # "npm test",
+]
+timeout_seconds = 300
+
+[roles]
+# Map each logical role to any agent defined under [agents.<name>] below.
+lead = "frontier_cli"
+spec = "frontier_cli"
+worker = "fast_cli"
+escalator = "frontier_cli"
+reviewer = "reviewer_api"
+judge = "reviewer_api"
+
+[tournament]
+# Used only when preset = "tournament" (best-of-N parallel candidates).
+candidates = ["fast_cli", "frontier_cli"]
+
+# -----------------------------------------------------------------------------
+# Agent definitions — mix local CLIs and direct HTTP APIs freely!
+# Built-in CLI presets:  claude | codex | gemini | opencode | aider
+# Built-in HTTP presets: openai | openrouter | ollama | gemini | anthropic
+# -----------------------------------------------------------------------------
+
+[agents.frontier_cli]
+adapter = "cli"
+preset = "claude"
+timeout_seconds = 900
+
+[agents.fast_cli]
+adapter = "cli"
+preset = "codex"
+timeout_seconds = 600
+
+[agents.reviewer_api]
+adapter = "http"
+preset = "openai"
+model = "gpt-4.1"
+temperature = 0.0
+timeout_seconds = 180
+
+# --- Alternative examples (uncomment to use) ---------------------------------
+
+# [agents.opencode_worker]
+# adapter = "cli"
+# preset = "opencode"
+# model = "openai/gpt-4.1-mini"
+
+# [agents.gemini_cli]
+# adapter = "cli"
+# preset = "gemini"
+# model = "gemini-2.5-pro"
+
+# [agents.openrouter_api]
+# adapter = "http"
+# preset = "openrouter"
+# model = "anthropic/claude-sonnet-4"
+
+# [agents.anthropic_api]
+# adapter = "http"
+# preset = "anthropic"
+# model = "claude-sonnet-4-20250514"
+
+# [agents.local_ollama]
+# adapter = "http"
+# preset = "ollama"
+# model = "qwen2.5-coder:14b"
+
+# [agents.custom_cli]
+# adapter = "cli"
+# command = ["my-agent-cli", "--prompt-file", "{prompt_file}"]
+# input_mode = "file"

@@ -1,0 +1,501 @@
+"""DAG validation, isolated worktree task execution, escalation, and parallel scheduling."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
+from typing import Callable
+
+from agent_team import git_ops
+from agent_team.adapters import AgentRequest, create_adapter
+from agent_team.models import (
+    AgentSpec,
+    AttemptRecord,
+    RunState,
+    TaskSpec,
+    TaskState,
+    TeamConfig,
+    utc_now_iso,
+)
+from agent_team.prompts import (
+    OutputParseError,
+    build_reviewer_brief,
+    build_worker_brief,
+    collect_repo_snapshot,
+    load_role_prompt,
+    parse_review_result,
+)
+from agent_team.state import RunStore
+from agent_team.verifier import run_verification
+
+LogCallback = Callable[[str], None]
+
+
+class DAGError(ValueError):
+    """Raised when a task plan contains cycles or invalid dependencies."""
+
+
+def validate_dag(tasks: list[TaskSpec]) -> list[str]:
+    """Validate task dependencies and return a topological task ID ordering."""
+    by_id = {t.id: t for t in tasks}
+    in_degree: dict[str, int] = {t.id: 0 for t in tasks}
+    dependents: dict[str, list[str]] = {t.id: [] for t in tasks}
+
+    for task in tasks:
+        for dep in task.depends_on:
+            if dep == task.id:
+                raise DAGError(f"Task '{task.id}' cannot depend on itself.")
+            if dep not in by_id:
+                raise DAGError(f"Task '{task.id}' depends on unknown task '{dep}'.")
+            in_degree[task.id] += 1
+            dependents[dep].append(task.id)
+
+    queue: deque[str] = deque(tid for tid, deg in in_degree.items() if deg == 0)
+    order: list[str] = []
+    while queue:
+        current = queue.popleft()
+        order.append(current)
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if len(order) != len(tasks):
+        cyclic = sorted(tid for tid, deg in in_degree.items() if deg > 0)
+        raise DAGError(f"Cycle detected in task DAG involving: {', '.join(cyclic)}.")
+
+    return order
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+class TaskExecutor:
+    """Executes a single task in an isolated git worktree with verification, escalation, and review."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        config: TeamConfig,
+        store: RunStore,
+        state: RunState,
+        git_lock: threading.Lock,
+        log: LogCallback,
+    ) -> None:
+        self.repo_root = repo_root
+        self.config = config
+        self.store = store
+        self.state = state
+        self.git_lock = git_lock
+        self.log = log
+
+    def _resolve_agent_for_attempt(
+        self,
+        attempt: int,
+        forced_agent: AgentSpec | None = None,
+    ) -> tuple[str, AgentSpec]:
+        if forced_agent is not None:
+            return "worker", forced_agent
+
+        if attempt > self.config.escalate_after and "escalator" in self.config.roles:
+            return "escalator", self.config.agent_for_role("escalator")
+        return "worker", self.config.agent_for_role("worker")
+
+    def execute_task(
+        self,
+        task_id: str,
+        *,
+        start_ref: str,
+        merge_into_integration: bool = True,
+        forced_agent: AgentSpec | None = None,
+        review_override: bool | None = None,
+    ) -> TaskState:
+        """Run attempts for `task_id` until it passes verify + review or hits max_attempts."""
+        task_state = self.state.tasks[task_id]
+        task_spec = task_state.spec
+        branch = task_state.branch or f"agent-team/{self.state.run_id}/{task_id}"
+        worktree_path = (
+            Path(task_state.worktree_path)
+            if task_state.worktree_path
+            else (self.repo_root / self.config.worktree_root / self.state.run_id / task_id).resolve()
+        )
+
+        with self.git_lock:
+            git_ops.create_worktree(self.repo_root, worktree_path, branch, start_ref)
+            task_state.branch = branch
+            task_state.worktree_path = str(worktree_path)
+            task_state.status = "running"
+            self.store.save_state(self.state)
+
+        verify_cmds = _dedupe_preserve_order(self.config.verify_cmds + task_spec.verify_cmds)
+        review_enabled = (
+            self.config.review_enabled if review_override is None else review_override
+        )
+        previous_feedback = task_state.attempts[-1].feedback if task_state.attempts else ""
+        start_attempt = len(task_state.attempts) + 1
+
+        for attempt in range(start_attempt, self.config.max_attempts + 1):
+            role, agent_spec = self._resolve_agent_for_attempt(attempt, forced_agent=forced_agent)
+            adapter = create_adapter(agent_spec)
+            started_iso = utc_now_iso()
+            started_mono = time.monotonic()
+
+            if role == "escalator" and attempt == self.config.escalate_after + 1:
+                self.log(
+                    f"[{task_id}] Escalating after {self.config.escalate_after} failed attempt(s) "
+                    f"-> agent '{agent_spec.name}' (attempt {attempt}/{self.config.max_attempts})"
+                )
+            else:
+                self.log(
+                    f"[{task_id}] Running role '{role}' via agent '{agent_spec.name}' "
+                    f"(attempt {attempt}/{self.config.max_attempts})"
+                )
+
+            role_prompt = load_role_prompt(role, self.repo_root, self.config.roles_dir)
+            prev_diff = git_ops.get_worktree_diff(worktree_path, base_ref="HEAD") if attempt > 1 else ""
+            snapshot = (
+                collect_repo_snapshot(worktree_path, scope_files=task_spec.scope_files)
+                if adapter.uses_http_file_protocol
+                else ""
+            )
+            brief = build_worker_brief(
+                role_prompt=role_prompt,
+                goal=self.state.goal,
+                task=task_spec,
+                verify_cmds=verify_cmds,
+                spec_markdown=self.state.spec_markdown,
+                previous_feedback=previous_feedback,
+                previous_diff=prev_diff,
+                include_http_file_protocol=adapter.uses_http_file_protocol,
+                repo_snapshot=snapshot,
+            )
+
+            prompt_key = f"{task_id}-attempt-{attempt}-{role}"
+            prompt_file = self.store.write_prompt(self.state.run_id, prompt_key, brief)
+            req = AgentRequest(
+                role=role,
+                prompt=brief,
+                prompt_file=prompt_file,
+                workdir=worktree_path,
+                task_id=task_id,
+                attempt=attempt,
+                allow_file_edits=True,
+            )
+            resp = adapter.invoke(req)
+            output_file = self.store.write_output(
+                self.state.run_id,
+                prompt_key,
+                f"=== STDOUT ===\n{resp.output}\n\n=== STDERR ===\n{resp.stderr}\n",
+            )
+
+            if not resp.ok:
+                feedback = f"Agent execution error ({agent_spec.name}): {resp.stderr or resp.summary}"
+                record = AttemptRecord(
+                    attempt=attempt,
+                    role=role,
+                    agent_name=agent_spec.name,
+                    status="adapter_error",
+                    started_at=started_iso,
+                    finished_at=utc_now_iso(),
+                    duration_seconds=round(time.monotonic() - started_mono, 3),
+                    summary=resp.summary,
+                    verify_passed=False,
+                    review_approved=None,
+                    feedback=feedback,
+                    prompt_file=str(prompt_file),
+                    output_file=str(output_file),
+                )
+                task_state.attempts.append(record)
+                task_state.last_error = feedback
+                previous_feedback = feedback
+                self.store.save_state(self.state)
+                self.log(f"[{task_id}] Attempt {attempt} adapter error: {resp.summary}")
+                continue
+
+            # Objective verification harness
+            verify_res = run_verification(
+                worktree_path,
+                verify_cmds,
+                timeout_seconds=self.config.verify_timeout_seconds,
+            )
+            self.store.write_output(
+                self.state.run_id,
+                f"{task_id}-attempt-{attempt}-verify",
+                verify_res.summary + "\n\n" + verify_res.failure_report(),
+            )
+
+            if not verify_res.passed:
+                feedback = f"Verification failed:\n{verify_res.failure_report()}"
+                record = AttemptRecord(
+                    attempt=attempt,
+                    role=role,
+                    agent_name=agent_spec.name,
+                    status="verify_failed",
+                    started_at=started_iso,
+                    finished_at=utc_now_iso(),
+                    duration_seconds=round(time.monotonic() - started_mono, 3),
+                    summary=verify_res.summary,
+                    verify_passed=False,
+                    review_approved=None,
+                    feedback=feedback,
+                    prompt_file=str(prompt_file),
+                    output_file=str(output_file),
+                )
+                task_state.attempts.append(record)
+                task_state.last_error = verify_res.summary
+                previous_feedback = feedback
+                self.store.save_state(self.state)
+                self.log(f"[{task_id}] Attempt {attempt} failed verification: {verify_res.summary}")
+                continue
+
+            # Capture full diff for audit and fresh-context review
+            diff_text = git_ops.get_worktree_diff(worktree_path, base_ref="HEAD")
+            self.store.write_diff(self.state.run_id, f"{task_id}-attempt-{attempt}", diff_text)
+
+            review_approved: bool | None = None
+            if review_enabled and "reviewer" in self.config.roles:
+                reviewer_spec = self.config.agent_for_role("reviewer")
+                reviewer_adapter = create_adapter(reviewer_spec)
+                reviewer_prompt = load_role_prompt("reviewer", self.repo_root, self.config.roles_dir)
+                review_brief = build_reviewer_brief(
+                    role_prompt=reviewer_prompt,
+                    goal=self.state.goal,
+                    task=task_spec,
+                    diff_text=diff_text,
+                    verify_summary=verify_res.summary,
+                )
+                rev_key = f"{task_id}-attempt-{attempt}-reviewer"
+                rev_prompt_file = self.store.write_prompt(self.state.run_id, rev_key, review_brief)
+                rev_resp = reviewer_adapter.invoke(
+                    AgentRequest(
+                        role="reviewer",
+                        prompt=review_brief,
+                        prompt_file=rev_prompt_file,
+                        workdir=worktree_path,
+                        task_id=task_id,
+                        attempt=attempt,
+                        allow_file_edits=False,
+                    )
+                )
+                self.store.write_output(
+                    self.state.run_id,
+                    rev_key,
+                    f"=== STDOUT ===\n{rev_resp.output}\n\n=== STDERR ===\n{rev_resp.stderr}\n",
+                )
+
+                if not rev_resp.ok:
+                    feedback = f"Reviewer invocation failed: {rev_resp.stderr or rev_resp.summary}"
+                    review_approved = False
+                else:
+                    try:
+                        parsed_review = parse_review_result(rev_resp.output)
+                        review_approved = parsed_review.approved
+                        feedback = parsed_review.feedback_text()
+                    except OutputParseError as exc:
+                        review_approved = False
+                        feedback = f"Reviewer returned malformed JSON: {exc}"
+
+                if not review_approved:
+                    record = AttemptRecord(
+                        attempt=attempt,
+                        role=role,
+                        agent_name=agent_spec.name,
+                        status="review_rejected",
+                        started_at=started_iso,
+                        finished_at=utc_now_iso(),
+                        duration_seconds=round(time.monotonic() - started_mono, 3),
+                        summary=f"Review rejected attempt {attempt}",
+                        verify_passed=True,
+                        review_approved=False,
+                        feedback=feedback,
+                        prompt_file=str(prompt_file),
+                        output_file=str(output_file),
+                    )
+                    task_state.attempts.append(record)
+                    task_state.last_error = feedback
+                    previous_feedback = feedback
+                    self.store.save_state(self.state)
+                    self.log(f"[{task_id}] Attempt {attempt} rejected by reviewer.")
+                    continue
+
+            # Passed verification and review -> commit & optionally merge into integration branch
+            commit_sha = git_ops.commit_all(
+                worktree_path,
+                f"agent-team({task_id}): {task_spec.title}",
+            )
+            task_state.commit_sha = commit_sha
+
+            if merge_into_integration and self.config.auto_merge_integration:
+                try:
+                    with self.git_lock:
+                        git_ops.merge_branch_into_worktree(
+                            Path(self.state.integration_worktree),
+                            branch,
+                            f"Merge agent-team task '{task_id}': {task_spec.title}",
+                        )
+                    task_state.merged = True
+                except git_ops.MergeConflictError as exc:
+                    # Rebase/reset task worktree onto latest integration HEAD and escalate/retry
+                    with self.git_lock:
+                        latest_int_sha = git_ops.resolve_commit_sha(
+                            Path(self.state.integration_worktree), "HEAD"
+                        )
+                        git_ops.reset_worktree_to_ref(worktree_path, latest_int_sha)
+                    feedback = (
+                        f"Merge conflict with updated integration branch on files: "
+                        f"{', '.join(exc.conflicted_files) or 'unknown'}. "
+                        "Your worktree has been reset to the latest integration commit. "
+                        "Re-apply your task changes cleanly on top of the updated codebase."
+                    )
+                    record = AttemptRecord(
+                        attempt=attempt,
+                        role=role,
+                        agent_name=agent_spec.name,
+                        status="merge_conflict",
+                        started_at=started_iso,
+                        finished_at=utc_now_iso(),
+                        duration_seconds=round(time.monotonic() - started_mono, 3),
+                        summary="Merge conflict with integration branch",
+                        verify_passed=True,
+                        review_approved=review_approved,
+                        feedback=feedback,
+                        prompt_file=str(prompt_file),
+                        output_file=str(output_file),
+                    )
+                    task_state.attempts.append(record)
+                    task_state.last_error = feedback
+                    previous_feedback = feedback
+                    self.store.save_state(self.state)
+                    self.log(f"[{task_id}] Merge conflict on attempt {attempt}; resetting onto integration.")
+                    continue
+
+            record = AttemptRecord(
+                attempt=attempt,
+                role=role,
+                agent_name=agent_spec.name,
+                status="passed",
+                started_at=started_iso,
+                finished_at=utc_now_iso(),
+                duration_seconds=round(time.monotonic() - started_mono, 3),
+                summary=resp.summary,
+                verify_passed=True,
+                review_approved=review_approved,
+                feedback="",
+                prompt_file=str(prompt_file),
+                output_file=str(output_file),
+            )
+            task_state.attempts.append(record)
+            task_state.status = "completed"
+            task_state.last_error = ""
+            self.store.save_state(self.state)
+            self.log(f"[{task_id}] Completed on attempt {attempt} ({commit_sha[:8]}).")
+            return task_state
+
+        task_state.status = "failed"
+        self.store.save_state(self.state)
+        self.log(f"[{task_id}] Exhausted {self.config.max_attempts} attempt(s) -> FAILED.")
+        return task_state
+
+
+class DAGScheduler:
+    """Schedules ready tasks across isolated worktrees respecting DAG dependencies and max_parallel."""
+
+    def __init__(
+        self,
+        *,
+        executor: TaskExecutor,
+        config: TeamConfig,
+        store: RunStore,
+        state: RunState,
+        git_lock: threading.Lock,
+        log: LogCallback,
+    ) -> None:
+        self.executor = executor
+        self.config = config
+        self.store = store
+        self.state = state
+        self.git_lock = git_lock
+        self.log = log
+
+    def run_all(self) -> bool:
+        """Run all pending tasks in dependency order. Return True iff every task completed."""
+        specs = [ts.spec for ts in self.state.tasks.values()]
+        validate_dag(specs)
+
+        # Reset any interrupted 'running' tasks back to 'pending' for resumability
+        for ts in self.state.tasks.values():
+            if ts.status == "running":
+                ts.status = "pending"
+        self.store.save_state(self.state)
+
+        in_flight: dict[Future[TaskState], str] = {}
+        any_failed = False
+
+        with ThreadPoolExecutor(max_workers=self.config.max_parallel) as pool:
+            while True:
+                # 1. Mark tasks whose dependencies failed/blocked as blocked
+                for tid, ts in self.state.tasks.items():
+                    if ts.status != "pending":
+                        continue
+                    failed_deps = [
+                        dep
+                        for dep in ts.spec.depends_on
+                        if self.state.tasks[dep].status in ("failed", "blocked")
+                    ]
+                    if failed_deps:
+                        ts.status = "blocked"
+                        ts.last_error = f"Blocked by failed dependency: {', '.join(failed_deps)}"
+                        self.store.save_state(self.state)
+                        self.log(f"[{tid}] Marked blocked (deps failed: {', '.join(failed_deps)}).")
+
+                # 2. Dispatch ready tasks up to max_parallel
+                if not (self.config.fail_fast and any_failed):
+                    for tid, ts in self.state.tasks.items():
+                        if len(in_flight) >= self.config.max_parallel:
+                            break
+                        if ts.status != "pending":
+                            continue
+                        if all(self.state.tasks[dep].status == "completed" for dep in ts.spec.depends_on):
+                            ts.status = "running"
+                            with self.git_lock:
+                                start_ref = git_ops.resolve_commit_sha(
+                                    Path(self.state.integration_worktree), "HEAD"
+                                )
+                            fut = pool.submit(
+                                self.executor.execute_task,
+                                tid,
+                                start_ref=start_ref,
+                                merge_into_integration=True,
+                            )
+                            in_flight[fut] = tid
+
+                if not in_flight:
+                    break
+
+                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    tid = in_flight.pop(fut)
+                    try:
+                        result_ts = fut.result()
+                        if result_ts.status != "completed":
+                            any_failed = True
+                    except Exception as exc:  # pragma: no cover - defensive guard
+                        any_failed = True
+                        ts = self.state.tasks[tid]
+                        ts.status = "failed"
+                        ts.last_error = f"Unhandled executor exception: {exc}"
+                        self.store.save_state(self.state)
+                        self.log(f"[{tid}] Unhandled error: {exc}")
+
+        return all(ts.status == "completed" for ts in self.state.tasks.values())

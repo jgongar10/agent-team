@@ -1,0 +1,91 @@
+name: Agent Team Orchestrator
+
+on:
+  workflow_dispatch:
+    inputs:
+      goal:
+        description: "Engineering goal for the agent team"
+        required: true
+        type: string
+      preset:
+        description: "Orchestration preset"
+        required: false
+        default: "lead-workers"
+        type: choice
+        options:
+          - lead-workers
+          - pipeline
+          - tournament
+      dry_run:
+        description: "Use offline mock adapter (zero tokens)"
+        required: false
+        default: false
+        type: boolean
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+
+jobs:
+  orchestrate:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.label.name == 'agent-team')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install agent-team
+        env:
+          # For private agent-team repo, store a read-only PAT in AGENT_TEAM_REPO_TOKEN
+          AGENT_TEAM_TOKEN: ${{ secrets.AGENT_TEAM_REPO_TOKEN }}
+        run: |
+          if [ -n "$AGENT_TEAM_TOKEN" ]; then
+            pip install "git+https://x-access-token:${AGENT_TEAM_TOKEN}@github.com/jgongar10/agent-team.git"
+          else
+            pip install "git+https://github.com/jgongar10/agent-team.git"
+          fi
+
+      - name: Configure git identity
+        run: |
+          git config user.name "agent-team[bot]"
+          git config user.email "agent-team[bot]@users.noreply.github.com"
+
+      - name: Run agent-team
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "issues" ]; then
+            GOAL="Resolve Issue #${{ github.event.issue.number }}: ${{ github.event.issue.title }}"
+            PRESET="lead-workers"
+            DRY_RUN_FLAG=""
+          else
+            GOAL="${{ inputs.goal }}"
+            PRESET="${{ inputs.preset }}"
+            DRY_RUN_FLAG=""
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              DRY_RUN_FLAG="--dry-run"
+            fi
+          fi
+
+          agent-team doctor || true
+          agent-team run "$GOAL" \
+            --preset "$PRESET" \
+            $DRY_RUN_FLAG \
+            --open-pr \
+            --cleanup

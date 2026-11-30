@@ -1,0 +1,520 @@
+"""Orchestration presets: lead-workers, pipeline, and tournament."""
+
+from __future__ import annotations
+
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Callable
+
+from agent_team import git_ops
+from agent_team.adapters import AgentRequest, create_adapter
+from agent_team.models import AgentSpec, RunState, TaskSpec, TaskState, TeamConfig
+from agent_team.prompts import (
+    OutputParseError,
+    build_judge_brief,
+    build_lead_brief,
+    build_spec_brief,
+    collect_repo_snapshot,
+    extract_json_object,
+    load_role_prompt,
+    parse_task_plan,
+)
+from agent_team.scheduler import DAGError, DAGScheduler, TaskExecutor, validate_dag
+from agent_team.state import RunStore, generate_run_id
+
+LogCallback = Callable[[str], None]
+
+
+class OrchestrationError(RuntimeError):
+    """Raised when an orchestration run fails at planning or setup."""
+
+
+class Orchestrator:
+    """High-level controller executing configurable multi-agent presets."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        config: TeamConfig,
+        log: LogCallback | None = None,
+    ) -> None:
+        self.repo_root = git_ops.resolve_repo_root(repo_root)
+        self.config = config
+        self.store = RunStore(self.repo_root / config.runs_root)
+        self.log: LogCallback = log or (lambda msg: print(msg, flush=True))
+        self.git_lock = threading.Lock()
+
+    def _init_run_state(self, goal: str, preset: str) -> RunState:
+        run_id = generate_run_id()
+        git_ops.ensure_local_git_excludes(
+            self.repo_root,
+            (
+                f"{self.config.runs_root.rstrip('/')}/",
+                f"{self.config.worktree_root.rstrip('/')}/",
+            ),
+        )
+        base_sha = git_ops.resolve_commit_sha(self.repo_root, self.config.base_ref)
+        integration_branch = f"agent-team/{run_id}/integration"
+        integration_worktree = (
+            self.repo_root / self.config.worktree_root / run_id / "_integration"
+        ).resolve()
+
+        git_ops.create_worktree(
+            self.repo_root,
+            integration_worktree,
+            integration_branch,
+            base_sha,
+        )
+
+        state = RunState(
+            run_id=run_id,
+            preset=preset,
+            goal=goal,
+            repo_root=str(self.repo_root),
+            base_ref=self.config.base_ref,
+            base_sha=base_sha,
+            integration_branch=integration_branch,
+            integration_worktree=str(integration_worktree),
+            status="initialized",
+        )
+        self.store.save_state(state)
+        self.log(
+            f"[run:{run_id}] Initialized preset '{preset}' on base {base_sha[:8]} "
+            f"-> integration branch '{integration_branch}'"
+        )
+        return state
+
+    def run(
+        self,
+        goal: str,
+        *,
+        preset_override: str | None = None,
+        open_pr: bool = False,
+        draft_pr: bool = True,
+        cleanup_override: bool | None = None,
+    ) -> RunState:
+        """Start a brand-new orchestration run."""
+        preset = (preset_override or self.config.preset).lower()
+        state = self._init_run_state(goal, preset)
+        return self._execute_state(
+            state,
+            open_pr=open_pr,
+            draft_pr=draft_pr,
+            cleanup_override=cleanup_override,
+        )
+
+    def resume(
+        self,
+        run_id: str,
+        *,
+        open_pr: bool = False,
+        draft_pr: bool = True,
+        cleanup_override: bool | None = None,
+    ) -> RunState:
+        """Resume a previously interrupted or partially completed run."""
+        state = self.store.load_state(run_id)
+        self.log(f"[run:{run_id}] Resuming preset '{state.preset}' (previous status: {state.status})")
+        # Reset interrupted/blocked tasks (and failed tasks that still have remaining budget)
+        for ts in state.tasks.values():
+            if ts.status in ("running", "blocked"):
+                ts.status = "pending"
+                ts.last_error = ""
+            elif ts.status == "failed" and len(ts.attempts) < self.config.max_attempts:
+                ts.status = "pending"
+        self.store.save_state(state)
+        # Ensure integration worktree exists
+        git_ops.create_worktree(
+            self.repo_root,
+            Path(state.integration_worktree),
+            state.integration_branch,
+            state.base_sha,
+        )
+        return self._execute_state(
+            state,
+            open_pr=open_pr,
+            draft_pr=draft_pr,
+            cleanup_override=cleanup_override,
+        )
+
+    def cleanup(self, run_id: str, *, delete_branches: bool = False) -> None:
+        """Remove all worktrees (and optionally git branches) created for `run_id`."""
+        state = self.store.load_state(run_id)
+        for ts in state.tasks.values():
+            if ts.worktree_path:
+                git_ops.remove_worktree(self.repo_root, Path(ts.worktree_path))
+            if delete_branches and ts.branch:
+                git_ops.delete_branch(self.repo_root, ts.branch)
+
+        if state.integration_worktree:
+            git_ops.remove_worktree(self.repo_root, Path(state.integration_worktree))
+        if delete_branches and state.integration_branch:
+            git_ops.delete_branch(self.repo_root, state.integration_branch)
+
+        run_wt_dir = (self.repo_root / self.config.worktree_root / run_id).resolve()
+        if run_wt_dir.is_dir():
+            try:
+                run_wt_dir.rmdir()
+            except OSError:
+                pass
+        self.log(f"[run:{run_id}] Cleaned up worktrees (delete_branches={delete_branches}).")
+
+    def _execute_state(
+        self,
+        state: RunState,
+        *,
+        open_pr: bool,
+        draft_pr: bool,
+        cleanup_override: bool | None,
+    ) -> RunState:
+        try:
+            if state.preset == "lead-workers":
+                ok = self._run_lead_workers(state)
+            elif state.preset == "pipeline":
+                ok = self._run_pipeline(state)
+            elif state.preset == "tournament":
+                ok = self._run_tournament(state)
+            else:
+                raise OrchestrationError(f"Unsupported preset: {state.preset!r}")
+
+            state.status = "completed" if ok else "failed"
+            self.store.save_state(state)
+
+            if ok and open_pr:
+                pr_body = self._render_pr_body(state)
+                pr_title = f"[agent-team] {state.goal[:72]}"
+                state.pr_url = git_ops.create_github_pr(
+                    self.repo_root,
+                    state.integration_branch,
+                    pr_title,
+                    pr_body,
+                    draft=draft_pr,
+                )
+                self.store.save_state(state)
+                self.log(f"[run:{state.run_id}] Opened PR: {state.pr_url}")
+        except Exception as exc:
+            state.status = "failed"
+            state.error = str(exc)
+            self.store.save_state(state)
+            self.log(f"[run:{state.run_id}] Run failed: {exc}")
+
+        should_cleanup = (
+            self.config.cleanup_worktrees if cleanup_override is None else cleanup_override
+        )
+        if should_cleanup:
+            self.cleanup(state.run_id, delete_branches=False)
+
+        return state
+
+    def _run_lead_workers(self, state: RunState) -> bool:
+        if not state.tasks:
+            state.status = "planning"
+            self.store.save_state(state)
+            lead_spec = self.config.agent_for_role("lead")
+            lead_adapter = create_adapter(lead_spec)
+            role_prompt = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
+            snapshot = collect_repo_snapshot(Path(state.integration_worktree))
+            brief = build_lead_brief(role_prompt, state.goal, snapshot)
+
+            prompt_file = self.store.write_prompt(state.run_id, "lead-plan", brief)
+            self.log(f"[run:{state.run_id}] Planning task DAG with lead agent '{lead_spec.name}'...")
+            resp = lead_adapter.invoke(
+                AgentRequest(
+                    role="lead",
+                    prompt=brief,
+                    prompt_file=prompt_file,
+                    workdir=Path(state.integration_worktree),
+                    allow_file_edits=False,
+                )
+            )
+            self.store.write_output(
+                state.run_id,
+                "lead-plan",
+                f"=== STDOUT ===\n{resp.output}\n\n=== STDERR ===\n{resp.stderr}\n",
+            )
+            if not resp.ok:
+                raise OrchestrationError(f"Lead planner failed: {resp.stderr or resp.summary}")
+
+            try:
+                plan_summary, tasks = parse_task_plan(resp.output)
+                topo_order = validate_dag(tasks)
+            except (OutputParseError, DAGError) as exc:
+                raise OrchestrationError(f"Invalid plan from lead agent: {exc}") from exc
+
+            self.store.write_json_artifact(
+                state.run_id,
+                "plan.json",
+                {
+                    "plan_summary": plan_summary,
+                    "topological_order": topo_order,
+                    "tasks": [t.to_dict() for t in tasks],
+                },
+            )
+            for task in tasks:
+                state.tasks[task.id] = TaskState(spec=task)
+            self.log(
+                f"[run:{state.run_id}] Planned {len(tasks)} task(s): {', '.join(topo_order)}"
+            )
+
+        state.status = "running"
+        self.store.save_state(state)
+
+        executor = TaskExecutor(
+            repo_root=self.repo_root,
+            config=self.config,
+            store=self.store,
+            state=state,
+            git_lock=self.git_lock,
+            log=self.log,
+        )
+        scheduler = DAGScheduler(
+            executor=executor,
+            config=self.config,
+            store=self.store,
+            state=state,
+            git_lock=self.git_lock,
+            log=self.log,
+        )
+        return scheduler.run_all()
+
+    def _run_pipeline(self, state: RunState) -> bool:
+        if not state.tasks:
+            state.status = "planning"
+            self.store.save_state(state)
+            spec_role = "spec" if "spec" in self.config.roles else "lead"
+            spec_agent = self.config.agent_for_role(spec_role)
+            adapter = create_adapter(spec_agent)
+            role_prompt = load_role_prompt("spec", self.repo_root, self.config.roles_dir)
+            snapshot = collect_repo_snapshot(Path(state.integration_worktree))
+            brief = build_spec_brief(role_prompt, state.goal, snapshot)
+
+            prompt_file = self.store.write_prompt(state.run_id, "pipeline-spec", brief)
+            self.log(f"[run:{state.run_id}] Stage 1/3 (spec) via agent '{spec_agent.name}'...")
+            resp = adapter.invoke(
+                AgentRequest(
+                    role="spec",
+                    prompt=brief,
+                    prompt_file=prompt_file,
+                    workdir=Path(state.integration_worktree),
+                    allow_file_edits=False,
+                )
+            )
+            self.store.write_output(
+                state.run_id,
+                "pipeline-spec",
+                f"=== STDOUT ===\n{resp.output}\n\n=== STDERR ===\n{resp.stderr}\n",
+            )
+            if not resp.ok:
+                raise OrchestrationError(f"Spec stage failed: {resp.stderr or resp.summary}")
+
+            parsed = extract_json_object(resp.output)
+            state.spec_markdown = str(parsed.get("spec_markdown", state.goal))
+            self.store.write_json_artifact(state.run_id, "spec.json", parsed)
+
+            impl_task = TaskSpec(
+                id="implement",
+                title="Implement approved specification",
+                description=state.goal,
+                scope_files=[str(f) for f in parsed.get("scope_files", [])],
+                acceptance_criteria=[str(c) for c in parsed.get("acceptance_criteria", [])],
+                verify_cmds=[str(v) for v in parsed.get("verify_cmds", [])],
+            )
+            state.tasks[impl_task.id] = TaskState(spec=impl_task)
+
+        state.status = "running"
+        self.store.save_state(state)
+        self.log(f"[run:{state.run_id}] Stage 2-3/3 (implement -> verify -> review)...")
+
+        executor = TaskExecutor(
+            repo_root=self.repo_root,
+            config=self.config,
+            store=self.store,
+            state=state,
+            git_lock=self.git_lock,
+            log=self.log,
+        )
+        ts = state.tasks["implement"]
+        if ts.status == "completed":
+            return True
+        result = executor.execute_task(
+            "implement",
+            start_ref=state.base_sha,
+            merge_into_integration=True,
+        )
+        return result.status == "completed"
+
+    def _resolve_tournament_candidates(self) -> list[AgentSpec]:
+        if self.config.tournament_candidates:
+            return [self.config.agents[name] for name in self.config.tournament_candidates]
+
+        seen: set[str] = set()
+        resolved: list[AgentSpec] = []
+        for role in ("worker", "escalator"):
+            if role in self.config.roles:
+                name = self.config.roles[role]
+                if name not in seen:
+                    seen.add(name)
+                    resolved.append(self.config.agents[name])
+        if not resolved:
+            raise OrchestrationError(
+                "Tournament preset requires [tournament].candidates or worker/escalator roles."
+            )
+        return resolved
+
+    def _run_tournament(self, state: RunState) -> bool:
+        candidates = self._resolve_tournament_candidates()
+        if not state.tasks:
+            for idx, agent_spec in enumerate(candidates, start=1):
+                tid = f"candidate-{idx}-{agent_spec.name}"
+                state.tasks[tid] = TaskState(
+                    spec=TaskSpec(
+                        id=tid,
+                        title=f"Candidate {idx} ({agent_spec.name})",
+                        description=state.goal,
+                    )
+                )
+
+        state.status = "running"
+        self.store.save_state(state)
+        self.log(
+            f"[run:{state.run_id}] Running tournament with {len(candidates)} candidate(s) in parallel..."
+        )
+
+        executor = TaskExecutor(
+            repo_root=self.repo_root,
+            config=self.config,
+            store=self.store,
+            state=state,
+            git_lock=self.git_lock,
+            log=self.log,
+        )
+
+        agent_by_tid = {
+            f"candidate-{idx}-{spec.name}": spec
+            for idx, spec in enumerate(candidates, start=1)
+        }
+
+        with ThreadPoolExecutor(max_workers=max(1, min(self.config.max_parallel, len(candidates)))) as pool:
+            futs = {}
+            for tid, ts in state.tasks.items():
+                if ts.status == "completed":
+                    continue
+                futs[
+                    pool.submit(
+                        executor.execute_task,
+                        tid,
+                        start_ref=state.base_sha,
+                        merge_into_integration=False,
+                        forced_agent=agent_by_tid[tid],
+                        review_override=False,
+                    )
+                ] = tid
+            for fut in as_completed(futs):
+                fut.result()
+
+        passing = [tid for tid, ts in state.tasks.items() if ts.status == "completed"]
+        if not passing:
+            self.log(f"[run:{state.run_id}] No tournament candidate passed verification.")
+            return False
+
+        # Collect candidate summaries & diffs for the independent Judge
+        judge_candidates: list[dict[str, Any]] = []
+        for tid in passing:
+            ts = state.tasks[tid]
+            diff = git_ops.run_git(
+                Path(ts.worktree_path),
+                ["diff", f"{state.base_sha}..{ts.commit_sha}"],
+                check=False,
+            ).stdout
+            judge_candidates.append(
+                {
+                    "task_id": tid,
+                    "agent_name": ts.attempts[-1].agent_name if ts.attempts else tid,
+                    "verify_passed": True,
+                    "verify_summary": "Passed verification",
+                    "diff": diff,
+                }
+            )
+
+        if len(passing) == 1:
+            winner_id = passing[0]
+            rationale = f"Only passing candidate: {winner_id}."
+        else:
+            judge_role = (
+                "judge"
+                if "judge" in self.config.roles
+                else ("reviewer" if "reviewer" in self.config.roles else "lead")
+            )
+            judge_spec = self.config.agent_for_role(judge_role)
+            judge_adapter = create_adapter(judge_spec)
+            role_prompt = load_role_prompt("judge", self.repo_root, self.config.roles_dir)
+            brief = build_judge_brief(role_prompt, state.goal, judge_candidates)
+            prompt_file = self.store.write_prompt(state.run_id, "tournament-judge", brief)
+            self.log(f"[run:{state.run_id}] Evaluating {len(passing)} passing candidates via '{judge_spec.name}'...")
+            resp = judge_adapter.invoke(
+                AgentRequest(
+                    role="judge",
+                    prompt=brief,
+                    prompt_file=prompt_file,
+                    workdir=Path(state.integration_worktree),
+                    allow_file_edits=False,
+                )
+            )
+            self.store.write_output(
+                state.run_id,
+                "tournament-judge",
+                f"=== STDOUT ===\n{resp.output}\n\n=== STDERR ===\n{resp.stderr}\n",
+            )
+            if not resp.ok:
+                raise OrchestrationError(f"Judge failed: {resp.stderr or resp.summary}")
+            parsed = extract_json_object(resp.output)
+            winner_id = str(parsed.get("winner_task_id", "")).strip()
+            if winner_id not in passing:
+                winner_id = passing[0]
+            rationale = str(parsed.get("rationale", "Selected by judge."))
+
+        state.winner_task_id = winner_id
+        state.judge_rationale = rationale
+        winner_ts = state.tasks[winner_id]
+
+        if self.config.auto_merge_integration and not winner_ts.merged:
+            git_ops.merge_branch_into_worktree(
+                Path(state.integration_worktree),
+                winner_ts.branch,
+                f"Merge tournament winner '{winner_id}'",
+            )
+            winner_ts.merged = True
+
+        self.store.save_state(state)
+        self.log(f"[run:{state.run_id}] Tournament winner: {winner_id} — {rationale}")
+        return True
+
+    def _render_pr_body(self, state: RunState) -> str:
+        lines = [
+            f"## Agent Team Run `{state.run_id}`",
+            "",
+            f"- **Preset:** `{state.preset}`",
+            f"- **Goal:** {state.goal}",
+            f"- **Base commit:** `{state.base_sha[:10]}`",
+            f"- **Integration branch:** `{state.integration_branch}`",
+            "",
+            "### Tasks",
+            "| Task | Status | Attempts | Agents Used | Commit |",
+            "| :--- | :--- | :---: | :--- | :--- |",
+        ]
+        for tid, ts in state.tasks.items():
+            agents = ", ".join(dict.fromkeys(a.agent_name for a in ts.attempts)) or "-"
+            commit = f"`{ts.commit_sha[:8]}`" if ts.commit_sha else "-"
+            lines.append(f"| `{tid}` | {ts.status} | {len(ts.attempts)} | {agents} | {commit} |")
+
+        if state.winner_task_id:
+            lines.extend(
+                [
+                    "",
+                    "### Tournament Verdict",
+                    f"- **Winner:** `{state.winner_task_id}`",
+                    f"- **Rationale:** {state.judge_rationale}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
