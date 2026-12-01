@@ -17,12 +17,11 @@ Combina lo mejor de *"Workflow as Code"* y el aislamiento real con **`git worktr
   - **Adaptador `http`**: llamadas directas vía `urllib` (sin SDKs externos) a APIs compatibles con OpenAI (`openai`, `openrouter`, `ollama`, `gemini`) y API nativa de `anthropic`, incluyendo protocolo seguro de edición de archivos para roles `worker`/`escalator`.
   - **Adaptador `mock` (`--dry-run`)**: valida el flujo completo, DAG, worktrees y commits sin gastar tokens.
 - **Plantillas portables (`agent-team init`)**: instala `.agent-team/team.toml`, roles editables en `.agent-team/roles/*.md`, esquema JSON de tareas, `AGENTS.md` y `.github/workflows/agent-team.yml` en cualquier repositorio.
-- **Sala de control Web local (`agent-team ui`, cero dependencias extra):**
-  - Estado en vivo de cada agente (`razonando`, `trabajando`, `herramienta`, `verificando`, `completado`).
-  - **Chat `#equipo`** del proyecto (sin mención coordina el `lead` con delegación opcional, `@agente` habla directo a uno, `@todos` hace *broadcast*) y **chat individual 1-a-1** con cada agente en su propio contexto y `git worktree`.
-  - **Inspector en tiempo real** con pestañas de **Razonamiento y herramientas**, **Contexto** (brief, archivos, sesión y contadores de tokens) y **Diff** coloreado.
-  - **Cambio de proyecto sin reiniciar** desde la barra superior: proyectos recientes, repos hermanos y explorador de carpetas con validación de rutas y detección de git / `team.toml`.
-  - **Acciones post-ejecución** desde la barra de la ejecución activa: diff integrado completo, merge a la rama actual, PR draft en GitHub y limpieza/descarte de worktrees y ramas, con aviso previo si hay cambios sin commitear.
+- **Chat Web local (`agent-team ui`, cero dependencias extra):**
+  - Interfaz limpia de **2 columnas** centrada en la conversación (barra lateral con estado en vivo de agentes/tareas y chat principal a ancho completo, con razonamiento, herramientas y tokens desplegables dentro de cada mensaje).
+  - **Orquestación automática desde `#equipo`**: pide cualquier cambio, feature o arreglo en `#equipo` y el `lead` crea automáticamente el plan y lanza las tareas en paralelo en `git worktree` aislados; si solo preguntas o conversas responde en chat normal, y también soporta `@agente`, `@todos` y chats directos 1-a-1.
+  - **Barra contextual de cambios en worktrees** (aparece solo cuando hay trabajo generado): visor de diff integrado en modal, aplicar (merge) a tu rama actual, crear PR draft en GitHub y limpiar o descartar worktrees/ramas.
+  - **Cambio de proyecto sin reiniciar** desde la barra superior: proyectos recientes, repos hermanos y explorador de carpetas con detección de git / `team.toml`.
 - **Estado persistente y reanudable (`resume`)**: cada ejecución guarda `run.json`, prompts exactos, salidas y diffs en `.agent-team/runs/<run-id>/`.
 
 ---
@@ -147,7 +146,7 @@ Tu repo (rama actual intacta)
 | `agent-team setup` / `menu` | Menú rápido de 4 pasos con selector de modelos en vivo (+ `--global` y menú avanzado opcional) |
 | `agent-team init [ruta]` | Inicializa `.agent-team/team.toml`, roles, `AGENTS.md` y GitHub Action (`-i` abre el menú) |
 | `agent-team doctor` | Verifica `git`, `gh`, configuración, binarios CLI y variables de entorno |
-| `agent-team ui` / `web` | Abre la Web UI local con estados en vivo, razonamiento, contexto, diffs, chat 1-a-1 y `#equipo` |
+| `agent-team ui` / `web` | Abre el chat Web local con `#equipo` (worktrees automáticos), chats 1-a-1, estados en vivo y diff/merge |
 | `agent-team run "<objetivo>"` | Lanza una ejecución (`--preset`, `--dry-run`, `--max-parallel`, `--no-review`, `--open-pr`, `--cleanup`) |
 | `agent-team resume <run-id>` | Reanuda una ejecución interrumpida o parcialmente completada |
 | `agent-team status [run-id]` | Muestra resumen, estado por tarea, intentos, escalados y rama |

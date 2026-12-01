@@ -337,8 +337,40 @@ class WebAndChatHubTests(unittest.TestCase):
             diff_txt = hub.get_agent_diff("task:core-module")
             self.assertIn("agent_output_core-module.txt", diff_txt)
 
+    def test_team_chat_auto_worktree_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            hub = ChatHub(repo_root=repo, config=build_mock_config(), dry_run=True)
+
+            # Greeting/question stays in chat mode without spawning worktrees.
+            hub.send_team_message("hola", async_exec=False)
+            self.assertEqual(hub.active_run_id, "")
+            self.assertFalse(any(aid.startswith("task:") for aid in hub.agents))
+            self.assertEqual(len(hub.team_messages), 2)
+
+            # Actionable request in #equipo automatically plans and executes parallel worktrees.
+            hub.send_team_message("Crea el módulo de exportación JSON", async_exec=False)
+            self.assertTrue(hub.active_run_id)
+            self.assertIsNotNone(hub.active_run)
+            self.assertEqual(hub.active_run.status, "completed")
+            task_ids = {aid for aid in hub.agents if aid.startswith("task:")}
+            self.assertEqual(
+                task_ids,
+                {"task:core-module", "task:helper-module", "task:integration-summary"},
+            )
+            diff_payload = hub.run_integrated_diff(hub.active_run_id)
+            self.assertIn("agent_output_core-module.txt", diff_payload["diff"])
+
+            # Discarding changes cleans up worktrees, branches, and sidebar task agents.
+            run_id = hub.active_run_id
+            cleaned = hub.cleanup_run(run_id, delete_branches=True)
+            self.assertFalse(cleaned["integration_exists"])
+            self.assertEqual(cleaned["worktrees_count"], 0)
+            self.assertEqual(hub.active_run_id, "")
+            self.assertFalse(any(aid.startswith("task:") for aid in hub.agents))
+
     def test_web_ui_dom_contract_and_theme_assets(self) -> None:
-        """Static UI assets must stay consistent: DOM ids, theme/drawer CSS, JS handlers."""
+        """Static UI assets must stay consistent: 2-column chat-first DOM, CSS, and JS handlers."""
         html = _load_web_asset("index.html")
         css = _load_web_asset("styles.css")
         js = _load_web_asset("app.js")
@@ -354,61 +386,73 @@ class WebAndChatHubTests(unittest.TestCase):
             f"app.js references DOM ids missing from index.html: {missing_ids}",
         )
 
-        # 2. Key upgraded UI controls are present in the DOM.
+        # 2. Inspector pane and manual Runs UI controls were removed.
+        removed_ids = [
+            "inspector",
+            "toggleInspectorBtn",
+            "inspectorAgentSelect",
+            "runSelect",
+            "openRunModalBtn",
+            "runModal",
+            "activeRunBanner",
+        ]
+        for old_id in removed_ids:
+            with self.subTest(removed_id=old_id):
+                self.assertNotIn(old_id, html_ids)
+
+        # 3. Chat-first controls, contextual worktree changes bar, and diff modal are present.
         required_controls = [
             "toggleSidebarBtn",
             "themeToggleBtn",
-            "toggleInspectorBtn",
+            "projectPickerBtn",
             "agentSearchInput",
-            "activeRunBanner",
             "chatSearchInput",
+            "agentDiffBtn",
+            "changesBar",
+            "changesDiffBtn",
+            "changesMergeBtn",
+            "changesPrBtn",
+            "changesCleanupBtn",
+            "changesDiscardBtn",
+            "diffModal",
+            "diffViewer",
+            "copyDiffBtn",
             "scrollToBottomBtn",
             "mentionPopover",
-            "copyDiffBtn",
             "toastContainer",
-            "runActionsBar",
-            "runDiffBtn",
-            "runMergeBtn",
-            "runPrBtn",
-            "runCleanupBtn",
-            "runDiscardBtn",
-            "runDirtyWarning",
         ]
         for control in required_controls:
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
 
-        # 3. Stylesheet defines the light theme, responsive drawer/collapse rules and popover/toast.
+        # 4. Stylesheet defines the light theme, 2-column drawer/collapse rules, changes bar, and toasts.
         required_css_tokens = [
             ':root[data-theme="light"]',
             ".drawer-open",
             ".sidebar-collapsed",
-            ".inspector-collapsed",
+            ".changes-bar",
+            ".changes-dirty-badge",
             ".mention-popover",
             ".mention-item",
             ".toast-container",
             ".toast-warning",
-            ".run-actions-bar",
-            ".run-dirty-warning",
         ]
         for token in required_css_tokens:
             with self.subTest(css_token=token):
                 self.assertIn(token, css)
         self.assertIn("@media", css, "responsive drawer/collapse rules require a media query")
 
-        # 4. JavaScript wires theme persistence, @mention popover, smart auto-scroll and toasts.
+        # 5. JavaScript wires auto_execute, theme persistence, mentions, diff modal, and worktree actions.
+        self.assertIn("auto_execute", js, "#equipo should trigger automatic worktree orchestration")
         self.assertIn("localStorage.setItem", js, "theme choice should be persisted")
         self.assertIn("localStorage.getItem", js, "theme choice should be restored on load")
         self.assertIn("mentionPopover", js, "@mention popover handlers are required")
         self.assertIn("scrollToBottom", js, "smart auto-scroll handling is required")
         self.assertIn("function toast", js, "toast notification helper is required")
         self.assertIn("toastContainer", js, "toasts must be mounted in the toast container")
-
-        # 5. Run actions (integrated diff, merge, PR, cleanup) and dirty warning are wired.
-        self.assertIn("/api/runs/", js, "run action endpoints must be called from the UI")
-        self.assertIn("renderRunActions", js, "run action bar needs a render function")
-        self.assertIn("runDirtyWarning", js, "uncommitted-changes warning must be rendered")
-        self.assertIn("loadRunDiff", js, "integrated diff must be loaded from the run endpoint")
+        self.assertIn("/api/runs/", js, "worktree action endpoints must be called from the UI")
+        self.assertIn("renderChangesBar", js, "contextual changes bar needs a render function")
+        self.assertIn("openDiffModal", js, "on-demand diff modal must be wired")
 
         # 6. The UI stays fully offline: no external CDN references in the JS bundle.
         self.assertNotIn("https://cdn", js)

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>agent-team · Sala de control</title>
+  <title>agent-team · Equipo</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -20,17 +20,8 @@
         </button>
       </div>
 
-      <div class="topbar-center">
-        <label class="sr-only" for="runSelect">Ejecución activa</label>
-        <select id="runSelect" class="run-select" title="Cambiar ejecución">
-          <option value="">Solo chat (sin ejecución cargada)</option>
-        </select>
-        <button id="openRunModalBtn" class="btn-primary" type="button">Nueva ejecución</button>
-      </div>
-
       <div class="topbar-right">
         <button id="themeToggleBtn" class="btn-ghost btn-compact" type="button" aria-label="Cambiar tema" title="Cambiar tema claro/oscuro">Tema</button>
-        <button id="toggleInspectorBtn" class="btn-ghost btn-compact" type="button" aria-label="Alternar inspector" title="Alternar panel inspector">Inspector</button>
         <span id="connPill" class="conn-pill">
           <span class="dot"></span>
           <span id="connText">Conectando</span>
@@ -44,7 +35,6 @@
         <div class="sidebar-search">
           <input id="agentSearchInput" class="search-input" type="search" placeholder="Filtrar agentes o tareas…" aria-label="Filtrar agentes o tareas" />
         </div>
-        <section id="activeRunBanner" class="run-banner hidden" aria-label="Resumen de ejecución activa"></section>
 
         <div class="sidebar-group">
           <div class="group-title">Canal del proyecto</div>
@@ -52,49 +42,48 @@
             <span class="channel-hash">#</span>
             <span class="channel-main">
               <span class="channel-name">equipo</span>
-              <span class="channel-sub">Todos los agentes activos</span>
+              <span class="channel-sub">Pide cambios: worktrees automáticos</span>
             </span>
             <span id="teamUnread" class="unread-badge hidden">0</span>
           </button>
         </div>
 
         <div class="sidebar-group">
-          <div class="group-title">Equipo base</div>
+          <div class="group-title">Equipo</div>
           <div id="baseAgentsList" class="agent-list"></div>
         </div>
 
-        <div class="sidebar-group">
+        <div id="taskGroup" class="sidebar-group hidden">
           <div class="group-title">Tareas en worktrees</div>
-          <div id="taskAgentsList" class="agent-list">
-            <div class="empty-inline">Lanza una ejecución para ver tareas paralelas aquí.</div>
-          </div>
+          <div id="taskAgentsList" class="agent-list"></div>
         </div>
       </aside>
 
-      <!-- Center pane: Chat stream & composer -->
+      <!-- Main pane: Chat stream & composer -->
       <section class="chat-pane" aria-label="Conversación">
         <header class="chat-header">
-          <div>
+          <div class="chat-header-title">
             <h1 id="chatTitle" class="chat-title"># equipo</h1>
-            <p id="chatSubtitle" class="chat-subtitle">Sin mención coordina el líder · usa @agente o @todos</p>
+            <p id="chatSubtitle" class="chat-subtitle">Pide lo que quieras construir o cambiar y el equipo trabajará en worktrees paralelos · usa @agente o @todos</p>
           </div>
           <div class="chat-header-tools">
             <input id="chatSearchInput" class="search-input chat-search" type="search" placeholder="Buscar mensajes…" aria-label="Buscar mensajes en el canal" />
+            <button id="agentDiffBtn" class="btn-ghost btn-compact hidden" type="button">Ver diff</button>
             <div id="chatHeaderMeta" class="chat-header-meta"></div>
           </div>
         </header>
 
-        <section id="runActionsBar" class="run-actions-bar hidden" aria-label="Acciones de la ejecución activa">
-          <div class="run-actions-info">
-            <span class="run-actions-title">Ejecución activa</span>
-            <span id="runActionsMeta" class="run-actions-meta"></span>
+        <section id="changesBar" class="changes-bar hidden" aria-label="Cambios generados en worktrees">
+          <div class="changes-bar-info">
+            <span class="changes-bar-title">Cambios en worktrees</span>
+            <span id="changesBarMeta" class="changes-bar-meta"></span>
           </div>
-          <div class="run-actions-buttons">
-            <button id="runDiffBtn" class="btn-ghost btn-compact" type="button">Ver diff integrado</button>
-            <button id="runMergeBtn" class="btn-ghost btn-compact" type="button">Aplicar (Merge)</button>
-            <button id="runPrBtn" class="btn-ghost btn-compact" type="button">Crear PR</button>
-            <button id="runCleanupBtn" class="btn-ghost btn-compact" type="button">Limpiar worktrees</button>
-            <button id="runDiscardBtn" class="btn-ghost btn-compact btn-danger" type="button">Descartar</button>
+          <div class="changes-bar-buttons">
+            <button id="changesDiffBtn" class="btn-ghost btn-compact" type="button">Ver diff</button>
+            <button id="changesMergeBtn" class="btn-primary btn-compact" type="button">Aplicar (Merge)</button>
+            <button id="changesPrBtn" class="btn-ghost btn-compact" type="button">Crear PR</button>
+            <button id="changesCleanupBtn" class="btn-ghost btn-compact" type="button">Limpiar worktrees</button>
+            <button id="changesDiscardBtn" class="btn-ghost btn-compact btn-danger" type="button">Descartar</button>
           </div>
         </section>
 
@@ -111,104 +100,39 @@
               id="composerInput"
               class="composer-input"
               rows="2"
-              placeholder="Escribe en #equipo (usa @agente para uno concreto o @todos)…"
+              placeholder="Pide algo al equipo (si requiere código se crean worktrees automáticamente) · usa @agente o @todos…"
             ></textarea>
             <div class="composer-actions">
               <span id="composerHint" class="composer-hint">Enter enviar · Shift+Enter nueva línea · @ mencionar</span>
               <label id="delegationToggleWrap" class="checkbox-inline">
                 <input id="delegationToggle" type="checkbox" checked />
-                <span>Permitir delegación automática del líder</span>
+                <span>Delegación automática</span>
               </label>
               <button id="sendBtn" class="btn-primary" type="submit">Enviar</button>
             </div>
           </form>
         </footer>
       </section>
-
-      <!-- Right pane: Agent Inspector (Reasoning & Tools, Context, Diff) -->
-      <aside id="inspector" class="inspector" aria-label="Inspector del agente">
-        <header class="inspector-header">
-          <div class="inspector-pick-row">
-            <span class="inspector-heading">Inspector</span>
-            <select id="inspectorAgentSelect" class="inspector-select" aria-label="Agente inspeccionado"></select>
-          </div>
-          <div id="inspectorMeta" class="inspector-meta"></div>
-          <nav class="inspector-tabs" role="tablist">
-            <button class="tab-btn active" data-tab="reasoning" role="tab" aria-selected="true" aria-controls="tab-reasoning" type="button">Razonamiento<span id="reasoningCountBadge" class="tab-badge hidden">0</span></button>
-            <button class="tab-btn" data-tab="context" role="tab" aria-selected="false" aria-controls="tab-context" type="button">Contexto</button>
-            <button class="tab-btn" data-tab="diff" role="tab" aria-selected="false" aria-controls="tab-diff" type="button">Diff</button>
-          </nav>
-        </header>
-
-        <div id="tab-reasoning" class="inspector-body" role="tabpanel">
-          <div class="inspector-section-title">Razonamiento</div>
-          <div id="reasoningList" class="trace-list"></div>
-          <div class="inspector-section-title">Herramientas ejecutadas<span id="toolsCountBadge" class="tab-badge hidden">0</span></div>
-          <div id="toolsList" class="trace-list"></div>
-        </div>
-
-        <div id="tab-context" class="inspector-body hidden" role="tabpanel">
-          <div id="tokenStats" class="token-grid"></div>
-          <div class="inspector-section-title">Entorno y archivos</div>
-          <div id="contextMeta" class="kv-list"></div>
-          <div class="inspector-section-title">Prompt / contexto actual</div>
-          <pre id="contextBrief" class="code-box"></pre>
-        </div>
-
-        <div id="tab-diff" class="inspector-body hidden" role="tabpanel">
-          <div class="diff-toolbar">
-            <span id="diffBranchLabel" class="mono-muted"></span>
-            <div class="diff-toolbar-actions">
-              <button id="copyDiffBtn" class="btn-ghost btn-compact" type="button">Copiar diff</button>
-              <button id="refreshDiffBtn" class="btn-ghost" type="button">Recargar diff</button>
-            </div>
-          </div>
-          <pre id="diffViewer" class="diff-viewer"></pre>
-        </div>
-      </aside>
     </main>
   </div>
 
-  <!-- Modal: Start new orchestrated run -->
-  <div id="runModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="runModalTitle">
-    <div class="modal-card">
+  <!-- Modal: On-demand Diff viewer -->
+  <div id="diffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="diffModalTitle">
+    <div class="modal-card modal-card-wide">
       <div class="modal-head">
-        <h2 id="runModalTitle">Lanzar ejecución del equipo</h2>
-        <button id="closeRunModalBtn" class="btn-icon" type="button" aria-label="Cerrar">×</button>
+        <div>
+          <h2 id="diffModalTitle">Diff</h2>
+          <div id="diffModalSub" class="mono-muted"></div>
+        </div>
+        <div class="modal-head-actions">
+          <button id="copyDiffBtn" class="btn-ghost btn-compact" type="button">Copiar diff</button>
+          <button id="refreshDiffBtn" class="btn-ghost btn-compact" type="button">Recargar</button>
+          <button id="closeDiffModalBtn" class="btn-icon" type="button" aria-label="Cerrar">×</button>
+        </div>
       </div>
-      <form id="startRunForm" class="modal-form">
-        <label class="field-label" for="runGoalInput">Objetivo de ingeniería</label>
-        <textarea
-          id="runGoalInput"
-          class="field-textarea"
-          rows="3"
-          required
-          placeholder="Ej. Añade validación de tokens JWT en el módulo de auth con tests unitarios"
-        ></textarea>
-
-        <div class="field-row">
-          <div>
-            <label class="field-label" for="runPresetSelect">Topología</label>
-            <select id="runPresetSelect" class="field-select">
-              <option value="lead-workers">lead-workers (Líder + trabajadores paralelos)</option>
-              <option value="pipeline">pipeline (Spec -> Código -> Tests -> Review)</option>
-              <option value="tournament">tournament (Best-of-N + Juez)</option>
-            </select>
-          </div>
-          <label class="checkbox-inline modal-check">
-            <input id="runDryRunCheck" type="checkbox" />
-            <span>Modo simulación (--dry-run, sin gastar tokens)</span>
-          </label>
-        </div>
-
-        <div id="runDirtyWarning" class="run-dirty-warning hidden" role="status"></div>
-        <div id="runModalError" class="form-error hidden"></div>
-
-        <div class="modal-foot">
-          <button id="cancelRunModalBtn" class="btn-ghost" type="button">Cancelar</button>
-          <button class="btn-primary" type="submit">Iniciar ejecución</button>
-        </div>
-      </form>
+      <div class="diff-modal-body">
+        <pre id="diffViewer" class="diff-viewer"></pre>
+      </div>
     </div>
   </div>
 
@@ -221,24 +145,24 @@
       </div>
       <div class="project-modal-body">
         <section class="project-section">
-          <div class="inspector-section-title">Proyecto activo</div>
+          <div class="section-label">Proyecto activo</div>
           <div id="activeProjectRow" class="project-active"></div>
         </section>
 
         <section class="project-section">
-          <div class="inspector-section-title">Proyectos recientes</div>
+          <div class="section-label">Proyectos recientes</div>
           <div id="recentProjectsList" class="project-list"></div>
         </section>
 
         <section class="project-section">
-          <div class="inspector-section-title">Repos hermanos</div>
+          <div class="section-label">Repos hermanos</div>
           <div id="siblingProjectsList" class="project-list"></div>
         </section>
 
         <section class="project-section">
-          <div class="inspector-section-title">Explorador de carpetas</div>
+          <div class="section-label">Explorador de carpetas</div>
           <div class="browse-toolbar">
-            <button id="browseUpBtn" class="btn-ghost" type="button">↑ Subir</button>
+            <button id="browseUpBtn" class="btn-ghost btn-compact" type="button">↑ Subir</button>
             <span id="browsePathLabel" class="mono-muted"></span>
           </div>
           <div id="browseList" class="browse-list"></div>

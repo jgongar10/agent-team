@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_team.cli import main
+from agent_team.cli import _load_or_mock_config, build_parser, main
 
 
 def _init_git_repo(root: Path) -> Path:
@@ -81,6 +81,14 @@ class CLITests(unittest.TestCase):
                 ["cleanup", run_id, "--repo", str(repo), "--delete-branches"]
             )
             self.assertEqual(code, 0)
+
+    def test_ui_dry_run_loads_mock_config_without_preset_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            args = build_parser().parse_args(["ui", "--repo", str(repo), "--dry-run", "--no-open"])
+            cfg = _load_or_mock_config(repo, args)
+            self.assertEqual(cfg.preset, "lead-workers")
+            self.assertIn("lead", cfg.roles)
 
 
 if __name__ == "__main__":

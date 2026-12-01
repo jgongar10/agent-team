@@ -16,8 +16,15 @@ from agent_team import git_ops
 from agent_team.adapters import AgentRequest, create_adapter
 from agent_team.config import build_mock_config
 from agent_team.events import EventBus
-from agent_team.models import AgentSpec, RunState, TeamConfig, utc_now_iso
-from agent_team.prompts import collect_repo_snapshot
+from agent_team.models import AgentSpec, RunState, TaskSpec, TeamConfig, utc_now_iso
+from agent_team.prompts import (
+    OutputParseError,
+    collect_repo_snapshot,
+    extract_json_object,
+    load_role_prompt,
+    parse_task_plan,
+)
+from agent_team.scheduler import DAGError, validate_dag
 from agent_team.state import RunStore
 
 MENTION_RE = re.compile(r"@([a-zA-Z0-9._-]+)")
@@ -385,6 +392,63 @@ class ChatHub:
             f"{snapshot}\n"
         )
 
+    def _build_team_router_prompt(self, agent: LiveAgent, user_content: str) -> str:
+        """Build a smart coordinator prompt deciding between chat reply vs parallel worktree DAG."""
+        lead_rules = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
+        roster_lines = [
+            f"- @{aid} ({ag.label}, rol={ag.role}, estado={ag.status}, modelo={ag.model})"
+            for aid, ag in self.agents.items()
+        ]
+        recent = self.team_messages[-12:]
+        transcript = "\n".join(
+            f"[{m['sender_label']} (@{m['sender_id']})]: {m['content']}" for m in recent
+        )
+        snapshot = collect_repo_snapshot(self.repo_root, max_total_bytes=12_000)
+
+        return (
+            f"{lead_rules}\n\n"
+            "# Modo Coordinador Automático en #equipo\n"
+            "El usuario escribe en el canal principal `#equipo`. Decide automáticamente:\n"
+            "- Usa `\"mode\": \"chat\"` SOLO si el usuario saluda, hace una pregunta informativa, "
+            "pide una explicación o conversa sin pedir cambios en archivos del proyecto.\n"
+            "- Usa `\"mode\": \"execute\"` SIEMPRE que el usuario pida crear, modificar, arreglar, "
+            "mejorar, eliminar, refactorizar o implementar algo en el repositorio. "
+            "En ese caso descompón el trabajo en tareas independientes para ejecutarlas "
+            "automáticamente en paralelo con `git worktree` aislados.\n\n"
+            f"# Equipo activo en {self.repo_root.name}\n"
+            + "\n".join(roster_lines)
+            + f"\n\n# Historial reciente de #equipo\n{transcript}\n\n"
+            f"# Mensaje actual del usuario\n{user_content}\n\n"
+            f"{snapshot}\n\n"
+            "# Formato de salida obligatorio (devuelve SOLO un objeto JSON válido)\n"
+            "Si es solo conversación/pregunta:\n"
+            "```json\n"
+            "{\n"
+            '  "mode": "chat",\n'
+            '  "reply": "Tu respuesta clara y directa en español (puedes mencionar @agente si procede)"\n'
+            "}\n"
+            "```\n"
+            "Si requiere cambios de código en el repositorio:\n"
+            "```json\n"
+            "{\n"
+            '  "mode": "execute",\n'
+            '  "reply": "Resumen breve en español de cómo el equipo va a implementar esto en worktrees",\n'
+            '  "plan_summary": "Short architectural summary",\n'
+            '  "tasks": [\n'
+            "    {\n"
+            '      "id": "slug-task-id",\n'
+            '      "title": "Short imperative task title",\n'
+            '      "description": "Concrete self-contained implementation instructions",\n'
+            '      "depends_on": [],\n'
+            '      "scope_files": ["path/to/file"],\n'
+            '      "acceptance_criteria": ["Observable requirement"],\n'
+            '      "verify_cmds": []\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "```\n"
+        )
+
     def _build_direct_prompt(self, agent: LiveAgent, user_content: str) -> str:
         workdir = Path(agent.worktree) if agent.worktree else self.repo_root
         parts = [
@@ -587,14 +651,193 @@ class ChatHub:
             _work()
         return user_msg
 
+    def _run_team_router_turn(
+        self,
+        lead_id: str,
+        user_content: str,
+        *,
+        allow_delegation: bool,
+    ) -> None:
+        """Let the lead decide seamlessly between chat reply vs automatic parallel worktree run."""
+        lock = self._lock_for_agent(lead_id)
+        plan_to_execute: tuple[str, list[TaskSpec]] | None = None
+        chat_reply_msg: dict[str, Any] | None = None
+
+        with lock:
+            agent = self.agents.get(lead_id)
+            if agent is None:
+                return
+            spec = self._resolve_spec(agent)
+            adapter = create_adapter(spec)
+            turn_id = uuid.uuid4().hex[:10]
+            prompt = self._build_team_router_prompt(agent, user_content)
+
+            prompt_dir = self.repo_root / ".agent-team" / "chat-prompts"
+            prompt_dir.mkdir(parents=True, exist_ok=True)
+            prompt_file = prompt_dir / f"{lead_id}-router-{turn_id}.md"
+            prompt_file.write_text(prompt, encoding="utf-8")
+
+            with self._lock:
+                agent.context_brief = prompt[:12_000]
+            self.set_agent_status(lead_id, "thinking", "Analizando petición y planificando...")
+
+            stream_reasoning: list[str] = []
+            stream_tools: list[dict[str, Any]] = []
+
+            def _on_event(ev: dict[str, Any]) -> None:
+                etype = ev.get("type")
+                if etype == "reasoning_delta" and ev.get("delta"):
+                    delta = str(ev["delta"])
+                    stream_reasoning.append(delta)
+                    self.bus.emit("agent_reasoning", {"agent_id": lead_id, "turn_id": turn_id, "delta": delta})
+                elif etype == "tool" and isinstance(ev.get("tool"), dict):
+                    entry = {**ev["tool"], "timestamp": utc_now_iso()}
+                    stream_tools.append(entry)
+                    with self._lock:
+                        agent.tool_log.append(entry)
+                        agent.tool_log = agent.tool_log[-100:]
+                    self.set_agent_status(lead_id, "running_tool", f"Herramienta: {entry.get('name', 'tool')}")
+                    self.bus.emit("agent_tool", {"agent_id": lead_id, "turn_id": turn_id, **entry})
+                elif etype == "usage" and isinstance(ev.get("usage"), dict):
+                    with self._lock:
+                        agent.usage = dict(ev["usage"])
+                    self.set_agent_status(lead_id, agent.status, agent.status_detail)
+
+            req = AgentRequest(
+                role="team_router",
+                prompt=prompt,
+                prompt_file=prompt_file,
+                workdir=self.repo_root,
+                task_id=lead_id,
+                attempt=1,
+                allow_file_edits=False,
+                on_event=_on_event,
+            )
+            resp = adapter.invoke(req)
+
+            final_reasoning = resp.reasoning or "".join(stream_reasoning)
+            final_tools = resp.tools or stream_tools
+            if resp.usage:
+                with self._lock:
+                    agent.usage = dict(resp.usage)
+            if final_reasoning:
+                with self._lock:
+                    agent.reasoning_log.append(
+                        {"timestamp": utc_now_iso(), "turn_id": turn_id, "text": final_reasoning}
+                    )
+                    agent.reasoning_log = agent.reasoning_log[-80:]
+
+            if not resp.ok:
+                self.set_agent_status(lead_id, "failed", resp.summary or "Error")
+                self._append_message(
+                    channel="team",
+                    sender_id=lead_id,
+                    sender_label=agent.label,
+                    sender_role=agent.role,
+                    content=f"⚠️ Error al consultar a `{spec.name}`: {resp.stderr or resp.summary}",
+                )
+                return
+
+            self.set_agent_status(lead_id, "idle", "Listo")
+
+            # Parse structured router decision with graceful fallback to plain chat
+            raw_out = resp.output.strip()
+            parsed: dict[str, Any] | None = None
+            try:
+                parsed = extract_json_object(raw_out)
+            except OutputParseError:
+                parsed = None
+
+            if isinstance(parsed, dict) and str(parsed.get("mode", "")).lower() == "execute":
+                try:
+                    plan_summary, tasks = parse_task_plan(json.dumps(parsed, ensure_ascii=False))
+                    validate_dag(tasks)
+                    plan_to_execute = (plan_summary, tasks)
+                    intro = str(parsed.get("reply") or plan_summary or "Lanzando tareas en worktrees paralelos.").strip()
+                    task_lines = "\n".join(f"- `{t.id}`: {t.title}" for t in tasks)
+                    self._append_message(
+                        channel="team",
+                        sender_id=lead_id,
+                        sender_label=agent.label,
+                        sender_role=agent.role,
+                        content=f"{intro}\n\n{task_lines}",
+                        reasoning=final_reasoning,
+                        tools=final_tools,
+                        usage=agent.usage,
+                    )
+                except (OutputParseError, DAGError):
+                    plan_to_execute = None
+
+            if plan_to_execute is None:
+                if isinstance(parsed, dict) and parsed.get("reply"):
+                    reply_text = str(parsed["reply"]).strip()
+                else:
+                    reply_text = raw_out or "(Sin respuesta de texto)"
+                chat_reply_msg = self._append_message(
+                    channel="team",
+                    sender_id=lead_id,
+                    sender_label=agent.label,
+                    sender_role=agent.role,
+                    content=reply_text,
+                    reasoning=final_reasoning,
+                    tools=final_tools,
+                    usage=agent.usage,
+                )
+
+        # Outside the lead lock: launch parallel worktree execution or 1-hop delegation
+        if plan_to_execute is not None:
+            try:
+                self.start_run(
+                    user_content,
+                    preset="lead-workers",
+                    dry_run=self.dry_run,
+                    async_exec=False,
+                    preplanned_tasks=plan_to_execute,
+                )
+            except Exception as exc:
+                self._append_message(
+                    channel="team",
+                    sender_id="system",
+                    sender_label="Sistema",
+                    sender_role="system",
+                    content=f"⚠️ No se pudieron lanzar los worktrees: {exc}",
+                )
+            return
+
+        if allow_delegation and chat_reply_msg and chat_reply_msg.get("content"):
+            sub_mode, sub_targets = parse_team_mentions(
+                str(chat_reply_msg["content"]), self.agents, lead_id
+            )
+            delegates = [t for t in sub_targets if t != lead_id]
+            if sub_mode in ("mention", "broadcast") and delegates:
+                futs = []
+                for dt in delegates:
+                    sub_prompt = self._build_team_prompt(
+                        self.agents[dt],
+                        f"El líder (@{lead_id}) te delegó en #equipo:\n{chat_reply_msg['content']}",
+                        mode="mention",
+                    )
+                    futs.append(
+                        self._pool.submit(
+                            self._invoke_agent_turn,
+                            dt,
+                            channel="team",
+                            prompt=sub_prompt,
+                            user_content=str(chat_reply_msg["content"]),
+                        )
+                    )
+                for f in futs:
+                    f.result()
+
     def send_team_message(
         self,
         content: str,
         *,
         allow_delegation: bool = True,
+        auto_execute: bool = True,
         async_exec: bool = True,
     ) -> dict[str, Any]:
-        """Post a message to `#equipo` and route to lead, @mentioned agents, or @todos."""
+        """Post a message to `#equipo`; auto-orchestrates worktrees when changes are requested."""
         content = content.strip()
         if not content:
             raise ValueError("El mensaje no puede estar vacío.")
@@ -614,6 +857,14 @@ class ChatHub:
         def _dispatch() -> None:
             if mode == "lead" and targets:
                 lead_target = targets[0]
+                if auto_execute and not self._run_in_progress:
+                    self._run_team_router_turn(
+                        lead_target,
+                        content,
+                        allow_delegation=allow_delegation,
+                    )
+                    return
+
                 prompt = self._build_team_prompt(self.agents[lead_target], content, mode="lead")
                 reply = self._invoke_agent_turn(
                     lead_target,
@@ -621,7 +872,6 @@ class ChatHub:
                     prompt=prompt,
                     user_content=content,
                 )
-                # Bounded 1-hop delegation if the lead explicitly mentions teammate(s) with @id
                 if allow_delegation and reply and reply.get("content"):
                     sub_mode, sub_targets = parse_team_mentions(
                         str(reply["content"]), self.agents, lead_id
@@ -673,7 +923,6 @@ class ChatHub:
         """Receive live lifecycle events emitted by Orchestrator/TaskExecutor."""
         if event_type == "run_initialized":
             with self._lock:
-                # A brand-new run replaces the previously inspected run in the sidebar.
                 self._clear_task_agents()
                 self.active_run_id = str(payload.get("run_id", ""))
                 self.active_run = None
@@ -682,10 +931,7 @@ class ChatHub:
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
-                content=(
-                    f"Ejecución `{self.active_run_id}` iniciada (preset `{payload.get('preset')}`): "
-                    f"**{payload.get('goal')}**"
-                ),
+                content=f"Worktrees aislados preparados en `{payload.get('integration_branch')}` — arrancando tareas en paralelo.",
             )
             self.bus.emit("run_status", payload)
             return
@@ -782,15 +1028,23 @@ class ChatHub:
                 self.active_run = self.store.load_state(self.active_run_id)
             except FileNotFoundError:
                 pass
+            status_val = str(payload.get("status", ""))
+            if status_val == "completed":
+                note = (
+                    f"Cambios listos en `{payload.get('integration_branch', '-')}` — "
+                    "puedes revisar el diff, aplicar (merge) o crear PR desde la barra superior."
+                )
+            else:
+                note = (
+                    f"El trabajo en worktrees terminó con estado **`{status_val}`** "
+                    f"(`{payload.get('integration_branch', '-')}`)."
+                )
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
-                content=(
-                    f"Ejecución `{self.active_run_id}` finalizada con estado **`{payload.get('status')}`** "
-                    f"(rama `{payload.get('integration_branch', '-')}`)."
-                ),
+                content=note,
             )
             self.bus.emit("run_status", payload)
 
@@ -801,6 +1055,7 @@ class ChatHub:
         preset: str | None = None,
         dry_run: bool = False,
         async_exec: bool = True,
+        preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
     ) -> dict[str, Any]:
         """Launch a full orchestrated run wired into the live EventBus and UI."""
         goal = goal.strip()
@@ -808,7 +1063,7 @@ class ChatHub:
             raise ValueError("El objetivo no puede estar vacío.")
         with self._lock:
             if self._run_in_progress:
-                raise RuntimeError("Ya hay una ejecución en curso. Espera a que termine.")
+                raise RuntimeError("Ya hay trabajo en curso en worktrees. Espera a que termine.")
             self._run_in_progress = True
 
         from agent_team.presets import Orchestrator  # local import avoids circular dependency
@@ -823,7 +1078,11 @@ class ChatHub:
 
         def _exec() -> RunState:
             try:
-                state = orch.run(goal, preset_override=preset)
+                state = orch.run(
+                    goal,
+                    preset_override=preset,
+                    preplanned_tasks=preplanned_tasks,
+                )
                 with self._lock:
                     self.active_run_id = state.run_id
                     self.active_run = state
@@ -1058,6 +1317,12 @@ class ChatHub:
                     pass
 
             branches = git_ops.list_local_branches(self.repo_root)
+            if delete_branches:
+                with self._lock:
+                    if self.active_run_id == state.run_id:
+                        self._clear_task_agents()
+                        self.active_run_id = ""
+                        self.active_run = None
             self.bus.emit(
                 "run_status",
                 {"run_id": state.run_id, "status": state.status, "action": "cleaned"},

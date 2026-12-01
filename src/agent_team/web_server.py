@@ -389,6 +389,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 msg = self.server.hub.send_team_message(
                     str(body.get("content", "")),
                     allow_delegation=bool(body.get("allow_delegation", True)),
+                    auto_execute=bool(body.get("auto_execute", True)),
                     async_exec=True,
                 )
                 self._send_json(202, {"ok": True, "message": msg})

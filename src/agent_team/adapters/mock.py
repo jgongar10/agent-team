@@ -21,6 +21,90 @@ class MockAdapter(AgentAdapter):
         script: dict[str, Any] = self.spec.mock_script
         session_id = request.session_id or f"mock-sess-{self.spec.name}-{request.task_id or request.role}"
 
+        # Smart team chat router (decides chat vs automatic parallel worktree execution)
+        if request.role == "team_router":
+            self._emit(request, {"type": "session", "session_id": session_id})
+            custom_reply = script.get("chat_reply")
+            if custom_reply and script.get("router_mode") != "execute":
+                payload = {"mode": "chat", "reply": str(custom_reply)}
+                return AgentResponse(
+                    ok=True,
+                    output=json.dumps(payload, ensure_ascii=False),
+                    duration_seconds=round(time.monotonic() - started, 3),
+                    summary=str(custom_reply)[:160],
+                    session_id=session_id,
+                    reasoning="Mensaje conversacional detectado; respondiendo en modo chat.",
+                )
+
+            # Extract the user message section when present
+            user_msg = ""
+            marker = "# Mensaje actual del usuario\n"
+            if marker in request.prompt:
+                user_msg = request.prompt.split(marker, 1)[1].split("\n\n", 1)[0].strip()
+            low = user_msg.lower()
+            is_greeting_or_question = (
+                low in ("hola", "hello", "hi", "buenas", "hey", "ok", "gracias")
+                or low.startswith(("hola ", "buenas ", "¿", "que ", "qué ", "como ", "cómo ", "por que", "por qué"))
+                or low.endswith("?")
+            )
+            force_execute = script.get("router_mode") == "execute"
+            if force_execute or (user_msg and not is_greeting_or_question):
+                tasks = script.get("tasks") or [
+                    {
+                        "id": "core-module",
+                        "title": "Implement core module",
+                        "description": f"Implement core changes for: {user_msg or 'request'}",
+                        "depends_on": [],
+                        "scope_files": ["agent_output_core.txt"],
+                        "acceptance_criteria": ["agent_output_core.txt exists"],
+                    },
+                    {
+                        "id": "helper-module",
+                        "title": "Implement helper module",
+                        "description": f"Implement helper changes for: {user_msg or 'request'}",
+                        "depends_on": [],
+                        "scope_files": ["agent_output_helper.txt"],
+                        "acceptance_criteria": ["agent_output_helper.txt exists"],
+                    },
+                    {
+                        "id": "integration-summary",
+                        "title": "Integrate core and helper outputs",
+                        "description": "Combine upstream outputs cleanly.",
+                        "depends_on": ["core-module", "helper-module"],
+                        "scope_files": ["agent_output_summary.txt"],
+                        "acceptance_criteria": ["agent_output_summary.txt exists"],
+                    },
+                ]
+                payload = {
+                    "mode": "execute",
+                    "reply": script.get(
+                        "execute_reply",
+                        "En marcha: divido el trabajo en tareas paralelas con worktrees aislados.",
+                    ),
+                    "plan_summary": script.get("plan_summary", "Plan automático en worktrees paralelos."),
+                    "tasks": tasks,
+                }
+                reasoning = "El usuario solicita cambios en el repositorio; activando ejecución en worktrees paralelos."
+            else:
+                payload = {
+                    "mode": "chat",
+                    "reply": f"[{self.spec.name}] ¡Hola! Cuéntame qué quieres construir o cambiar en `{request.workdir.name}` y lanzo el equipo en worktrees automáticamente.",
+                }
+                reasoning = "Consulta/saludo sin cambios de código requeridos; respondiendo en el chat."
+
+            self._emit(request, {"type": "reasoning_delta", "delta": reasoning})
+            usage = {"input_tokens": 120, "output_tokens": 90, "thinking_tokens": 30}
+            self._emit(request, {"type": "usage", "usage": usage})
+            return AgentResponse(
+                ok=True,
+                output=json.dumps(payload, ensure_ascii=False),
+                duration_seconds=round(time.monotonic() - started, 3),
+                summary=str(payload["reply"])[:160],
+                session_id=session_id,
+                reasoning=reasoning,
+                usage=usage,
+            )
+
         # Interactive chat role (1-on-1 or #equipo)
         if request.role == "chat":
             reasoning = (

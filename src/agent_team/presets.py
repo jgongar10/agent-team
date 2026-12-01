@@ -111,6 +111,7 @@ class Orchestrator:
         open_pr: bool = False,
         draft_pr: bool = True,
         cleanup_override: bool | None = None,
+        preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
     ) -> RunState:
         """Start a brand-new orchestration run."""
         preset = (preset_override or self.config.preset).lower()
@@ -120,6 +121,7 @@ class Orchestrator:
             open_pr=open_pr,
             draft_pr=draft_pr,
             cleanup_override=cleanup_override,
+            preplanned_tasks=preplanned_tasks,
         )
 
     def resume(
@@ -184,10 +186,11 @@ class Orchestrator:
         open_pr: bool,
         draft_pr: bool,
         cleanup_override: bool | None,
+        preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
     ) -> RunState:
         try:
             if state.preset == "lead-workers":
-                ok = self._run_lead_workers(state)
+                ok = self._run_lead_workers(state, preplanned_tasks=preplanned_tasks)
             elif state.preset == "pipeline":
                 ok = self._run_pipeline(state)
             elif state.preset == "tournament":
@@ -233,92 +236,125 @@ class Orchestrator:
         )
         return state
 
-    def _run_lead_workers(self, state: RunState) -> bool:
+    def _run_lead_workers(
+        self,
+        state: RunState,
+        *,
+        preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
+    ) -> bool:
         if not state.tasks:
-            state.status = "planning"
-            self.store.save_state(state)
-            lead_spec = self.config.agent_for_role("lead")
-            lead_adapter = create_adapter(lead_spec)
-            role_prompt = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
-            snapshot = collect_repo_snapshot(Path(state.integration_worktree))
-            brief = build_lead_brief(role_prompt, state.goal, snapshot)
-
-            prompt_file = self.store.write_prompt(state.run_id, "lead-plan", brief)
-            self.log(f"[run:{state.run_id}] Planning task DAG with lead agent '{lead_spec.name}'...")
-            self._emit(
-                "agent_status",
-                {
-                    "agent_id": "lead",
-                    "status": "thinking",
-                    "detail": f"Planificando DAG con {lead_spec.name}...",
-                    "brief": brief,
-                },
-            )
-            resp = lead_adapter.invoke(
-                AgentRequest(
-                    role="lead",
-                    prompt=brief,
-                    prompt_file=prompt_file,
-                    workdir=Path(state.integration_worktree),
-                    allow_file_edits=False,
-                    on_event=(
-                        (lambda ev: self._emit("agent_stream", {"agent_id": "lead", "event": ev}))
-                        if self.on_event is not None
-                        else None
-                    ),
-                )
-            )
-            self._emit("agent_status", {"agent_id": "lead", "status": "idle", "detail": "Plan generado"})
-            self.store.write_output(
-                state.run_id,
-                "lead-plan",
-                f"=== STDOUT ===\n{resp.output}\n\n=== STDERR ===\n{resp.stderr}\n",
-            )
-            if not resp.ok:
-                raise OrchestrationError(f"Lead planner failed: {resp.stderr or resp.summary}")
-
-            try:
-                plan_summary, tasks = parse_task_plan(resp.output)
+            if preplanned_tasks is not None:
+                plan_summary, tasks = preplanned_tasks
                 topo_order = validate_dag(tasks)
-            except (OutputParseError, DAGError) as exc:
-                raise OrchestrationError(f"Invalid plan from lead agent: {exc}") from exc
-
-            self.store.write_json_artifact(
-                state.run_id,
-                "plan.json",
-                {
-                    "plan_summary": plan_summary,
-                    "topological_order": topo_order,
-                    "tasks": [t.to_dict() for t in tasks],
-                },
-            )
-            for task in tasks:
-                state.tasks[task.id] = TaskState(spec=task)
-                self._emit(
-                    "task_registered",
+                self.store.write_json_artifact(
+                    state.run_id,
+                    "plan.json",
                     {
-                        "task_id": task.id,
-                        "brief": task.description,
-                        "scope_files": task.scope_files,
-                        "status": "idle",
-                        "detail": f"Pendiente ({task.title})",
+                        "plan_summary": plan_summary,
+                        "topological_order": topo_order,
+                        "tasks": [t.to_dict() for t in tasks],
                     },
                 )
-            self._emit(
-                "team_note",
-                {
-                    "sender_id": "lead",
-                    "content": (
-                        f"Plan diseñado ({len(tasks)} tareas): {plan_summary}\n"
-                        + "\n".join(f"- `{t.id}`: {t.title}" for t in tasks)
-                    ),
-                    "reasoning": resp.reasoning,
-                    "usage": resp.usage,
-                },
-            )
-            self.log(
-                f"[run:{state.run_id}] Planned {len(tasks)} task(s): {', '.join(topo_order)}"
-            )
+                for task in tasks:
+                    state.tasks[task.id] = TaskState(spec=task)
+                    self._emit(
+                        "task_registered",
+                        {
+                            "task_id": task.id,
+                            "brief": task.description,
+                            "scope_files": task.scope_files,
+                            "status": "idle",
+                            "detail": f"Pendiente ({task.title})",
+                        },
+                    )
+                self.log(
+                    f"[run:{state.run_id}] Using preplanned DAG with {len(tasks)} task(s): {', '.join(topo_order)}"
+                )
+            else:
+                state.status = "planning"
+                self.store.save_state(state)
+                lead_spec = self.config.agent_for_role("lead")
+                lead_adapter = create_adapter(lead_spec)
+                role_prompt = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
+                snapshot = collect_repo_snapshot(Path(state.integration_worktree))
+                brief = build_lead_brief(role_prompt, state.goal, snapshot)
+
+                prompt_file = self.store.write_prompt(state.run_id, "lead-plan", brief)
+                self.log(f"[run:{state.run_id}] Planning task DAG with lead agent '{lead_spec.name}'...")
+                self._emit(
+                    "agent_status",
+                    {
+                        "agent_id": "lead",
+                        "status": "thinking",
+                        "detail": f"Planificando DAG con {lead_spec.name}...",
+                        "brief": brief,
+                    },
+                )
+                resp = lead_adapter.invoke(
+                    AgentRequest(
+                        role="lead",
+                        prompt=brief,
+                        prompt_file=prompt_file,
+                        workdir=Path(state.integration_worktree),
+                        allow_file_edits=False,
+                        on_event=(
+                            (lambda ev: self._emit("agent_stream", {"agent_id": "lead", "event": ev}))
+                            if self.on_event is not None
+                            else None
+                        ),
+                    )
+                )
+                self._emit("agent_status", {"agent_id": "lead", "status": "idle", "detail": "Plan generado"})
+                self.store.write_output(
+                    state.run_id,
+                    "lead-plan",
+                    f"=== STDOUT ===\n{resp.output}\n\n=== STDERR ===\n{resp.stderr}\n",
+                )
+                if not resp.ok:
+                    raise OrchestrationError(f"Lead planner failed: {resp.stderr or resp.summary}")
+
+                try:
+                    plan_summary, tasks = parse_task_plan(resp.output)
+                    topo_order = validate_dag(tasks)
+                except (OutputParseError, DAGError) as exc:
+                    raise OrchestrationError(f"Invalid plan from lead agent: {exc}") from exc
+
+                self.store.write_json_artifact(
+                    state.run_id,
+                    "plan.json",
+                    {
+                        "plan_summary": plan_summary,
+                        "topological_order": topo_order,
+                        "tasks": [t.to_dict() for t in tasks],
+                    },
+                )
+                for task in tasks:
+                    state.tasks[task.id] = TaskState(spec=task)
+                    self._emit(
+                        "task_registered",
+                        {
+                            "task_id": task.id,
+                            "brief": task.description,
+                            "scope_files": task.scope_files,
+                            "status": "idle",
+                            "detail": f"Pendiente ({task.title})",
+                        },
+                    )
+                self._emit(
+                    "team_note",
+                    {
+                        "sender_id": "lead",
+                        "content": (
+                            f"Plan diseñado ({len(tasks)} tareas): {plan_summary}\n"
+                            + "\n".join(f"- `{t.id}`: {t.title}" for t in tasks)
+                        ),
+                        "reasoning": resp.reasoning,
+                        "usage": resp.usage,
+                    },
+                )
+                self.log(
+                    f"[run:{state.run_id}] Planned {len(tasks)} task(s): {', '.join(topo_order)}"
+                )
 
         state.status = "running"
         self.store.save_state(state)

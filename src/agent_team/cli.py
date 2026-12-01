@@ -56,7 +56,7 @@ def _print_run_summary(state: RunState) -> None:
 
 def _load_or_mock_config(repo_root: Path, args: argparse.Namespace):
     if getattr(args, "dry_run", False):
-        cfg = build_mock_config(preset=args.preset or "lead-workers")
+        cfg = build_mock_config(preset=getattr(args, "preset", None) or "lead-workers")
     else:
         cfg_path = find_config_path(repo_root, getattr(args, "config", None))
         cfg = load_config(cfg_path)
