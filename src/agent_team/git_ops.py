@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 
 class GitError(RuntimeError):
@@ -17,6 +18,31 @@ class MergeConflictError(GitError):
     def __init__(self, message: str, conflicted_files: list[str]) -> None:
         super().__init__(message)
         self.conflicted_files = conflicted_files
+
+
+class WorkingTreeDirtyError(GitError):
+    """Raised when an operation requires a clean working tree but local changes exist."""
+
+    def __init__(self, changed_count: int, branch: str = "") -> None:
+        where = f" en la rama '{branch}'" if branch else ""
+        super().__init__(
+            f"Hay {changed_count} archivo(s) sin commitear{where}. "
+            "Haz commit o stash de tus cambios antes de continuar."
+        )
+        self.changed_count = changed_count
+        self.branch = branch
+
+
+def _fallback_identity_env(worktree: Path) -> dict[str, str]:
+    """Provide a deterministic commit identity only when git config is missing."""
+    extra: dict[str, str] = {}
+    if not run_git(worktree, ["config", "user.name"], check=False).stdout.strip():
+        extra["GIT_AUTHOR_NAME"] = "agent-team"
+        extra["GIT_COMMITTER_NAME"] = "agent-team"
+    if not run_git(worktree, ["config", "user.email"], check=False).stdout.strip():
+        extra["GIT_AUTHOR_EMAIL"] = "agent-team@local"
+        extra["GIT_COMMITTER_EMAIL"] = "agent-team@local"
+    return extra
 
 
 def _git_env() -> dict[str, str]:
@@ -154,6 +180,103 @@ def has_uncommitted_changes(worktree_path: Path) -> bool:
     return bool(proc.stdout.strip())
 
 
+def git_status(repo_root: Path) -> dict[str, Any]:
+    """Return the current branch plus a compact dirty/changed summary."""
+    branch_proc = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+    if branch == "HEAD":  # detached HEAD
+        branch = ""
+    status_proc = run_git(repo_root, ["status", "--porcelain"], check=False)
+    changed = [line for line in status_proc.stdout.splitlines() if line.strip()]
+    return {
+        "branch": branch,
+        "dirty": bool(changed),
+        "changed_count": len(changed),
+    }
+
+
+def list_local_branches(repo_root: Path) -> set[str]:
+    """Return every local branch name in one git call (used to annotate run history)."""
+    proc = run_git(
+        repo_root,
+        ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        check=False,
+    )
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def branch_diff(repo_root: Path, base_sha: str, branch: str) -> dict[str, Any]:
+    """Return the full diff and per-file summary between `base_sha` and `branch`."""
+    if not branch_exists(repo_root, branch):
+        raise FileNotFoundError(f"La rama de integración '{branch}' no existe.")
+    diff = run_git(repo_root, ["diff", f"{base_sha}..{branch}"]).stdout
+    stat = run_git(repo_root, ["diff", "--stat", f"{base_sha}..{branch}"]).stdout
+    numstat = run_git(repo_root, ["diff", "--numstat", f"{base_sha}..{branch}"]).stdout
+
+    files: list[dict[str, Any]] = []
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        added, deleted, path = parts[0], parts[1], parts[2]
+        files.append(
+            {
+                "path": path,
+                "additions": int(added) if added.isdigit() else None,
+                "deletions": int(deleted) if deleted.isdigit() else None,
+            }
+        )
+    return {"diff": diff, "stat": stat, "files": files}
+
+
+def merge_branch(
+    repo_root: Path,
+    branch: str,
+    *,
+    squash: bool = False,
+    message: str = "Merge agent-team run",
+) -> str:
+    """Merge `branch` into the current branch, aborting cleanly on conflict.
+
+    The working tree must be clean so an aborted merge never destroys user changes.
+    Raises `WorkingTreeDirtyError` before touching git, and `MergeConflictError`
+    after aborting the merge and restoring a clean tree.
+    """
+    status = git_status(repo_root)
+    if status["dirty"]:
+        raise WorkingTreeDirtyError(status["changed_count"], status["branch"])
+    if not branch_exists(repo_root, branch):
+        raise FileNotFoundError(f"La rama de integración '{branch}' no existe.")
+
+    extra = _fallback_identity_env(repo_root)
+    if squash:
+        args = ["merge", "--squash", branch]
+    else:
+        args = ["merge", "--no-ff", "-m", message, branch]
+
+    proc = run_git(repo_root, args, check=False, extra_env=extra)
+    if proc.returncode != 0:
+        conflict_proc = run_git(
+            repo_root, ["diff", "--name-only", "--diff-filter=U"], check=False
+        )
+        conflicted = [f.strip() for f in conflict_proc.stdout.splitlines() if f.strip()]
+        run_git(repo_root, ["merge", "--abort"], check=False)
+        # `git merge --squash` does not create MERGE_HEAD, so `--abort` may not clean it.
+        if git_status(repo_root)["dirty"]:
+            run_git(repo_root, ["reset", "--hard", "HEAD"], check=False)
+        raise MergeConflictError(
+            f"Conflicto al fusionar '{branch}' en la rama actual: "
+            f"{', '.join(conflicted) or proc.stderr.strip()}",
+            conflicted_files=conflicted,
+        )
+
+    if squash:
+        staged = run_git(repo_root, ["diff", "--cached", "--quiet"], check=False)
+        if staged.returncode != 0:  # staged changes exist -> create the squash commit
+            run_git(repo_root, ["commit", "-m", message], extra_env=extra)
+    return resolve_commit_sha(repo_root, "HEAD")
+
+
 def commit_all(worktree_path: Path, message: str) -> str:
     """Stage all changes in `worktree_path`, commit if dirty, and return HEAD sha."""
     run_git(worktree_path, ["add", "-A"])
@@ -178,14 +301,7 @@ def merge_branch_into_worktree(
     message: str,
 ) -> str:
     """Merge `source_branch` into the integration worktree cleanly, aborting on conflict."""
-    extra: dict[str, str] = {}
-    if not run_git(integration_worktree, ["config", "user.name"], check=False).stdout.strip():
-        extra["GIT_AUTHOR_NAME"] = "agent-team"
-        extra["GIT_COMMITTER_NAME"] = "agent-team"
-    if not run_git(integration_worktree, ["config", "user.email"], check=False).stdout.strip():
-        extra["GIT_AUTHOR_EMAIL"] = "agent-team@local"
-        extra["GIT_COMMITTER_EMAIL"] = "agent-team@local"
-
+    extra = _fallback_identity_env(integration_worktree)
     proc = run_git(
         integration_worktree,
         ["merge", "--no-ff", "-m", message, source_branch],

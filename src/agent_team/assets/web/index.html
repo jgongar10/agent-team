@@ -84,6 +84,20 @@
           </div>
         </header>
 
+        <section id="runActionsBar" class="run-actions-bar hidden" aria-label="Acciones de la ejecución activa">
+          <div class="run-actions-info">
+            <span class="run-actions-title">Ejecución activa</span>
+            <span id="runActionsMeta" class="run-actions-meta"></span>
+          </div>
+          <div class="run-actions-buttons">
+            <button id="runDiffBtn" class="btn-ghost btn-compact" type="button">Ver diff integrado</button>
+            <button id="runMergeBtn" class="btn-ghost btn-compact" type="button">Aplicar (Merge)</button>
+            <button id="runPrBtn" class="btn-ghost btn-compact" type="button">Crear PR</button>
+            <button id="runCleanupBtn" class="btn-ghost btn-compact" type="button">Limpiar worktrees</button>
+            <button id="runDiscardBtn" class="btn-ghost btn-compact btn-danger" type="button">Descartar</button>
+          </div>
+        </section>
+
         <div class="stream-container">
           <div id="messageStream" class="message-stream" role="log" aria-live="polite"></div>
           <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" aria-label="Ir al final">↓ Nuevos mensajes</button>
@@ -187,6 +201,7 @@
           </label>
         </div>
 
+        <div id="runDirtyWarning" class="run-dirty-warning hidden" role="status"></div>
         <div id="runModalError" class="form-error hidden"></div>
 
         <div class="modal-foot">

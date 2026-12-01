@@ -100,6 +100,7 @@ class ChatHub:
         self.dry_run = dry_run
         self.store = RunStore(self.repo_root / self.config.runs_root)
         self._lock = threading.RLock()
+        self._git_op_lock = threading.Lock()
         self._agent_locks: dict[str, threading.Lock] = {}
         self._pool = ThreadPoolExecutor(max_workers=max(4, self.config.max_parallel + 2))
         self.bus = EventBus(log_path=self.repo_root / ".agent-team" / "ui-events.jsonl")
@@ -903,20 +904,179 @@ class ChatHub:
         parts = [p for p in (committed.strip(), uncommitted.strip()) if p]
         return "\n\n".join(parts)
 
+    # ------------------------------------------------------------- run actions
+
+    @staticmethod
+    def _validate_run_id(run_id: str) -> str:
+        run_id = (run_id or "").strip()
+        if not run_id or run_id in (".", "..") or "/" in run_id or "\\" in run_id:
+            raise ValueError("Identificador de ejecución inválido.")
+        return run_id
+
+    def get_run(self, run_id: str) -> RunState:
+        """Load a recorded run, rejecting path-like or empty identifiers."""
+        return self.store.load_state(self._validate_run_id(run_id))
+
+    def _ensure_run_idle(self, run_id: str) -> None:
+        if self._run_in_progress:
+            raise RuntimeError(
+                "Hay una ejecución en curso. Espera a que termine antes de modificar el repositorio."
+            )
+
+    @staticmethod
+    def _run_worktrees_count(state: RunState) -> int:
+        count = 0
+        for ts in state.tasks.values():
+            if ts.worktree_path and Path(ts.worktree_path).is_dir():
+                count += 1
+        if state.integration_worktree and Path(state.integration_worktree).is_dir():
+            count += 1
+        return count
+
+    def _run_summary(self, state: RunState, branches: set[str]) -> dict[str, Any]:
+        return {
+            "run_id": state.run_id,
+            "preset": state.preset,
+            "status": state.status,
+            "goal": state.goal,
+            "created_at": state.created_at,
+            "base_sha": state.base_sha,
+            "integration_branch": state.integration_branch,
+            "integration_exists": state.integration_branch in branches,
+            "worktrees_count": self._run_worktrees_count(state),
+            "pr_url": state.pr_url,
+            "tasks_done": sum(1 for t in state.tasks.values() if t.status == "completed"),
+            "tasks_total": len(state.tasks),
+        }
+
+    def run_integrated_diff(self, run_id: str) -> dict[str, Any]:
+        """Return the complete diff produced by a run's integration branch."""
+        state = self.get_run(run_id)
+        payload = git_ops.branch_diff(self.repo_root, state.base_sha, state.integration_branch)
+        payload.update(
+            {
+                "run_id": state.run_id,
+                "base_sha": state.base_sha,
+                "integration_branch": state.integration_branch,
+                "status": state.status,
+            }
+        )
+        return payload
+
+    def merge_run(self, run_id: str, *, squash: bool = False) -> dict[str, Any]:
+        """Merge a finished run's integration branch into the current branch."""
+        with self._git_op_lock:
+            state = self.get_run(run_id)
+            self._ensure_run_idle(state.run_id)
+            message = f"Merge agent-team run {state.run_id}: {state.goal[:72]}"
+            commit = git_ops.merge_branch(
+                self.repo_root, state.integration_branch, squash=squash, message=message
+            )
+            status = git_ops.git_status(self.repo_root)
+            self.bus.emit(
+                "run_status",
+                {"run_id": state.run_id, "status": state.status, "action": "merged"},
+            )
+            return {
+                "ok": True,
+                "run_id": state.run_id,
+                "integration_branch": state.integration_branch,
+                "branch": status["branch"],
+                "commit": commit,
+                "squash": squash,
+            }
+
+    def _run_pr_body(self, state: RunState) -> str:
+        lines = [
+            f"## agent-team run `{state.run_id}`",
+            "",
+            f"**Objetivo:** {state.goal}",
+            "",
+            f"- Base: `{state.base_sha[:10]}`",
+            f"- Rama de integración: `{state.integration_branch}`",
+            f"- Preset: `{state.preset}`",
+            "",
+            "### Tareas",
+        ]
+        for tid, ts in state.tasks.items():
+            lines.append(f"- `{tid}` — {ts.status}")
+        return "\n".join(lines)
+
+    def open_run_pr(self, run_id: str, *, draft: bool = True) -> dict[str, Any]:
+        """Push a run's integration branch and open a GitHub PR via `gh`."""
+        state = self.get_run(run_id)
+        self._ensure_run_idle(state.run_id)
+        title = f"[agent-team] {state.goal[:72]}"
+        url = git_ops.create_github_pr(
+            self.repo_root,
+            state.integration_branch,
+            title,
+            self._run_pr_body(state),
+            draft=draft,
+        )
+        state.pr_url = url
+        self.store.save_state(state)
+        self.bus.emit(
+            "run_status",
+            {"run_id": state.run_id, "status": state.status, "action": "pr"},
+        )
+        return {"ok": True, "run_id": state.run_id, "pr_url": url, "draft": draft}
+
+    def cleanup_run(self, run_id: str, *, delete_branches: bool = False) -> dict[str, Any]:
+        """Remove a run's worktrees (and optionally branches), keeping its run.json."""
+        with self._git_op_lock:
+            state = self.get_run(run_id)
+            self._ensure_run_idle(state.run_id)
+
+            removed = 0
+            deleted: list[str] = []
+            for ts in state.tasks.values():
+                if ts.worktree_path and Path(ts.worktree_path).exists():
+                    git_ops.remove_worktree(self.repo_root, Path(ts.worktree_path))
+                    removed += 1
+                if delete_branches and ts.branch and git_ops.branch_exists(self.repo_root, ts.branch):
+                    git_ops.delete_branch(self.repo_root, ts.branch)
+                    deleted.append(ts.branch)
+
+            if state.integration_worktree and Path(state.integration_worktree).exists():
+                git_ops.remove_worktree(self.repo_root, Path(state.integration_worktree))
+                removed += 1
+            if (
+                delete_branches
+                and state.integration_branch
+                and git_ops.branch_exists(self.repo_root, state.integration_branch)
+            ):
+                git_ops.delete_branch(self.repo_root, state.integration_branch)
+                deleted.append(state.integration_branch)
+
+            git_ops.run_git(self.repo_root, ["worktree", "prune"], check=False)
+            run_wt_dir = (self.repo_root / self.config.worktree_root / state.run_id).resolve()
+            if run_wt_dir.is_dir():
+                try:
+                    run_wt_dir.rmdir()
+                except OSError:
+                    pass
+
+            branches = git_ops.list_local_branches(self.repo_root)
+            self.bus.emit(
+                "run_status",
+                {"run_id": state.run_id, "status": state.status, "action": "cleaned"},
+            )
+            return {
+                "ok": True,
+                "run_id": state.run_id,
+                "removed_worktrees": removed,
+                "deleted_branches": deleted,
+                "integration_exists": state.integration_branch in branches,
+                "worktrees_count": self._run_worktrees_count(state),
+            }
+
     def snapshot(self) -> dict[str, Any]:
         """Return full serializable state for initial UI load (`GET /api/state`)."""
         with self._lock:
+            branches = git_ops.list_local_branches(self.repo_root)
             runs = [
-                {
-                    "run_id": r.run_id,
-                    "preset": r.preset,
-                    "status": r.status,
-                    "goal": r.goal,
-                    "created_at": r.created_at,
-                    "integration_branch": r.integration_branch,
-                    "tasks_done": sum(1 for t in r.tasks.values() if t.status == "completed"),
-                    "tasks_total": len(r.tasks),
-                }
+                self._run_summary(r, branches)
                 for r in self.store.list_runs()[:25]
             ]
             return {
@@ -925,6 +1085,7 @@ class ChatHub:
                 "preset": self.config.preset,
                 "dry_run": self.dry_run,
                 "run_in_progress": self._run_in_progress,
+                "git_status": git_ops.git_status(self.repo_root),
                 "active_run_id": self.active_run_id,
                 "active_run": self.active_run.to_dict() if self.active_run else None,
                 "runs": runs,

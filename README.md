@@ -22,6 +22,7 @@ Combina lo mejor de *"Workflow as Code"* y el aislamiento real con **`git worktr
   - **Chat `#equipo`** del proyecto (sin mención coordina el `lead` con delegación opcional, `@agente` habla directo a uno, `@todos` hace *broadcast*) y **chat individual 1-a-1** con cada agente en su propio contexto y `git worktree`.
   - **Inspector en tiempo real** con pestañas de **Razonamiento y herramientas**, **Contexto** (brief, archivos, sesión y contadores de tokens) y **Diff** coloreado.
   - **Cambio de proyecto sin reiniciar** desde la barra superior: proyectos recientes, repos hermanos y explorador de carpetas con validación de rutas y detección de git / `team.toml`.
+  - **Acciones post-ejecución** desde la barra de la ejecución activa: diff integrado completo, merge a la rama actual, PR draft en GitHub y limpieza/descarte de worktrees y ramas, con aviso previo si hay cambios sin commitear.
 - **Estado persistente y reanudable (`resume`)**: cada ejecución guarda `run.json`, prompts exactos, salidas y diffs en `.agent-team/runs/<run-id>/`.
 
 ---

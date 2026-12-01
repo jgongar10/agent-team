@@ -10,6 +10,9 @@
     repoRoot: "",
     preset: "lead-workers",
     dryRun: false,
+    gitStatus: { branch: "", dirty: false, changed_count: 0 },
+    runInProgress: false,
+    runActionPending: false,
     runs: [],
     activeRunId: "",
     agents: {},
@@ -17,6 +20,7 @@
     activeChannel: "team", // "team" or "agent:<id>"
     inspectedAgentId: "",
     activeTab: "reasoning",
+    diffMode: "agent", // "agent" | "run"
     unreadByChannel: { team: 0 },
     liveStreams: {}, // key `${channel}::${agentId}` -> { text }
     agentQuery: "",
@@ -79,6 +83,14 @@
     runPresetSelect: document.getElementById("runPresetSelect"),
     runDryRunCheck: document.getElementById("runDryRunCheck"),
     runModalError: document.getElementById("runModalError"),
+    runDirtyWarning: document.getElementById("runDirtyWarning"),
+    runActionsBar: document.getElementById("runActionsBar"),
+    runActionsMeta: document.getElementById("runActionsMeta"),
+    runDiffBtn: document.getElementById("runDiffBtn"),
+    runMergeBtn: document.getElementById("runMergeBtn"),
+    runPrBtn: document.getElementById("runPrBtn"),
+    runCleanupBtn: document.getElementById("runCleanupBtn"),
+    runDiscardBtn: document.getElementById("runDiscardBtn"),
     projectPickerBtn: document.getElementById("projectPickerBtn"),
     projectModal: document.getElementById("projectModal"),
     closeProjectModalBtn: document.getElementById("closeProjectModalBtn"),
@@ -590,6 +602,66 @@
     }
 
     renderActiveRunBanner();
+    renderRunActions();
+  }
+
+  function activeRunEntry() {
+    return state.runs.find((r) => r.run_id === state.activeRunId) || null;
+  }
+
+  function renderRunActions() {
+    const bar = els.runActionsBar;
+    if (!bar) return;
+    const run = activeRunEntry();
+    if (!run) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+
+    const branch = String(run.integration_branch || "");
+    const worktrees = Number(run.worktrees_count) || 0;
+    const busy = Boolean(
+      state.runActionPending || (state.runInProgress && run.run_id === state.activeRunId)
+    );
+    const hasBranch = Boolean(run.integration_exists);
+
+    const meta = [];
+    if (branch) meta.push(`<code>${esc(branch)}</code>`);
+    meta.push(`${worktrees} worktree${worktrees === 1 ? "" : "s"}`);
+    if (run.pr_url) {
+      meta.push(
+        `<a class="run-actions-link" href="${esc(run.pr_url)}" target="_blank" rel="noopener">PR</a>`
+      );
+    }
+    if (!hasBranch) meta.push('<span class="run-actions-warn">rama no disponible</span>');
+    if (els.runActionsMeta) {
+      els.runActionsMeta.innerHTML = meta.join('<span class="run-actions-sep">·</span>');
+    }
+
+    const disabled = (el, value) => {
+      if (el) el.disabled = value;
+    };
+    disabled(els.runDiffBtn, !hasBranch);
+    disabled(els.runMergeBtn, !hasBranch || busy);
+    disabled(els.runPrBtn, !hasBranch || busy);
+    disabled(els.runCleanupBtn, busy || worktrees === 0);
+    disabled(els.runDiscardBtn, busy || (!hasBranch && worktrees === 0));
+  }
+
+  function renderRunDirtyWarning() {
+    const el = els.runDirtyWarning;
+    if (!el) return;
+    const gs = state.gitStatus || {};
+    const count = Number(gs.changed_count) || 0;
+    if (!gs.dirty) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    const branch = gs.branch ? ` en <code>${esc(gs.branch)}</code>` : "";
+    el.innerHTML = `⚠️ Tienes <strong>${count}</strong> archivo(s) sin commitear${branch}. La ejecución partirá del último commit (<code>HEAD</code>).`;
+    el.classList.remove("hidden");
   }
 
   function renderMentionBar() {
@@ -893,12 +965,63 @@
       els.contextBrief.textContent =
         ag.context_brief || "(Todavía no se ha enviado contexto a este agente.)";
     }
-    if (els.diffBranchLabel) {
+    if (els.diffBranchLabel && state.diffMode !== "run") {
       els.diffBranchLabel.textContent = ag.branch ? `rama: ${ag.branch}` : "";
     }
   }
 
+  function renderDiffLines(diff) {
+    return diff
+      .split("\n")
+      .map((line) => {
+        const safe = esc(line);
+        if (line.startsWith("diff --git")) return `<span class="diff-file">${safe}</span>`;
+        if (line.startsWith("---") || line.startsWith("+++") || line.startsWith("index ")) {
+          return `<span class="diff-meta">${safe}</span>`;
+        }
+        if (line.startsWith("@@")) return `<span class="diff-hunk">${safe}</span>`;
+        if (line.startsWith("+")) return `<span class="diff-add">${safe}</span>`;
+        if (line.startsWith("-")) return `<span class="diff-del">${safe}</span>`;
+        return `<span>${safe}</span>`;
+      })
+      .join("\n");
+  }
+
+  async function loadRunDiff() {
+    const run = activeRunEntry();
+    if (!run || !els.diffViewer) {
+      toast("Selecciona una ejecución para ver su diff integrado", "warning");
+      return;
+    }
+    els.diffViewer.textContent = "Cargando diff integrado…";
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(run.run_id)}/diff`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      const diff = String(data.diff || "").trim();
+      state.rawDiff = diff;
+      const files = Array.isArray(data.files) ? data.files.length : 0;
+      if (els.diffBranchLabel) {
+        const base = String(data.base_sha || "").slice(0, 8);
+        els.diffBranchLabel.textContent = `integración: ${data.integration_branch || "—"} · ${files} archivo(s) · base ${base}`;
+      }
+      if (!diff) {
+        els.diffViewer.textContent = "(La rama de integración no tiene cambios respecto a la base.)";
+        return;
+      }
+      els.diffViewer.innerHTML = renderDiffLines(diff);
+    } catch (err) {
+      state.rawDiff = "";
+      els.diffViewer.textContent = `Error al cargar el diff integrado: ${err}`;
+      toast("No se pudo cargar el diff integrado de la ejecución", "error");
+    }
+  }
+
   async function loadDiff() {
+    if (state.diffMode === "run") {
+      await loadRunDiff();
+      return;
+    }
     if (!state.inspectedAgentId || !els.diffViewer) return;
     els.diffViewer.textContent = "Cargando diff…";
     try {
@@ -910,20 +1033,7 @@
         els.diffViewer.textContent = "(Sin cambios en el worktree de este agente.)";
         return;
       }
-      els.diffViewer.innerHTML = diff
-        .split("\n")
-        .map((line) => {
-          const safe = esc(line);
-          if (line.startsWith("diff --git")) return `<span class="diff-file">${safe}</span>`;
-          if (line.startsWith("---") || line.startsWith("+++") || line.startsWith("index ")) {
-            return `<span class="diff-meta">${safe}</span>`;
-          }
-          if (line.startsWith("@@")) return `<span class="diff-hunk">${safe}</span>`;
-          if (line.startsWith("+")) return `<span class="diff-add">${safe}</span>`;
-          if (line.startsWith("-")) return `<span class="diff-del">${safe}</span>`;
-          return `<span>${safe}</span>`;
-        })
-        .join("\n");
+      els.diffViewer.innerHTML = renderDiffLines(diff);
     } catch (err) {
       state.rawDiff = "";
       els.diffViewer.textContent = `Error al cargar diff: ${err}`;
@@ -947,6 +1057,125 @@
     els.runSelect.innerHTML = opts.join("");
   }
 
+  // ---------------------------------------------------------------- Run actions
+
+  function activateTab(tab) {
+    state.activeTab = tab;
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      const active = btn.dataset.tab === tab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    ["reasoning", "context", "diff"].forEach((name) => {
+      const panel = document.getElementById(`tab-${name}`);
+      if (panel) panel.classList.toggle("hidden", name !== tab);
+    });
+    if (tab === "diff") loadDiff();
+  }
+
+  async function postRunAction(action, body) {
+    const run = activeRunEntry();
+    if (!run) throw new Error("No hay una ejecución seleccionada.");
+    if (state.runActionPending) throw new Error("Ya hay una acción Git en curso.");
+    state.runActionPending = true;
+    renderRunActions();
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(run.run_id)}/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_e) {
+        data = {};
+      }
+      if (!res.ok) {
+        let detail = data.error || `HTTP ${res.status}`;
+        if (Array.isArray(data.conflicted_files) && data.conflicted_files.length) {
+          detail += ` (${data.conflicted_files.join(", ")})`;
+        }
+        throw new Error(detail);
+      }
+      return data;
+    } finally {
+      state.runActionPending = false;
+      renderRunActions();
+    }
+  }
+
+  function showRunDiff() {
+    const run = activeRunEntry();
+    if (!run) {
+      toast("Selecciona una ejecución para ver su diff integrado", "warning");
+      return;
+    }
+    if (!run.integration_exists) {
+      toast("La rama de integración ya no existe (worktrees/ramas limpiados)", "warning");
+      return;
+    }
+    state.diffMode = "run";
+    activateTab("diff");
+  }
+
+  function refreshDiffAfterRunAction() {
+    state.diffMode = "agent";
+    if (state.activeTab === "diff") loadDiff();
+  }
+
+  async function mergeActiveRun() {
+    const run = activeRunEntry();
+    if (!run) return;
+    const target = state.gitStatus.branch || "la rama actual";
+    if (!window.confirm(`¿Aplicar ${run.integration_branch} sobre ${target}?`)) return;
+    try {
+      const data = await postRunAction("merge", { squash: false });
+      toast(`Ejecución aplicada en ${data.branch || target}`, "success");
+      await fetchState();
+      refreshDiffAfterRunAction();
+    } catch (err) {
+      toast(`No se pudo aplicar la ejecución: ${err.message || err}`, "error");
+    }
+  }
+
+  async function openActiveRunPr() {
+    const run = activeRunEntry();
+    if (!run) return;
+    if (!window.confirm(`¿Crear una PR (draft) desde ${run.integration_branch}?`)) return;
+    try {
+      await postRunAction("pr", { draft: true });
+      toast("PR creada correctamente (enlace en la barra de ejecución)", "success");
+      await fetchState();
+    } catch (err) {
+      toast(`No se pudo crear la PR: ${err.message || err}`, "error");
+    }
+  }
+
+  async function cleanupActiveRun(discard) {
+    const run = activeRunEntry();
+    if (!run) return;
+    const message = discard
+      ? "¿Descartar esta ejecución? Se eliminarán sus worktrees y sus ramas; el historial (run.json) se conserva."
+      : "¿Limpiar los worktrees de esta ejecución? Las ramas se conservan.";
+    if (!window.confirm(message)) return;
+    try {
+      const data = await postRunAction("cleanup", { delete_branches: discard });
+      const worktrees = Number(data.removed_worktrees) || 0;
+      const branches = Array.isArray(data.deleted_branches) ? data.deleted_branches.length : 0;
+      toast(
+        discard
+          ? `Ejecución descartada: ${worktrees} worktree(s) y ${branches} rama(s) eliminados`
+          : `Worktrees limpiados: ${worktrees} eliminado(s)`,
+        "success"
+      );
+      await fetchState();
+      refreshDiffAfterRunAction();
+    } catch (err) {
+      toast(`No se pudo limpiar la ejecución: ${err.message || err}`, "error");
+    }
+  }
+
   // ---------------------------------------------------------------- Channels
 
   function selectChannel(channel) {
@@ -957,6 +1186,7 @@
       state.unreadByChannel.team = 0;
     } else if (channel.startsWith("agent:")) {
       state.inspectedAgentId = channel.slice("agent:".length);
+      state.diffMode = "agent";
       if (state.activeTab === "diff") loadDiff();
     }
     if (window.innerWidth <= 1080) closeDrawers();
@@ -967,14 +1197,18 @@
   }
 
   function applyState(data) {
+    const previousRunId = state.activeRunId;
     state.repoName = data.repo_name || "";
     state.repoRoot = data.repo_root || "";
     state.preset = data.preset || "lead-workers";
     state.dryRun = Boolean(data.dry_run);
+    state.gitStatus = data.git_status || { branch: "", dirty: false, changed_count: 0 };
+    state.runInProgress = Boolean(data.run_in_progress);
     state.runs = data.runs || [];
     state.activeRunId = data.active_run_id || "";
     state.agents = data.agents || {};
     state.teamMessages = data.team_messages || [];
+    if (previousRunId !== state.activeRunId) state.diffMode = "agent";
     if (!state.unreadByChannel.team) state.unreadByChannel.team = 0;
 
     if (els.repoName) els.repoName.textContent = state.repoName;
@@ -991,6 +1225,7 @@
     renderMentionBar();
     renderMessages();
     renderInspector();
+    renderRunDirtyWarning();
   }
 
   async function fetchState() {
@@ -1265,6 +1500,11 @@
     handle("run_status", (p) => {
       const status = String(p.status || "").toLowerCase();
       const suffix = p.run_id ? ` ${p.run_id}` : "";
+      if (p.action) {
+        // Post-run actions (merge / pr / cleanup) already show their own toast.
+        fetchState().catch(() => {});
+        return;
+      }
       if (status === "completed") {
         toast(`Ejecución${suffix} completada con éxito`, "success");
       } else if (status === "failed" || status === "error" || status === "cancelled") {
@@ -1284,6 +1524,7 @@
       state.activeChannel = "team";
       state.unreadByChannel = { team: 0 };
       state.inspectedAgentId = "";
+      state.diffMode = "agent";
       fetchState()
         .catch(() => {})
         .then(() => {
@@ -1454,6 +1695,7 @@
     state.activeChannel = "team";
     state.unreadByChannel = { team: 0 };
     state.inspectedAgentId = "";
+    state.diffMode = "agent";
     if (snapshot) applyState(snapshot);
     refreshProjectDiff();
     connectSSE();
@@ -1525,23 +1767,13 @@
 
   on(els.inspectorAgentSelect, "change", () => {
     state.inspectedAgentId = els.inspectorAgentSelect.value;
+    state.diffMode = "agent";
     renderInspector();
     if (state.activeTab === "diff") loadDiff();
   });
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.activeTab = btn.dataset.tab;
-      document.querySelectorAll(".tab-btn").forEach((b) => {
-        b.classList.toggle("active", b === btn);
-        b.setAttribute("aria-selected", b === btn ? "true" : "false");
-      });
-      ["reasoning", "context", "diff"].forEach((t) => {
-        const panel = document.getElementById(`tab-${t}`);
-        if (panel) panel.classList.toggle("hidden", t !== state.activeTab);
-      });
-      if (state.activeTab === "diff") loadDiff();
-    });
+    btn.addEventListener("click", () => activateTab(btn.dataset.tab));
   });
 
   on(els.refreshDiffBtn, "click", () => loadDiff());
@@ -1675,6 +1907,8 @@
       toast(`No se pudo cargar la ejecución: ${err && err.message ? err.message : err}`, "error");
       return;
     }
+    state.diffMode = "agent";
+    if (state.activeTab === "diff") loadDiff();
     // If the open channel was a task from the previous run, fall back to #equipo.
     if (state.activeChannel.startsWith("agent:")) {
       const aid = state.activeChannel.slice("agent:".length);
@@ -1682,10 +1916,18 @@
     }
   });
 
+  on(els.runDiffBtn, "click", showRunDiff);
+  on(els.runMergeBtn, "click", mergeActiveRun);
+  on(els.runPrBtn, "click", openActiveRunPr);
+  on(els.runCleanupBtn, "click", () => cleanupActiveRun(false));
+  on(els.runDiscardBtn, "click", () => cleanupActiveRun(true));
+
   on(els.openRunModalBtn, "click", () => {
     if (!els.runModal) return;
+    renderRunDirtyWarning();
     els.runModal.classList.remove("hidden");
     if (els.runGoalInput) els.runGoalInput.focus();
+    fetchState().catch(() => {});
   });
   on(els.closeRunModalBtn, "click", closeModal);
   on(els.cancelRunModalBtn, "click", closeModal);

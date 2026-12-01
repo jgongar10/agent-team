@@ -15,7 +15,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from agent_team import git_ops
 from agent_team.adapters.base import AgentRequest
 from agent_team.adapters.cli import (
     _parse_antigravity_event,
@@ -81,6 +83,30 @@ mock_script = {{ chat_reply = "reviewer listo" }}
 """,
         encoding="utf-8",
     )
+
+
+def _get_json(base_url: str, path: str) -> dict[str, Any]:
+    with urllib.request.urlopen(f"{base_url}{path}", timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _post_json(
+    base_url: str, path: str, payload: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(
+        f"{base_url}{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        finally:
+            exc.close()
 
 
 class _SSELLMHandler(http.server.BaseHTTPRequestHandler):
@@ -340,6 +366,13 @@ class WebAndChatHubTests(unittest.TestCase):
             "mentionPopover",
             "copyDiffBtn",
             "toastContainer",
+            "runActionsBar",
+            "runDiffBtn",
+            "runMergeBtn",
+            "runPrBtn",
+            "runCleanupBtn",
+            "runDiscardBtn",
+            "runDirtyWarning",
         ]
         for control in required_controls:
             with self.subTest(control=control):
@@ -353,6 +386,8 @@ class WebAndChatHubTests(unittest.TestCase):
             ".inspector-collapsed",
             ".mention-popover",
             ".toast-container",
+            ".run-actions-bar",
+            ".run-dirty-warning",
         ]
         for token in required_css_tokens:
             with self.subTest(css_token=token):
@@ -367,7 +402,13 @@ class WebAndChatHubTests(unittest.TestCase):
         self.assertIn("function toast", js, "toast notification helper is required")
         self.assertIn("toastContainer", js, "toasts must be mounted in the toast container")
 
-        # 5. The UI stays fully offline: no external CDN references in the JS bundle.
+        # 5. Run actions (integrated diff, merge, PR, cleanup) and dirty warning are wired.
+        self.assertIn("/api/runs/", js, "run action endpoints must be called from the UI")
+        self.assertIn("renderRunActions", js, "run action bar needs a render function")
+        self.assertIn("runDirtyWarning", js, "uncommitted-changes warning must be rendered")
+        self.assertIn("loadRunDiff", js, "integrated diff must be loaded from the run endpoint")
+
+        # 6. The UI stays fully offline: no external CDN references in the JS bundle.
         self.assertNotIn("https://cdn", js)
         self.assertNotIn("http://cdn", js)
 
@@ -648,6 +689,203 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertIsNone(snapshot["active_run"])
                 self.assertEqual(_task_agents(snapshot), set())
                 self.assertIn("lead", snapshot["agents"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+    def test_run_actions_state_diff_merge_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            hub = ChatHub(repo_root=repo, config=build_mock_config(), dry_run=True)
+            run = hub.start_run(
+                "Run actions goal", preset="lead-workers", dry_run=True, async_exec=False
+            )
+            self.assertEqual(run["status"], "completed")
+            run_id = run["run_id"]
+
+            server = create_web_server(
+                hub, host="127.0.0.1", port=0, recent_projects_file=Path(tmp) / "recent.json"
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            try:
+                snapshot = _get_json(base_url, "/api/state")
+                git_status = snapshot["git_status"]
+                self.assertEqual(git_status["branch"], "main")
+                self.assertFalse(git_status["dirty"])
+                self.assertEqual(git_status["changed_count"], 0)
+
+                entry = next(r for r in snapshot["runs"] if r["run_id"] == run_id)
+                self.assertTrue(entry["integration_exists"])
+                self.assertGreaterEqual(entry["worktrees_count"], 4)
+
+                # Full integrated diff plus per-file summary.
+                diff = _get_json(base_url, f"/api/runs/{run_id}/diff")
+                self.assertEqual(diff["integration_branch"], entry["integration_branch"])
+                self.assertIn("agent_output_core-module.txt", diff["diff"])
+                self.assertTrue(diff["stat"].strip())
+                self.assertIn(
+                    "agent_output_core-module.txt",
+                    {item["path"] for item in diff["files"]},
+                )
+
+                # Dirty working tree blocks merges with a clear 400.
+                dirty = repo / "dirty.txt"
+                dirty.write_text("dirty\n", encoding="utf-8")
+                status, payload = _post_json(base_url, f"/api/runs/{run_id}/merge", {})
+                self.assertEqual(status, 400)
+                self.assertIn("sin commitear", payload["error"])
+                self.assertEqual(payload["changed_count"], 1)
+                dirty.unlink()
+
+                # Clean merge applies the integration branch to main.
+                status, merged = _post_json(base_url, f"/api/runs/{run_id}/merge", {})
+                self.assertEqual(status, 200)
+                self.assertTrue(merged["ok"])
+                self.assertEqual(merged["branch"], "main")
+                self.assertTrue((repo / "agent_output_core-module.txt").is_file())
+                self.assertFalse(git_ops.git_status(repo)["dirty"])
+
+                # Cleanup removes worktrees and branches but preserves run.json.
+                status, cleaned = _post_json(
+                    base_url,
+                    f"/api/runs/{run_id}/cleanup",
+                    {"delete_branches": True},
+                )
+                self.assertEqual(status, 200)
+                self.assertGreaterEqual(cleaned["removed_worktrees"], 4)
+                self.assertFalse(cleaned["integration_exists"])
+                self.assertEqual(cleaned["worktrees_count"], 0)
+                self.assertTrue((repo / ".agent-team" / "runs" / run_id / "run.json").is_file())
+
+                refreshed = _get_json(base_url, "/api/state")
+                entry = next(r for r in refreshed["runs"] if r["run_id"] == run_id)
+                self.assertFalse(entry["integration_exists"])
+                self.assertEqual(entry["worktrees_count"], 0)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_run_merge_conflict_aborts_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            hub = ChatHub(repo_root=repo, config=build_mock_config(), dry_run=True)
+            run = hub.start_run(
+                "Conflict goal", preset="lead-workers", dry_run=True, async_exec=False
+            )
+            self.assertEqual(run["status"], "completed")
+            run_id = run["run_id"]
+
+            # Create a conflicting commit on main for a file the integration branch adds.
+            (repo / "agent_output_core-module.txt").write_text(
+                "main version\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "conflicting main change"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+
+            server = create_web_server(
+                hub, host="127.0.0.1", port=0, recent_projects_file=Path(tmp) / "recent.json"
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            try:
+                status, payload = _post_json(base_url, f"/api/runs/{run_id}/merge", {})
+                self.assertEqual(status, 409)
+                self.assertIn("agent_output_core-module.txt", payload["conflicted_files"])
+
+                # The aborted merge must leave the repo clean and out of merge state.
+                self.assertFalse(git_ops.git_status(repo)["dirty"])
+                merge_head = subprocess.run(
+                    ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(merge_head.returncode, 0)
+                self.assertEqual(
+                    (repo / "agent_output_core-module.txt").read_text(encoding="utf-8"),
+                    "main version\n",
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_run_squash_merge_and_pr_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            hub = ChatHub(repo_root=repo, config=build_mock_config(), dry_run=True)
+            run = hub.start_run(
+                "Squash goal", preset="lead-workers", dry_run=True, async_exec=False
+            )
+            self.assertEqual(run["status"], "completed")
+            run_id = run["run_id"]
+            state = hub.get_run(run_id)
+
+            # Add a distinctive commit on the integration worktree so squash creates a commit.
+            integration_wt = Path(state.integration_worktree)
+            (integration_wt / "squash_marker.txt").write_text("squash\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(integration_wt), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "integration marker"],
+                cwd=str(integration_wt),
+                check=True,
+                capture_output=True,
+            )
+
+            server = create_web_server(
+                hub, host="127.0.0.1", port=0, recent_projects_file=Path(tmp) / "recent.json"
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            try:
+                status, merged = _post_json(
+                    base_url, f"/api/runs/{run_id}/merge", {"squash": True}
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(merged["squash"])
+                self.assertTrue((repo / "squash_marker.txt").is_file())
+
+                parents = subprocess.run(
+                    ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.split()
+                self.assertEqual(len(parents) - 1, 1, "squash merge must create a single-parent commit")
+
+                with mock.patch(
+                    "agent_team.chat_hub.git_ops.create_github_pr",
+                    return_value="https://example.test/pull/1",
+                ) as create_pr:
+                    status, payload = _post_json(
+                        base_url, f"/api/runs/{run_id}/pr", {"draft": True}
+                    )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["pr_url"], "https://example.test/pull/1")
+                create_pr.assert_called_once()
+                args, kwargs = create_pr.call_args
+                self.assertEqual(args[1], state.integration_branch)
+                self.assertTrue(kwargs["draft"])
+
+                snapshot = _get_json(base_url, "/api/state")
+                entry = next(r for r in snapshot["runs"] if r["run_id"] == run_id)
+                self.assertEqual(entry["pr_url"], "https://example.test/pull/1")
             finally:
                 server.shutdown()
                 server.server_close()

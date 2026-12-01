@@ -61,6 +61,22 @@ def _describe_project(path: Path) -> dict[str, Any]:
     }
 
 
+_RUN_ACTIONS = ("diff", "merge", "pr", "cleanup")
+
+
+def _parse_run_action(path: str) -> tuple[str, str] | None:
+    """Split `/api/runs/<run_id>/<action>` into `(run_id, action)` when it matches."""
+    if not path.startswith("/api/runs/"):
+        return None
+    for action in _RUN_ACTIONS:
+        suffix = f"/{action}"
+        if path.endswith(suffix):
+            run_id = urllib.parse.unquote(path[len("/api/runs/") : -len(suffix)]).strip()
+            if run_id:
+                return run_id, action
+    return None
+
+
 class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """Multi-threaded HTTP server supporting concurrent SSE streams and API calls."""
 
@@ -337,6 +353,19 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"agent_id": agent_id, "diff": diff})
             return
 
+        run_action = _parse_run_action(path)
+        if run_action is not None and run_action[1] == "diff":
+            try:
+                payload = self.server.hub.run_integrated_diff(run_action[0])
+            except FileNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except (ValueError, RuntimeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, payload)
+            return
+
         self._send_json(404, {"error": f"Not found: {path}"})
 
     def do_POST(self) -> None:
@@ -388,10 +417,47 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
+            run_action = _parse_run_action(path)
+            if run_action is not None:
+                run_id, action = run_action
+                if action == "merge":
+                    result = self.server.hub.merge_run(
+                        run_id, squash=bool(body.get("squash", False))
+                    )
+                    self._send_json(200, result)
+                    return
+                if action == "pr":
+                    result = self.server.hub.open_run_pr(
+                        run_id, draft=bool(body.get("draft", True))
+                    )
+                    self._send_json(200, result)
+                    return
+                if action == "cleanup":
+                    result = self.server.hub.cleanup_run(
+                        run_id, delete_branches=bool(body.get("delete_branches", False))
+                    )
+                    self._send_json(200, result)
+                    return
+
             if path == "/api/projects/select":
                 result = self.server.select_project(str(body.get("path", "")))
                 self._send_json(200, result)
                 return
+        except git_ops.MergeConflictError as exc:
+            self._send_json(
+                409, {"error": str(exc), "conflicted_files": exc.conflicted_files}
+            )
+            return
+        except git_ops.WorkingTreeDirtyError as exc:
+            self._send_json(
+                400,
+                {
+                    "error": str(exc),
+                    "changed_count": exc.changed_count,
+                    "branch": exc.branch,
+                },
+            )
+            return
         except KeyError as exc:
             self._send_json(404, {"error": str(exc)})
             return
