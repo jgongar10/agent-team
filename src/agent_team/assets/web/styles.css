@@ -61,6 +61,8 @@ html, body {
   gap: 10px;
 }
 
+.topbar-left { min-width: 0; }
+
 .brand-mark {
   width: 10px;
   height: 10px;
@@ -80,6 +82,29 @@ html, body {
   font-size: 13px;
   color: var(--text-secondary);
 }
+
+.repo-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(420px, 45vw);
+  padding: 3px 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: inherit;
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+.repo-picker:hover { background: var(--bg-hover); border-color: var(--border); }
+.repo-picker:focus-visible { outline: 2px solid rgba(59, 130, 246, 0.45); }
+.repo-picker .repo-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-picker-caret { color: var(--text-muted); font-size: 11px; }
 
 .run-select, .inspector-select, .field-select {
   background: var(--bg-elevated);
@@ -734,6 +759,153 @@ html, body {
   border: 1px solid rgba(239, 68, 68, 0.4);
   color: #fecaca;
   font-size: 12.5px;
+}
+
+/* Project switcher modal */
+.modal-card-wide { width: min(760px, 100%); }
+
+.project-modal-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: 72vh;
+  overflow-y: auto;
+}
+
+.project-section { display: flex; flex-direction: column; gap: 8px; }
+
+.project-list, .browse-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.browse-list { max-height: 230px; }
+
+.project-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.project-row:hover { border-color: var(--accent); }
+.project-row:disabled { opacity: 0.65; cursor: default; }
+.project-row:disabled:hover { border-color: var(--border); }
+.project-row.current {
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.35);
+}
+.browse-row { cursor: default; }
+
+.project-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: inherit;
+}
+button.project-row-main:hover .project-row-name { color: #93c5fd; }
+
+.project-row-name { font-weight: 500; }
+
+.project-row-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+.badge-git {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.12);
+}
+.badge-team {
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.4);
+  background: rgba(59, 130, 246, 0.12);
+}
+.badge-current {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.project-row-action { flex-shrink: 0; padding: 3px 9px; font-size: 12px; }
+
+.project-active-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 7px;
+  background: var(--accent-soft);
+}
+.project-active-card .project-row-path { flex: 1; }
+
+.browse-toolbar { display: flex; align-items: center; gap: 10px; }
+.browse-toolbar .mono-muted {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.manual-path-row { display: flex; gap: 8px; }
+
+.field-input {
+  flex: 1;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.field-input:focus {
+  outline: 2px solid rgba(59, 130, 246, 0.45);
+  outline-offset: 0;
+  border-color: var(--accent);
 }
 
 @media (max-width: 1080px) {

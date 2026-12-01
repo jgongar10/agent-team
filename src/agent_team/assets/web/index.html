@@ -13,13 +13,16 @@
         <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-name">agent-team</span>
         <span class="sep">/</span>
-        <span id="repoName" class="repo-name">cargando…</span>
+        <button id="projectPickerBtn" class="repo-picker" type="button" title="Cambiar proyecto">
+          <span id="repoName" class="repo-name">cargando…</span>
+          <span class="repo-picker-caret" aria-hidden="true">▾</span>
+        </button>
       </div>
 
       <div class="topbar-center">
         <label class="sr-only" for="runSelect">Ejecución activa</label>
         <select id="runSelect" class="run-select" title="Cambiar ejecución">
-          <option value="">Sesión en vivo (sin ejecución cargada)</option>
+          <option value="">Solo chat (sin ejecución cargada)</option>
         </select>
         <button id="openRunModalBtn" class="btn-primary" type="button">Nueva ejecución</button>
       </div>
@@ -172,6 +175,58 @@
           <button class="btn-primary" type="submit">Iniciar ejecución</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Switch active project -->
+  <div id="projectModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h2 id="projectModalTitle">Cambiar proyecto</h2>
+        <button id="closeProjectModalBtn" class="btn-icon" type="button" aria-label="Cerrar">×</button>
+      </div>
+      <div class="project-modal-body">
+        <section class="project-section">
+          <div class="inspector-section-title">Proyecto activo</div>
+          <div id="activeProjectRow" class="project-active"></div>
+        </section>
+
+        <section class="project-section">
+          <div class="inspector-section-title">Proyectos recientes</div>
+          <div id="recentProjectsList" class="project-list"></div>
+        </section>
+
+        <section class="project-section">
+          <div class="inspector-section-title">Repos hermanos</div>
+          <div id="siblingProjectsList" class="project-list"></div>
+        </section>
+
+        <section class="project-section">
+          <div class="inspector-section-title">Explorador de carpetas</div>
+          <div class="browse-toolbar">
+            <button id="browseUpBtn" class="btn-ghost" type="button">↑ Subir</button>
+            <span id="browsePathLabel" class="mono-muted"></span>
+          </div>
+          <div id="browseList" class="browse-list"></div>
+          <form id="manualPathForm" class="manual-path-row">
+            <label class="sr-only" for="manualPathInput">Ruta manual</label>
+            <input
+              id="manualPathInput"
+              class="field-input"
+              type="text"
+              spellcheck="false"
+              placeholder="/ruta/al/proyecto"
+            />
+            <button class="btn-ghost" type="submit">Ir</button>
+          </form>
+          <div class="modal-foot">
+            <button id="cancelProjectModalBtn" class="btn-ghost" type="button">Cancelar</button>
+            <button id="useBrowsePathBtn" class="btn-primary" type="button" disabled>Usar esta carpeta</button>
+          </div>
+        </section>
+
+        <div id="projectModalError" class="form-error hidden"></div>
+      </div>
     </div>
   </div>
 

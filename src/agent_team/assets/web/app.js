@@ -15,6 +15,7 @@
     activeTab: "reasoning",
     teamUnread: 0,
     liveStreams: {}, // key `${channel}::${agentId}` -> { text, reasoning, tools }
+    eventSource: null,
   };
 
   const els = {
@@ -54,6 +55,20 @@
     runPresetSelect: document.getElementById("runPresetSelect"),
     runDryRunCheck: document.getElementById("runDryRunCheck"),
     runModalError: document.getElementById("runModalError"),
+    projectPickerBtn: document.getElementById("projectPickerBtn"),
+    projectModal: document.getElementById("projectModal"),
+    closeProjectModalBtn: document.getElementById("closeProjectModalBtn"),
+    cancelProjectModalBtn: document.getElementById("cancelProjectModalBtn"),
+    activeProjectRow: document.getElementById("activeProjectRow"),
+    recentProjectsList: document.getElementById("recentProjectsList"),
+    siblingProjectsList: document.getElementById("siblingProjectsList"),
+    browseUpBtn: document.getElementById("browseUpBtn"),
+    browsePathLabel: document.getElementById("browsePathLabel"),
+    browseList: document.getElementById("browseList"),
+    manualPathForm: document.getElementById("manualPathForm"),
+    manualPathInput: document.getElementById("manualPathInput"),
+    useBrowsePathBtn: document.getElementById("useBrowsePathBtn"),
+    projectModalError: document.getElementById("projectModalError"),
   };
 
   function esc(str) {
@@ -379,7 +394,7 @@
   }
 
   function renderRunSelect() {
-    const opts = ['<option value="">Sesión en vivo</option>'];
+    const opts = ['<option value="">Solo chat (sin ejecución cargada)</option>'];
     state.runs.forEach((r) => {
       const sel = r.run_id === state.activeRunId ? "selected" : "";
       opts.push(
@@ -403,9 +418,7 @@
     renderInspector();
   }
 
-  async function fetchState() {
-    const res = await fetch("/api/state");
-    const data = await res.json();
+  function applyState(data) {
     state.repoName = data.repo_name || "";
     state.repoRoot = data.repo_root || "";
     state.preset = data.preset || "lead-workers";
@@ -416,6 +429,9 @@
     state.teamMessages = data.team_messages || [];
 
     els.repoName.textContent = state.repoName;
+    els.projectPickerBtn.title = state.repoRoot
+      ? `Cambiar proyecto · ${state.repoRoot}`
+      : "Cambiar proyecto";
     els.runPresetSelect.value = state.preset;
     els.runDryRunCheck.checked = state.dryRun;
 
@@ -426,8 +442,19 @@
     renderInspector();
   }
 
+  async function fetchState() {
+    const res = await fetch("/api/state");
+    const data = await res.json();
+    applyState(data);
+  }
+
   function connectSSE() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
     const es = new EventSource("/api/events");
+    state.eventSource = es;
     es.onopen = () => {
       els.connPill.className = "conn-pill connected";
       els.connText.textContent = "Conectado";
@@ -528,6 +555,206 @@
     handle("run_status", () => {
       fetchState().catch(() => {});
     });
+
+    handle("project_changed", (p) => {
+      if (p && p.repo_root && p.repo_root === state.repoRoot) {
+        // Same project, different bus instance: rebind the stream without reloading state.
+        connectSSE();
+        return;
+      }
+      // Another tab switched project: reload state and reconnect to the new hub bus.
+      state.liveStreams = {};
+      state.activeChannel = "team";
+      state.teamUnread = 0;
+      state.inspectedAgentId = "";
+      fetchState()
+        .catch(() => {})
+        .then(() => {
+          refreshProjectDiff();
+          connectSSE();
+        });
+    });
+  }
+
+  // ---------------------------------------------------------------- Projects
+
+  const projectView = { browsePath: "", browseParent: "" };
+
+  function showProjectError(message) {
+    els.projectModalError.textContent = message || "No se pudo cambiar de proyecto.";
+    els.projectModalError.classList.remove("hidden");
+  }
+
+  function hideProjectError() {
+    els.projectModalError.classList.add("hidden");
+  }
+
+  function projectBadges(project) {
+    const badges = [];
+    if (project.is_git) badges.push('<span class="badge badge-git">git</span>');
+    if (project.has_team_config) badges.push('<span class="badge badge-team">team.toml</span>');
+    return badges.join("");
+  }
+
+  function renderProjectRows(container, projects, emptyText) {
+    if (!projects || !projects.length) {
+      container.innerHTML = `<div class="empty-inline">${esc(emptyText)}</div>`;
+      return;
+    }
+    container.innerHTML = projects
+      .map((project) => {
+        const current = project.path === state.repoRoot;
+        return `
+          <button class="project-row ${current ? "current" : ""}" data-select="${esc(project.path)}" type="button" ${
+          current ? "disabled" : ""
+        }>
+            <span class="project-row-main">
+              <span class="project-row-name">${esc(project.name || project.path)}</span>
+              <span class="project-row-path">${esc(project.path)}</span>
+            </span>
+            <span class="project-row-badges">
+              ${projectBadges(project)}
+              ${current ? '<span class="badge badge-current">activo</span>' : ""}
+            </span>
+          </button>`;
+      })
+      .join("");
+    container.querySelectorAll("[data-select]").forEach((btn) => {
+      btn.addEventListener("click", () => selectProject(btn.dataset.select));
+    });
+  }
+
+  function renderBrowseRows(container, entries) {
+    if (!entries || !entries.length) {
+      container.innerHTML = '<div class="empty-inline">Esta carpeta no tiene subcarpetas visibles.</div>';
+      return;
+    }
+    container.innerHTML = entries
+      .map(
+        (entry) => `
+        <div class="project-row browse-row">
+          <button class="project-row-main" data-browse="${esc(entry.path)}" type="button">
+            <span class="project-row-name">${esc(entry.name)}</span>
+            <span class="project-row-path">${esc(entry.path)}</span>
+          </button>
+          <span class="project-row-badges">${projectBadges(entry)}</span>
+          <button class="btn-ghost project-row-action" data-select="${esc(entry.path)}" type="button" ${
+          entry.is_git ? "" : "disabled"
+        }>Usar</button>
+        </div>`
+      )
+      .join("");
+    container.querySelectorAll("[data-browse]").forEach((btn) => {
+      btn.addEventListener("click", () => browseTo(btn.dataset.browse));
+    });
+    container.querySelectorAll("[data-select]").forEach((btn) => {
+      btn.addEventListener("click", () => selectProject(btn.dataset.select));
+    });
+  }
+
+  async function refreshProjectLists() {
+    const res = await fetch("/api/projects");
+    const data = await res.json();
+    if (!res.ok) {
+      showProjectError(data.error || "No se pudieron cargar los proyectos.");
+      return;
+    }
+    const active = data.active || {};
+    els.activeProjectRow.innerHTML = `
+      <div class="project-active-card">
+        <span class="project-row-name">${esc(active.name || state.repoName)}</span>
+        <span class="project-row-path">${esc(active.path || state.repoRoot)}</span>
+        <span class="project-row-badges">${projectBadges(active)}</span>
+      </div>`;
+    renderProjectRows(els.recentProjectsList, data.recent || [], "Todavía no has abierto otros proyectos.");
+    renderProjectRows(
+      els.siblingProjectsList,
+      data.siblings || [],
+      "No se detectaron repos git junto al proyecto actual."
+    );
+  }
+
+  async function browseTo(path) {
+    hideProjectError();
+    const previous = els.browseList.innerHTML;
+    els.browseList.innerHTML = '<div class="empty-inline">Cargando…</div>';
+    try {
+      const res = await fetch(`/api/projects/browse?path=${encodeURIComponent(path)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        els.browseList.innerHTML = previous;
+        showProjectError(data.error || `No se pudo abrir ${path}.`);
+        return;
+      }
+      projectView.browsePath = data.path || path;
+      projectView.browseParent = data.parent || "";
+      els.browsePathLabel.textContent = data.path || path;
+      els.browsePathLabel.title = data.path || path;
+      els.browseUpBtn.disabled = !data.parent || data.parent === data.path;
+      els.useBrowsePathBtn.disabled = !data.is_git;
+      els.useBrowsePathBtn.title = data.is_git
+        ? ""
+        : "La carpeta seleccionada no es un repositorio git.";
+      renderBrowseRows(els.browseList, data.entries || []);
+    } catch (err) {
+      els.browseList.innerHTML = previous;
+      showProjectError(`Error de red al explorar carpetas: ${err}`);
+    }
+  }
+
+  async function selectProject(path) {
+    hideProjectError();
+    try {
+      const res = await fetch("/api/projects/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showProjectError(data.error || "No se pudo cambiar de proyecto.");
+        return;
+      }
+      closeProjectModal();
+      applyProjectSwitch(data.state || null);
+    } catch (err) {
+      showProjectError(`Error de red al cambiar de proyecto: ${err}`);
+    }
+  }
+
+  function refreshProjectDiff() {
+    if (state.activeTab !== "diff") return;
+    if (!state.inspectedAgentId) {
+      els.diffViewer.textContent = "";
+      els.diffBranchLabel.textContent = "";
+      return;
+    }
+    loadDiff();
+  }
+
+  function applyProjectSwitch(snapshot) {
+    state.liveStreams = {};
+    state.activeChannel = "team";
+    state.teamUnread = 0;
+    state.inspectedAgentId = "";
+    if (snapshot) applyState(snapshot);
+    refreshProjectDiff();
+    connectSSE();
+  }
+
+  function openProjectModal() {
+    els.projectModal.classList.remove("hidden");
+    hideProjectError();
+    els.manualPathInput.value = "";
+    refreshProjectLists().catch((err) =>
+      showProjectError(`No se pudieron cargar los proyectos: ${err}`)
+    );
+    browseTo(state.repoRoot || ".");
+  }
+
+  function closeProjectModal() {
+    els.projectModal.classList.add("hidden");
+    hideProjectError();
   }
 
   // Event listeners
@@ -586,13 +813,28 @@
 
   els.runSelect.addEventListener("change", async () => {
     const rid = els.runSelect.value;
-    if (!rid) return;
-    await fetch("/api/runs/select", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ run_id: rid }),
-    });
+    let res;
+    try {
+      res = await fetch("/api/runs/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ run_id: rid }),
+      });
+    } catch (err) {
+      console.error(err);
+      els.runSelect.value = state.activeRunId;
+      return;
+    }
+    if (!res.ok) {
+      els.runSelect.value = state.activeRunId;
+      return;
+    }
     await fetchState();
+    // If the open channel was a task from the previous run, fall back to #equipo.
+    if (state.activeChannel.startsWith("agent:")) {
+      const aid = state.activeChannel.slice("agent:".length);
+      if (!state.agents[aid]) selectChannel("team");
+    }
   });
 
   const closeModal = () => {
@@ -631,6 +873,28 @@
     els.runGoalInput.value = "";
     closeModal();
     selectChannel("team");
+  });
+
+  // Project picker
+  els.projectPickerBtn.addEventListener("click", openProjectModal);
+  els.closeProjectModalBtn.addEventListener("click", closeProjectModal);
+  els.cancelProjectModalBtn.addEventListener("click", closeProjectModal);
+  els.projectModal.addEventListener("click", (ev) => {
+    if (ev.target === els.projectModal) closeProjectModal();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !els.projectModal.classList.contains("hidden")) closeProjectModal();
+  });
+  els.browseUpBtn.addEventListener("click", () => {
+    if (projectView.browseParent) browseTo(projectView.browseParent);
+  });
+  els.useBrowsePathBtn.addEventListener("click", () => {
+    if (projectView.browsePath) selectProject(projectView.browsePath);
+  });
+  els.manualPathForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const path = els.manualPathInput.value.trim();
+    if (path) browseTo(path);
   });
 
   fetchState().then(connectSSE);

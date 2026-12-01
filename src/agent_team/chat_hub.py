@@ -671,7 +671,11 @@ class ChatHub:
     def handle_orchestrator_event(self, event_type: str, payload: dict[str, Any]) -> None:
         """Receive live lifecycle events emitted by Orchestrator/TaskExecutor."""
         if event_type == "run_initialized":
-            self.active_run_id = str(payload.get("run_id", ""))
+            with self._lock:
+                # A brand-new run replaces the previously inspected run in the sidebar.
+                self._clear_task_agents()
+                self.active_run_id = str(payload.get("run_id", ""))
+                self.active_run = None
             self._append_message(
                 channel="team",
                 sender_id="system",
@@ -835,10 +839,26 @@ class ChatHub:
         state = _exec()
         return {"started": True, "run_id": state.run_id, "status": state.status}
 
-    def select_run(self, run_id: str) -> RunState:
-        """Load a recorded run and populate its task agents into the sidebar roster."""
+    def _clear_task_agents(self) -> None:
+        """Drop sidebar task agents belonging to the previously selected run."""
+        for agent_id in [aid for aid, ag in self.agents.items() if ag.role == "task"]:
+            self.agents.pop(agent_id, None)
+            self._agent_locks.pop(agent_id, None)
+
+    def select_run(self, run_id: str) -> RunState | None:
+        """Load a recorded run into the sidebar roster, or clear it when `run_id` is empty."""
+        run_id = run_id.strip()
+        if not run_id:
+            with self._lock:
+                self._clear_task_agents()
+                self.active_run_id = ""
+                self.active_run = None
+            self.bus.emit("run_status", {"run_id": "", "status": "idle"})
+            return None
+
         state = self.store.load_state(run_id)
         with self._lock:
+            self._clear_task_agents()
             self.active_run_id = state.run_id
             self.active_run = state
             for tid, ts in state.tasks.items():

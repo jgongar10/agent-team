@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import queue
 import socketserver
+import threading
 import urllib.parse
 import webbrowser
 from importlib import resources
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
+from agent_team import git_ops
 from agent_team.chat_hub import ChatHub
+from agent_team.config import build_mock_config, find_config_path, load_config
+from agent_team.models import utc_now_iso
+
+RECENT_PROJECTS_LIMIT = 12
+SIBLING_PROJECTS_LIMIT = 50
+BROWSE_MAX_ENTRIES = 500
 
 STATIC_MIME: dict[str, str] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -25,15 +35,229 @@ def _read_web_asset(filename: str) -> bytes:
     return resources.files("agent_team").joinpath("assets", "web", filename).read_bytes()
 
 
+def recent_projects_path() -> Path:
+    """Return the user-wide recent projects file (~/.config/agent-team/recent-projects.json)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return (base / "agent-team" / "recent-projects.json").resolve()
+
+
+def _is_git_repo(path: Path) -> bool:
+    return (path / ".git").exists()
+
+
+def _has_team_config(path: Path) -> bool:
+    return (path / "team.toml").is_file() or (path / ".agent-team" / "team.toml").is_file()
+
+
+def _describe_project(path: Path) -> dict[str, Any]:
+    """Summarize a directory for the project picker (git / team.toml badges)."""
+    return {
+        "path": str(path),
+        "name": path.name or str(path),
+        "is_git": _is_git_repo(path),
+        "has_team_config": _has_team_config(path),
+        "exists": True,
+    }
+
+
 class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """Multi-threaded HTTP server supporting concurrent SSE streams and API calls."""
 
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], hub: ChatHub) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        hub: ChatHub,
+        *,
+        recent_projects_file: Path | str | None = None,
+        hub_factory: Callable[[Path], ChatHub] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
         self.hub = hub
+        self._hubs: dict[Path, ChatHub] = {hub.repo_root: hub}
+        self.recent_projects_file = (
+            Path(recent_projects_file).expanduser()
+            if recent_projects_file is not None
+            else recent_projects_path()
+        )
+        self._hub_factory = hub_factory
         super().__init__(server_address, _RequestHandler)
+
+    # ------------------------------------------------------------------ projects
+
+    def _make_hub(self, repo_root: Path) -> ChatHub:
+        """Build (and cache) a ChatHub for another repository, keeping chats and runs alive."""
+        if self._hub_factory is not None:
+            return self._hub_factory(repo_root)
+        template = self.hub
+        if template.dry_run:
+            config = build_mock_config(preset=template.config.preset)
+        else:
+            config = load_config(find_config_path(repo_root))
+        return ChatHub(repo_root=repo_root, config=config, dry_run=template.dry_run)
+
+    def list_projects(self) -> dict[str, Any]:
+        """Return the active project, recent projects, and sibling git repos."""
+        active_root = self.hub.repo_root
+        recent: list[dict[str, Any]] = []
+        for entry in self._load_recent():
+            candidate = Path(entry["path"])
+            if not candidate.is_dir():
+                continue
+            described = _describe_project(candidate)
+            described["last_used"] = entry.get("last_used", "")
+            recent.append(described)
+
+        siblings: list[dict[str, Any]] = []
+        try:
+            children = sorted(active_root.parent.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            children = []
+        for child in children:
+            if len(siblings) >= SIBLING_PROJECTS_LIMIT:
+                break
+            if child.name.startswith("."):
+                continue
+            try:
+                if not child.is_dir():
+                    continue
+                resolved = child.resolve()
+            except OSError:
+                continue
+            if resolved == active_root or not _is_git_repo(resolved):
+                continue
+            siblings.append(_describe_project(resolved))
+
+        return {
+            "active": _describe_project(active_root),
+            "recent": recent,
+            "siblings": siblings,
+        }
+
+    def browse_projects(self, raw_path: str | None = None) -> dict[str, Any]:
+        """Read-only directory explorer highlighting git repos and team.toml folders."""
+        target = (raw_path or "").strip() or str(self.hub.repo_root)
+        path = Path(target).expanduser()
+        if not path.exists():
+            raise FileNotFoundError(f"La ruta no existe: {path}")
+        if not path.is_dir():
+            raise ValueError(f"La ruta no es una carpeta: {path}")
+
+        resolved = path.resolve()
+        try:
+            children = sorted(resolved.iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            raise ValueError(f"No se pudo leer la carpeta {resolved}: {exc}") from exc
+
+        entries: list[dict[str, Any]] = []
+        truncated = False
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                if not child.is_dir():
+                    continue
+                child_path = child.resolve()
+            except OSError:
+                continue
+            if len(entries) >= BROWSE_MAX_ENTRIES:
+                truncated = True
+                break
+            entries.append(_describe_project(child_path))
+
+        payload = _describe_project(resolved)
+        payload.update(
+            {
+                "parent": str(resolved.parent),
+                "entries": entries,
+                "truncated": truncated,
+            }
+        )
+        return payload
+
+    def select_project(self, raw_path: str) -> dict[str, Any]:
+        """Switch the active project, reusing a cached hub when it was already visited."""
+        target = (raw_path or "").strip()
+        if not target:
+            raise ValueError("Indica la ruta del proyecto que quieres abrir.")
+        path = Path(target).expanduser()
+        if not path.exists():
+            raise FileNotFoundError(f"La ruta no existe: {path}")
+        if not path.is_dir():
+            raise ValueError(f"La ruta no es una carpeta: {path}")
+        try:
+            repo_root = git_ops.resolve_repo_root(path.resolve())
+        except git_ops.GitError as exc:
+            raise ValueError(f"La carpeta no es un repositorio git: {path}") from exc
+
+        with self._lock:
+            hub = self._hubs.get(repo_root)
+            if hub is None:
+                hub = self._make_hub(repo_root)
+                self._hubs[repo_root] = hub
+            previous = self.hub
+            self.hub = hub
+            if previous is not hub:
+                # Notify SSE clients still attached to the previous bus so every tab reconnects.
+                previous.bus.emit(
+                    "project_changed",
+                    {
+                        "repo_root": str(repo_root),
+                        "repo_name": repo_root.name,
+                        "previous_repo_root": str(previous.repo_root),
+                    },
+                )
+            self._record_recent(repo_root)
+            return {
+                "ok": True,
+                "project": _describe_project(repo_root),
+                "state": hub.snapshot(),
+            }
+
+    def _load_recent(self) -> list[dict[str, str]]:
+        path = self.recent_projects_file
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return []
+        raw = data.get("projects") if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            return []
+        entries: list[dict[str, str]] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                entries.append({"path": item.strip(), "last_used": ""})
+            elif isinstance(item, dict) and item.get("path"):
+                entries.append(
+                    {"path": str(item["path"]), "last_used": str(item.get("last_used", ""))}
+                )
+        return entries[:RECENT_PROJECTS_LIMIT]
+
+    def _record_recent(self, repo_root: Path) -> None:
+        with self._lock:
+            entries = [
+                entry for entry in self._load_recent() if Path(entry["path"]) != repo_root
+            ]
+            entries.insert(0, {"path": str(repo_root), "last_used": utc_now_iso()})
+            entries = entries[:RECENT_PROJECTS_LIMIT]
+            path = self.recent_projects_file
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(
+                    json.dumps({"version": 1, "projects": entries}, indent=2, ensure_ascii=False)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(tmp, path)
+            except OSError:
+                # Recent projects are a convenience: never fail a switch because of disk errors.
+                pass
 
 
 class _RequestHandler(http.server.BaseHTTPRequestHandler):
@@ -79,6 +303,23 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/state":
             self._send_json(200, self.server.hub.snapshot())
+            return
+
+        if path == "/api/projects":
+            self._send_json(200, self.server.list_projects())
+            return
+
+        if path == "/api/projects/browse":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                payload = self.server.browse_projects(qs.get("path", [""])[0])
+            except FileNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except (ValueError, OSError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, payload)
             return
 
         if path == "/api/events":
@@ -141,7 +382,15 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/runs/select":
                 run_id = str(body.get("run_id", "")).strip()
                 state = self.server.hub.select_run(run_id)
-                self._send_json(200, {"ok": True, "run": state.to_dict()})
+                self._send_json(
+                    200,
+                    {"ok": True, "run": state.to_dict() if state is not None else None},
+                )
+                return
+
+            if path == "/api/projects/select":
+                result = self.server.select_project(str(body.get("path", "")))
+                self._send_json(200, result)
                 return
         except KeyError as exc:
             self._send_json(404, {"error": str(exc)})
@@ -154,6 +403,21 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {"error": f"Not found: {path}"})
+
+    def _write_project_changed(self, repo_root: Path) -> None:
+        """Tell a still-connected SSE client that the active project (and bus) changed."""
+        data = json.dumps(
+            {
+                "seq": 0,
+                "event_id": "",
+                "type": "project_changed",
+                "timestamp": utc_now_iso(),
+                "payload": {"repo_root": str(repo_root), "repo_name": repo_root.name},
+            },
+            ensure_ascii=False,
+        )
+        self.wfile.write(f"event: project_changed\ndata: {data}\n\n".encode("utf-8"))
+        self.wfile.flush()
 
     def _handle_sse(self, query: str) -> None:
         qs = urllib.parse.parse_qs(query)
@@ -183,13 +447,24 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
 
             while True:
+                if self.server.hub.bus is not bus:
+                    # Project switched: close so the client reconnects to the new hub's bus.
+                    self._write_project_changed(self.server.hub.repo_root)
+                    return
                 try:
                     ev = sub.get(timeout=15.0)
-                    self.wfile.write(ev.to_sse().encode("utf-8"))
-                    self.wfile.flush()
                 except queue.Empty:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
+                    continue
+                self.wfile.write(ev.to_sse().encode("utf-8"))
+                self.wfile.flush()
+                if self.server.hub.bus is not bus:
+                    # A queued event was delivered before noticing the switch: still tell the
+                    # client to rebind, otherwise another tab would miss /api/state reload.
+                    if ev.type != "project_changed":
+                        self._write_project_changed(self.server.hub.repo_root)
+                    return
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
@@ -201,9 +476,16 @@ def create_web_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8765,
+    recent_projects_file: Path | str | None = None,
+    hub_factory: Callable[[Path], ChatHub] | None = None,
 ) -> AgentTeamHTTPServer:
     """Create a bound AgentTeamHTTPServer ready to serve."""
-    return AgentTeamHTTPServer((host, port), hub)
+    return AgentTeamHTTPServer(
+        (host, port),
+        hub,
+        recent_projects_file=recent_projects_file,
+        hub_factory=hub_factory,
+    )
 
 
 def serve_web_ui(

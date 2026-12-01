@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -22,13 +23,14 @@ from agent_team.adapters.cli import (
 )
 from agent_team.adapters.http import HTTPAdapter
 from agent_team.chat_hub import ChatHub, parse_team_mentions
-from agent_team.config import build_mock_config
+from agent_team.config import build_mock_config, load_config
 from agent_team.events import EventBus, load_events_jsonl
 from agent_team.models import AgentSpec, TeamConfig
 from agent_team.web_server import create_web_server
 
 
 def _init_git_repo(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-b", "main"], cwd=str(root), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "UI Test"], cwd=str(root), check=True)
     subprocess.run(["git", "config", "user.email", "ui@example.com"], cwd=str(root), check=True)
@@ -36,6 +38,33 @@ def _init_git_repo(root: Path) -> Path:
     subprocess.run(["git", "add", "-A"], cwd=str(root), check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
     return root
+
+
+def _write_team_toml(root: Path, reply: str) -> None:
+    (root / "team.toml").write_text(
+        f"""
+[team]
+preset = "lead-workers"
+
+[roles]
+lead = "lead_m"
+worker = "worker_m"
+reviewer = "reviewer_m"
+
+[agents.lead_m]
+adapter = "mock"
+mock_script = {{ chat_reply = "{reply}" }}
+
+[agents.worker_m]
+adapter = "mock"
+mock_script = {{ chat_reply = "worker listo" }}
+
+[agents.reviewer_m]
+adapter = "mock"
+mock_script = {{ chat_reply = "reviewer listo" }}
+""",
+        encoding="utf-8",
+    )
 
 
 class _SSELLMHandler(http.server.BaseHTTPRequestHandler):
@@ -324,6 +353,225 @@ class WebAndChatHubTests(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 self.assertGreaterEqual(len(snap2["team_messages"]), 2)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+    def test_web_server_project_switching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            repo_a = _init_git_repo(base_dir / "repo-a")
+            repo_b = _init_git_repo(base_dir / "repo-b")
+            _write_team_toml(repo_a, "Hola desde A")
+            _write_team_toml(repo_b, "Hola desde B")
+            plain_dir = base_dir / "plain"
+            plain_dir.mkdir()
+
+            hub_a = ChatHub(repo_root=repo_a, config=load_config(repo_a / "team.toml"))
+            recent_file = base_dir / "recent-projects.json"
+            server = create_web_server(
+                hub_a,
+                host="127.0.0.1",
+                port=0,
+                recent_projects_file=recent_file,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            def _get(path: str) -> dict[str, Any]:
+                with urllib.request.urlopen(f"{base_url}{path}", timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            def _post(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"{base_url}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    try:
+                        return exc.code, json.loads(exc.read().decode("utf-8"))
+                    finally:
+                        exc.close()
+
+            try:
+                # Listing: active project, no recent yet, sibling repos detected.
+                listing = _get("/api/projects")
+                self.assertEqual(Path(listing["active"]["path"]), repo_a)
+                self.assertEqual(listing["recent"], [])
+                sibling_paths = {Path(item["path"]) for item in listing["siblings"]}
+                self.assertIn(repo_b, sibling_paths)
+                self.assertNotIn(repo_a, sibling_paths)
+
+                # Directory explorer marks git repos and team.toml folders.
+                browsed = _get(
+                    "/api/projects/browse?path=" + urllib.parse.quote(str(base_dir))
+                )
+                self.assertEqual(Path(browsed["path"]), base_dir)
+                self.assertFalse(browsed["is_git"])
+                entries = {entry["name"]: entry for entry in browsed["entries"]}
+                self.assertTrue(entries["repo-a"]["is_git"])
+                self.assertTrue(entries["repo-a"]["has_team_config"])
+                self.assertTrue(entries["repo-b"]["is_git"])
+                self.assertIn("plain", entries)
+                self.assertFalse(entries["plain"]["is_git"])
+
+                # Invalid paths are rejected with clear errors.
+                status, error = _post(
+                    "/api/projects/select", {"path": str(base_dir / "missing")}
+                )
+                self.assertEqual(status, 404)
+                self.assertIn("no existe", error["error"])
+
+                status, error = _post("/api/projects/select", {"path": str(plain_dir)})
+                self.assertEqual(status, 400)
+                self.assertIn("repositorio git", error["error"])
+
+                # Build some history in the original project.
+                hub_a.send_team_message(
+                    "Hola equipo A", allow_delegation=False, async_exec=False
+                )
+                self.assertGreaterEqual(len(hub_a.team_messages), 2)
+
+                # SSE clients attached to the old bus get a project_changed notice.
+                sse_lines: list[str] = []
+
+                def _read_sse() -> None:
+                    try:
+                        with urllib.request.urlopen(
+                            f"{base_url}/api/events", timeout=6
+                        ) as resp:
+                            for _ in range(40):
+                                line = resp.readline().decode("utf-8", errors="replace")
+                                if not line:
+                                    break
+                                sse_lines.append(line)
+                                if "project_changed" in line:
+                                    break
+                    except OSError:
+                        pass
+
+                sse_thread = threading.Thread(target=_read_sse, daemon=True)
+                sse_thread.start()
+                time.sleep(0.15)
+
+                status, switched = _post("/api/projects/select", {"path": str(repo_b)})
+                self.assertEqual(status, 200)
+                self.assertEqual(Path(switched["state"]["repo_root"]), repo_b)
+                self.assertEqual(switched["state"]["repo_name"], "repo-b")
+                self.assertEqual(Path(switched["project"]["path"]), repo_b)
+                self.assertEqual(Path(_get("/api/state")["repo_root"]), repo_b)
+
+                sse_thread.join(timeout=5)
+                self.assertTrue(any("project_changed" in line for line in sse_lines))
+
+                # Recent projects are persisted and list the new project first.
+                saved = json.loads(recent_file.read_text(encoding="utf-8"))
+                self.assertEqual(Path(saved["projects"][0]["path"]), repo_b)
+
+                # Switching back reuses the cached hub: conversation history survives.
+                status, back = _post("/api/projects/select", {"path": str(repo_a)})
+                self.assertEqual(status, 200)
+                self.assertEqual(back["state"]["repo_name"], "repo-a")
+                contents = [msg["content"] for msg in back["state"]["team_messages"]]
+                self.assertIn("Hola equipo A", contents)
+
+                listing_after = _get("/api/projects")
+                recent_paths = [Path(item["path"]) for item in listing_after["recent"]]
+                self.assertEqual(recent_paths[0], repo_a)
+                self.assertIn(repo_b, recent_paths)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+    def test_run_selector_switches_runs_and_clears_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            hub = ChatHub(repo_root=repo, config=build_mock_config(), dry_run=True)
+
+            parallel_run = hub.start_run(
+                "Parallel goal", preset="lead-workers", dry_run=True, async_exec=False
+            )
+            self.assertEqual(parallel_run["status"], "completed")
+            pipeline_run = hub.start_run(
+                "Pipeline goal", preset="pipeline", dry_run=True, async_exec=False
+            )
+            self.assertEqual(pipeline_run["status"], "completed")
+            self.assertNotEqual(parallel_run["run_id"], pipeline_run["run_id"])
+            # Starting a new run already replaces the previous run's tasks in the roster.
+            self.assertEqual(
+                {aid for aid, ag in hub.agents.items() if ag.role == "task"},
+                {"task:implement"},
+            )
+
+            server = create_web_server(
+                hub,
+                host="127.0.0.1",
+                port=0,
+                recent_projects_file=Path(tmp) / "recent.json",
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            def _get_state() -> dict[str, Any]:
+                with urllib.request.urlopen(f"{base_url}/api/state", timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            def _select_run(run_id: str) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(
+                    f"{base_url}/api/runs/select",
+                    data=json.dumps({"run_id": run_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            def _task_agents(snapshot: dict[str, Any]) -> set[str]:
+                return {
+                    aid for aid, agent in snapshot["agents"].items() if agent["role"] == "task"
+                }
+
+            try:
+                # Select the first run: its tasks appear in the sidebar.
+                status, payload = _select_run(parallel_run["run_id"])
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["run"]["run_id"], parallel_run["run_id"])
+                snapshot = _get_state()
+                self.assertEqual(snapshot["active_run_id"], parallel_run["run_id"])
+                self.assertEqual(
+                    _task_agents(snapshot),
+                    {"task:core-module", "task:helper-module", "task:integration-summary"},
+                )
+
+                # Switching runs drops the previous run's tasks and loads the new ones.
+                status, payload = _select_run(pipeline_run["run_id"])
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["run"]["run_id"], pipeline_run["run_id"])
+                snapshot = _get_state()
+                self.assertEqual(snapshot["active_run_id"], pipeline_run["run_id"])
+                self.assertEqual(_task_agents(snapshot), {"task:implement"})
+                self.assertIn("lead", snapshot["agents"])
+
+                # Empty selection returns to chat-only mode and clears task agents.
+                status, payload = _select_run("")
+                self.assertEqual(status, 200)
+                self.assertIsNone(payload["run"])
+                snapshot = _get_state()
+                self.assertEqual(snapshot["active_run_id"], "")
+                self.assertIsNone(snapshot["active_run"])
+                self.assertEqual(_task_agents(snapshot), set())
+                self.assertIn("lead", snapshot["agents"])
             finally:
                 server.shutdown()
                 server.server_close()
