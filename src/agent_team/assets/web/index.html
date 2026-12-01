@@ -10,6 +10,7 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="topbar-left">
+        <button id="toggleSidebarBtn" class="btn-icon" type="button" aria-label="Alternar barra lateral" title="Alternar barra lateral">☰</button>
         <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-name">agent-team</span>
         <span class="sep">/</span>
@@ -28,6 +29,8 @@
       </div>
 
       <div class="topbar-right">
+        <button id="themeToggleBtn" class="btn-ghost btn-compact" type="button" aria-label="Cambiar tema" title="Cambiar tema claro/oscuro">Tema</button>
+        <button id="toggleInspectorBtn" class="btn-ghost btn-compact" type="button" aria-label="Alternar inspector" title="Alternar panel inspector">Inspector</button>
         <span id="connPill" class="conn-pill">
           <span class="dot"></span>
           <span id="connText">Conectando</span>
@@ -37,7 +40,12 @@
 
     <main class="workbench">
       <!-- Left sidebar: Channels & Agents -->
-      <aside class="sidebar" aria-label="Canales y agentes">
+      <aside id="sidebar" class="sidebar" aria-label="Canales y agentes">
+        <div class="sidebar-search">
+          <input id="agentSearchInput" class="search-input" type="search" placeholder="Filtrar agentes o tareas…" aria-label="Filtrar agentes o tareas" />
+        </div>
+        <section id="activeRunBanner" class="run-banner hidden" aria-label="Resumen de ejecución activa"></section>
+
         <div class="sidebar-group">
           <div class="group-title">Canal del proyecto</div>
           <button id="teamChannelBtn" class="channel-row active" data-channel="team" type="button">
@@ -70,12 +78,19 @@
             <h1 id="chatTitle" class="chat-title"># equipo</h1>
             <p id="chatSubtitle" class="chat-subtitle">Sin mención coordina el líder · usa @agente o @todos</p>
           </div>
-          <div id="chatHeaderMeta" class="chat-header-meta"></div>
+          <div class="chat-header-tools">
+            <input id="chatSearchInput" class="search-input chat-search" type="search" placeholder="Buscar mensajes…" aria-label="Buscar mensajes en el canal" />
+            <div id="chatHeaderMeta" class="chat-header-meta"></div>
+          </div>
         </header>
 
-        <div id="messageStream" class="message-stream" role="log" aria-live="polite"></div>
+        <div class="stream-container">
+          <div id="messageStream" class="message-stream" role="log" aria-live="polite"></div>
+          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" aria-label="Ir al final">↓ Nuevos mensajes</button>
+        </div>
 
         <footer class="composer-wrap">
+          <div id="mentionPopover" class="mention-popover hidden" role="listbox" aria-label="Sugerencias de mención"></div>
           <div id="mentionBar" class="mention-bar"></div>
           <form id="composerForm" class="composer-form">
             <textarea
@@ -85,6 +100,7 @@
               placeholder="Escribe en #equipo (usa @agente para uno concreto o @todos)…"
             ></textarea>
             <div class="composer-actions">
+              <span id="composerHint" class="composer-hint">Enter enviar · Shift+Enter nueva línea · @ mencionar</span>
               <label id="delegationToggleWrap" class="checkbox-inline">
                 <input id="delegationToggle" type="checkbox" checked />
                 <span>Permitir delegación automática del líder</span>
@@ -96,7 +112,7 @@
       </section>
 
       <!-- Right pane: Agent Inspector (Reasoning & Tools, Context, Diff) -->
-      <aside class="inspector" aria-label="Inspector del agente">
+      <aside id="inspector" class="inspector" aria-label="Inspector del agente">
         <header class="inspector-header">
           <div class="inspector-pick-row">
             <span class="inspector-heading">Inspector</span>
@@ -104,20 +120,20 @@
           </div>
           <div id="inspectorMeta" class="inspector-meta"></div>
           <nav class="inspector-tabs" role="tablist">
-            <button class="tab-btn active" data-tab="reasoning" role="tab" type="button">Razonamiento</button>
-            <button class="tab-btn" data-tab="context" role="tab" type="button">Contexto</button>
-            <button class="tab-btn" data-tab="diff" role="tab" type="button">Diff</button>
+            <button class="tab-btn active" data-tab="reasoning" role="tab" aria-selected="true" aria-controls="tab-reasoning" type="button">Razonamiento<span id="reasoningCountBadge" class="tab-badge hidden">0</span></button>
+            <button class="tab-btn" data-tab="context" role="tab" aria-selected="false" aria-controls="tab-context" type="button">Contexto</button>
+            <button class="tab-btn" data-tab="diff" role="tab" aria-selected="false" aria-controls="tab-diff" type="button">Diff</button>
           </nav>
         </header>
 
-        <div id="tab-reasoning" class="inspector-body">
+        <div id="tab-reasoning" class="inspector-body" role="tabpanel">
           <div class="inspector-section-title">Razonamiento</div>
           <div id="reasoningList" class="trace-list"></div>
-          <div class="inspector-section-title">Herramientas ejecutadas</div>
+          <div class="inspector-section-title">Herramientas ejecutadas<span id="toolsCountBadge" class="tab-badge hidden">0</span></div>
           <div id="toolsList" class="trace-list"></div>
         </div>
 
-        <div id="tab-context" class="inspector-body hidden">
+        <div id="tab-context" class="inspector-body hidden" role="tabpanel">
           <div id="tokenStats" class="token-grid"></div>
           <div class="inspector-section-title">Entorno y archivos</div>
           <div id="contextMeta" class="kv-list"></div>
@@ -125,10 +141,13 @@
           <pre id="contextBrief" class="code-box"></pre>
         </div>
 
-        <div id="tab-diff" class="inspector-body hidden">
+        <div id="tab-diff" class="inspector-body hidden" role="tabpanel">
           <div class="diff-toolbar">
             <span id="diffBranchLabel" class="mono-muted"></span>
-            <button id="refreshDiffBtn" class="btn-ghost" type="button">Recargar diff</button>
+            <div class="diff-toolbar-actions">
+              <button id="copyDiffBtn" class="btn-ghost btn-compact" type="button">Copiar diff</button>
+              <button id="refreshDiffBtn" class="btn-ghost" type="button">Recargar diff</button>
+            </div>
           </div>
           <pre id="diffViewer" class="diff-viewer"></pre>
         </div>
@@ -229,6 +248,9 @@
       </div>
     </div>
   </div>
+
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <div id="toastContainer" class="toast-container" role="status" aria-live="polite"></div>
 
   <script src="/app.js"></script>
 </body>
