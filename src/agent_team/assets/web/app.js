@@ -535,7 +535,10 @@
       <button class="channel-row ${active ? "active" : ""} role-${esc(slug)}" data-channel="${esc(channel)}" type="button" title="${esc(
         ag.label || ag.agent_id
       )} · ${esc(statusLabel(status))}">
-        <span class="agent-avatar role-${esc(slug)}" aria-hidden="true">${esc(agentInitials(ag))}</span>
+        <span class="agent-avatar-wrap" aria-hidden="true">
+          <span class="agent-avatar role-${esc(slug)}">${esc(agentInitials(ag))}</span>
+          <span class="status-dot ${esc(status)}"></span>
+        </span>
         <span class="channel-main">
           <span class="channel-name">${esc(ag.label || ag.agent_id)}</span>
           <span class="channel-sub">${esc(sub)} · ${esc(ag.model || "")}</span>

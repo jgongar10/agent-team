@@ -43,11 +43,17 @@ def recent_projects_path() -> Path:
 
 
 def _is_git_repo(path: Path) -> bool:
-    return (path / ".git").exists()
+    try:
+        return (path / ".git").exists()
+    except OSError:
+        return False
 
 
 def _has_team_config(path: Path) -> bool:
-    return (path / "team.toml").is_file() or (path / ".agent-team" / "team.toml").is_file()
+    try:
+        return (path / "team.toml").is_file() or (path / ".agent-team" / "team.toml").is_file()
+    except OSError:
+        return False
 
 
 def _describe_project(path: Path) -> dict[str, Any]:

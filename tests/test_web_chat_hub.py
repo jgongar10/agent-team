@@ -385,7 +385,9 @@ class WebAndChatHubTests(unittest.TestCase):
             ".sidebar-collapsed",
             ".inspector-collapsed",
             ".mention-popover",
+            ".mention-item",
             ".toast-container",
+            ".toast-warning",
             ".run-actions-bar",
             ".run-dirty-warning",
         ]
@@ -550,6 +552,19 @@ class WebAndChatHubTests(unittest.TestCase):
                 status, error = _post("/api/projects/select", {"path": str(plain_dir)})
                 self.assertEqual(status, 400)
                 self.assertIn("repositorio git", error["error"])
+
+                # Unreadable sibling folder (e.g. lost+found) must not crash /api/projects or browse.
+                locked_dir = base_dir / "lost+found"
+                locked_dir.mkdir()
+                locked_dir.chmod(0o000)
+                try:
+                    self.assertIn("siblings", _get("/api/projects"))
+                    browsed_locked = _get(
+                        f"/api/projects/browse?path={urllib.parse.quote(str(base_dir))}"
+                    )
+                    self.assertIn("entries", browsed_locked)
+                finally:
+                    locked_dir.chmod(0o755)
 
                 # Build some history in the original project.
                 hub_a.send_team_message(
