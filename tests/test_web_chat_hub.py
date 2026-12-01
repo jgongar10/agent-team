@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import re
 import subprocess
 import tempfile
 import threading
@@ -25,7 +26,22 @@ from agent_team.chat_hub import ChatHub, parse_team_mentions
 from agent_team.config import build_mock_config
 from agent_team.events import EventBus, load_events_jsonl
 from agent_team.models import AgentSpec, TeamConfig
-from agent_team.web_server import create_web_server
+from agent_team.web_server import _read_web_asset, create_web_server
+
+
+_WEB_ASSETS_DIR = Path(__file__).resolve().parents[1] / "src" / "agent_team" / "assets" / "web"
+
+
+def _load_web_asset(filename: str) -> str:
+    """Read a Web UI asset from this checkout, falling back to the packaged resource.
+
+    Preferring the repository source keeps the contract test deterministic even when
+    an editable install points `agent_team` at a different worktree.
+    """
+    local = _WEB_ASSETS_DIR / filename
+    if local.is_file():
+        return local.read_text(encoding="utf-8")
+    return _read_web_asset(filename).decode("utf-8")
 
 
 def _init_git_repo(root: Path) -> Path:
@@ -265,6 +281,66 @@ class WebAndChatHubTests(unittest.TestCase):
             self.assertIn("task:core-module", hub.agents)
             diff_txt = hub.get_agent_diff("task:core-module")
             self.assertIn("agent_output_core-module.txt", diff_txt)
+
+    def test_web_ui_dom_contract_and_theme_assets(self) -> None:
+        """Static UI assets must stay consistent: DOM ids, theme/drawer CSS, JS handlers."""
+        html = _load_web_asset("index.html")
+        css = _load_web_asset("styles.css")
+        js = _load_web_asset("app.js")
+
+        # 1. Every document.getElementById("<id>") in app.js must have an id="<id>" in index.html.
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+        js_get_ids = set(re.findall(r'getElementById\(\s*["\']([^"\']+)["\']\s*\)', js))
+        self.assertTrue(js_get_ids, "app.js should query the DOM via getElementById")
+        missing_ids = sorted(js_get_ids - html_ids)
+        self.assertEqual(
+            missing_ids,
+            [],
+            f"app.js references DOM ids missing from index.html: {missing_ids}",
+        )
+
+        # 2. Key upgraded UI controls are present in the DOM.
+        required_controls = [
+            "toggleSidebarBtn",
+            "themeToggleBtn",
+            "toggleInspectorBtn",
+            "agentSearchInput",
+            "activeRunBanner",
+            "chatSearchInput",
+            "scrollToBottomBtn",
+            "mentionPopover",
+            "copyDiffBtn",
+            "toastContainer",
+        ]
+        for control in required_controls:
+            with self.subTest(control=control):
+                self.assertIn(control, html_ids)
+
+        # 3. Stylesheet defines the light theme, responsive drawer/collapse rules and popover/toast.
+        required_css_tokens = [
+            ':root[data-theme="light"]',
+            ".drawer-open",
+            ".sidebar-collapsed",
+            ".inspector-collapsed",
+            ".mention-popover",
+            ".toast-container",
+        ]
+        for token in required_css_tokens:
+            with self.subTest(css_token=token):
+                self.assertIn(token, css)
+        self.assertIn("@media", css, "responsive drawer/collapse rules require a media query")
+
+        # 4. JavaScript wires theme persistence, @mention popover, smart auto-scroll and toasts.
+        self.assertIn("localStorage.setItem", js, "theme choice should be persisted")
+        self.assertIn("localStorage.getItem", js, "theme choice should be restored on load")
+        self.assertIn("mentionPopover", js, "@mention popover handlers are required")
+        self.assertIn("scrollToBottom", js, "smart auto-scroll handling is required")
+        self.assertIn("function toast", js, "toast notification helper is required")
+        self.assertIn("toastContainer", js, "toasts must be mounted in the toast container")
+
+        # 5. The UI stays fully offline: no external CDN references in the JS bundle.
+        self.assertNotIn("https://cdn", js)
+        self.assertNotIn("http://cdn", js)
 
     def test_web_server_rest_and_sse_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
