@@ -21,11 +21,44 @@ class MockAdapter(AgentAdapter):
         script: dict[str, Any] = self.spec.mock_script
         session_id = request.session_id or f"mock-sess-{self.spec.name}-{request.task_id or request.role}"
 
-        # Smart team chat router (decides chat vs automatic parallel worktree execution)
+        # Cheap read-only scout explorer role
+        if request.role == "scout":
+            self._emit(request, {"type": "session", "session_id": session_id})
+            reasoning = f"Explorando archivos del repositorio `{request.workdir.name}` con worker barato."
+            self._emit(request, {"type": "reasoning_delta", "delta": reasoning})
+            tool_entry = {
+                "name": "read_files",
+                "state": "DONE",
+                "parameters": {"workdir": str(request.workdir)},
+                "output": "Scanned repository files and extracted interfaces.",
+            }
+            self._emit(request, {"type": "tool", "tool": tool_entry})
+            summary = str(
+                script.get(
+                    "scout_reply",
+                    f"Resumen scout de `{request.workdir.name}`: estructura limpia, puntos de entrada identificados y sin bloqueos.",
+                )
+            )
+            self._emit(request, {"type": "text_delta", "delta": summary})
+            usage = {"input_tokens": 950, "output_tokens": 180, "thinking_tokens": 40}
+            self._emit(request, {"type": "usage", "usage": usage})
+            return AgentResponse(
+                ok=True,
+                output=summary,
+                duration_seconds=round(time.monotonic() - started, 3),
+                summary=summary[:160],
+                session_id=session_id,
+                reasoning=reasoning,
+                tools=[tool_entry],
+                usage=usage,
+            )
+
+        # Smart team chat router (decides chat vs cheap scout vs automatic parallel worktree execution)
         if request.role == "team_router":
             self._emit(request, {"type": "session", "session_id": session_id})
             custom_reply = script.get("chat_reply")
-            if custom_reply and script.get("router_mode") != "execute":
+            has_scout_findings = "# Hallazgos del Scout" in request.prompt
+            if custom_reply and script.get("router_mode") not in ("execute", "scout"):
                 payload = {"mode": "chat", "reply": str(custom_reply)}
                 return AgentResponse(
                     ok=True,
@@ -34,6 +67,32 @@ class MockAdapter(AgentAdapter):
                     summary=str(custom_reply)[:160],
                     session_id=session_id,
                     reasoning="Mensaje conversacional detectado; respondiendo en modo chat.",
+                )
+
+            if script.get("router_mode") == "scout" and not has_scout_findings:
+                intent = str(script.get("scout_intent", "plan"))
+                payload = {
+                    "mode": "scout",
+                    "intent": intent,
+                    "reply": script.get(
+                        "scout_intro",
+                        "Lanzo un scout barato para inspeccionar el código antes de continuar.",
+                    ),
+                    "questions": list(script.get("scout_questions", ["Identificar archivos y contratos clave"])),
+                    "paths": list(script.get("scout_paths", [])),
+                }
+                reasoning = "Delegando lectura pesada del código a un worker scout barato para ahorrar tokens del líder."
+                self._emit(request, {"type": "reasoning_delta", "delta": reasoning})
+                usage = {"input_tokens": 95, "output_tokens": 55, "thinking_tokens": 18}
+                self._emit(request, {"type": "usage", "usage": usage})
+                return AgentResponse(
+                    ok=True,
+                    output=json.dumps(payload, ensure_ascii=False),
+                    duration_seconds=round(time.monotonic() - started, 3),
+                    summary=str(payload["reply"])[:160],
+                    session_id=session_id,
+                    reasoning=reasoning,
+                    usage=usage,
                 )
 
             # Extract the user message section when present
@@ -47,11 +106,12 @@ class MockAdapter(AgentAdapter):
                 or low.startswith(("hola ", "buenas ", "¿", "que ", "qué ", "como ", "cómo ", "por que", "por qué"))
                 or low.endswith("?")
             )
-            force_execute = script.get("router_mode") == "execute"
+            force_execute = script.get("router_mode") == "execute" or has_scout_findings
             if force_execute or (user_msg and not is_greeting_or_question):
                 tasks = script.get("tasks") or [
                     {
                         "id": "core-module",
+                        "worker_role": "backend",
                         "title": "Implement core module",
                         "description": f"Implement core changes for: {user_msg or 'request'}",
                         "depends_on": [],
@@ -60,6 +120,7 @@ class MockAdapter(AgentAdapter):
                     },
                     {
                         "id": "helper-module",
+                        "worker_role": "utils",
                         "title": "Implement helper module",
                         "description": f"Implement helper changes for: {user_msg or 'request'}",
                         "depends_on": [],
@@ -68,6 +129,7 @@ class MockAdapter(AgentAdapter):
                     },
                     {
                         "id": "integration-summary",
+                        "worker_role": "integration",
                         "title": "Integrate core and helper outputs",
                         "description": "Combine upstream outputs cleanly.",
                         "depends_on": ["core-module", "helper-module"],
@@ -77,23 +139,24 @@ class MockAdapter(AgentAdapter):
                 ]
                 payload = {
                     "mode": "execute",
+                    "review_mode": script.get("review_mode", "final"),
                     "reply": script.get(
                         "execute_reply",
-                        "En marcha: divido el trabajo en tareas paralelas con worktrees aislados.",
+                        "En marcha: creo los workers dinámicos necesarios en worktrees paralelos.",
                     ),
                     "plan_summary": script.get("plan_summary", "Plan automático en worktrees paralelos."),
                     "tasks": tasks,
                 }
-                reasoning = "El usuario solicita cambios en el repositorio; activando ejecución en worktrees paralelos."
+                reasoning = "El usuario solicita cambios en el repositorio; activando workers dinámicos en worktrees paralelos."
             else:
                 payload = {
                     "mode": "chat",
-                    "reply": f"[{self.spec.name}] ¡Hola! Cuéntame qué quieres construir o cambiar en `{request.workdir.name}` y lanzo el equipo en worktrees automáticamente.",
+                    "reply": f"[{self.spec.name}] ¡Hola! Cuéntame qué quieres construir o cambiar en `{request.workdir.name}` y lanzo los workers en worktrees automáticamente.",
                 }
                 reasoning = "Consulta/saludo sin cambios de código requeridos; respondiendo en el chat."
 
             self._emit(request, {"type": "reasoning_delta", "delta": reasoning})
-            usage = {"input_tokens": 120, "output_tokens": 90, "thinking_tokens": 30}
+            usage = {"input_tokens": 110, "output_tokens": 85, "thinking_tokens": 24}
             self._emit(request, {"type": "usage", "usage": usage})
             return AgentResponse(
                 ok=True,
@@ -223,12 +286,15 @@ class MockAdapter(AgentAdapter):
 
         if request.role == "reviewer":
             reject_attempts = set(script.get("reject_attempts", []))
+            if request.task_id == "final-review":
+                reject_attempts = set(script.get("reject_final_attempts", script.get("reject_attempts", [])))
             if request.attempt in reject_attempts:
                 payload = {
                     "approved": False,
                     "summary": f"Mock review requested changes on attempt {request.attempt}.",
                     "issues": [f"Simulated blocking review issue on attempt {request.attempt}"],
-                    "suggestions": ["Address the review feedback and re-verify."],
+                    "suggestions": [],
+                    "affected_tasks": list(script.get("affected_tasks", [])),
                 }
             else:
                 payload = {
@@ -236,16 +302,20 @@ class MockAdapter(AgentAdapter):
                     "summary": "Mock reviewer approved changes.",
                     "issues": [],
                     "suggestions": [],
+                    "affected_tasks": [],
                 }
+            usage = {"input_tokens": 220, "output_tokens": 45, "thinking_tokens": 20}
             self._emit(request, {"type": "reasoning_delta", "delta": "Verificando diff contra criterios de aceptación y seguridad."})
             self._emit(request, {"type": "text_delta", "delta": payload["summary"]})
+            self._emit(request, {"type": "usage", "usage": usage})
             return AgentResponse(
                 ok=True,
-                output=json.dumps(payload, indent=2),
+                output=json.dumps(payload, ensure_ascii=False),
                 duration_seconds=round(time.monotonic() - started, 3),
                 summary=payload["summary"],
                 session_id=session_id,
                 reasoning="Verificando diff contra criterios de aceptación y seguridad.",
+                usage=usage,
             )
 
         if request.role == "judge":

@@ -79,6 +79,9 @@ class SetupWizardTests(unittest.TestCase):
                     "cli:opencode",
                     "flash",
                     "",
+                    # Paso 3: Agente intermedio (reviewer + escalator) -> cli:antigravity, pick #2 (flash-high)
+                    "cli:antigravity",
+                    "2",
                     # Paso 4: accept auto-detected verify commands
                     "s",
                     # Resumen -> 1 (Guardar y comprobar)
@@ -104,17 +107,20 @@ class SetupWizardTests(unittest.TestCase):
 
             loaded = load_config(cfg_path)
             self.assertEqual(loaded.preset, "lead-workers")
-            # Best-practice defaults automatically applied
-            self.assertEqual(loaded.max_parallel, 3)
-            self.assertEqual(loaded.max_attempts, 4)
-            self.assertEqual(loaded.escalate_after, 2)
+            # Best-practice 3-tier defaults automatically applied
+            self.assertEqual(loaded.max_parallel, 6)
+            self.assertEqual(loaded.max_attempts, 5)
+            self.assertEqual(loaded.escalate_after, 3)
             self.assertTrue(loaded.review_enabled)
-            # Lead & worker models selected via live picker + filter
+            self.assertEqual(loaded.review_mode, "auto")
+            self.assertTrue(loaded.scout_enabled)
+            # 3 tiers configured via live picker + filter
             self.assertEqual(loaded.agents["antigravity_lead"].model, "gemini-4-neon-xhigh")
             self.assertEqual(loaded.agents["opencode_worker"].model, "opencode/deepseek-v4.1-flash-free")
+            self.assertEqual(loaded.agents["antigravity_reviewer"].model, "gemini-3.8-flash-high")
             self.assertEqual(loaded.roles["lead"], "antigravity_lead")
-            self.assertEqual(loaded.roles["escalator"], "antigravity_lead")
-            self.assertEqual(loaded.roles["reviewer"], "antigravity_lead")
+            self.assertEqual(loaded.roles["escalator"], "antigravity_reviewer")
+            self.assertEqual(loaded.roles["reviewer"], "antigravity_reviewer")
             self.assertEqual(loaded.roles["worker"], "opencode_worker")
             self.assertIn("Smoke test completado", "\n".join(transcript))
 
@@ -134,6 +140,8 @@ class SetupWizardTests(unittest.TestCase):
                         # Paso 3: worker = http:openrouter, pick #2 (deepseek)
                         "http:openrouter",
                         "2",
+                        # Paso 3: reviewer+escalator -> Enter reuses worker (2-tier fallback)
+                        "",
                         # Resumen -> 3 (Ajustes avanzados)
                         "3",
                         # Advanced -> exec (change parallel=5, attempts=6, escalate=3)
@@ -142,8 +150,9 @@ class SetupWizardTests(unittest.TestCase):
                         "5",
                         "6",
                         "3",
-                        # Advanced -> flags (review=n, auto_merge=s, fail_fast=s, cleanup=s)
+                        # Advanced -> flags (review=n, scout=n, auto_merge=s, fail_fast=s, cleanup=s)
                         "flags",
+                        "n",
                         "n",
                         "s",
                         "s",
@@ -168,10 +177,13 @@ class SetupWizardTests(unittest.TestCase):
                 self.assertEqual(loaded.max_attempts, 6)
                 self.assertEqual(loaded.escalate_after, 3)
                 self.assertFalse(loaded.review_enabled)
+                self.assertFalse(loaded.scout_enabled)
                 self.assertTrue(loaded.fail_fast)
                 self.assertTrue(loaded.cleanup_worktrees)
                 self.assertIsNone(loaded.agents["antigravity_lead"].model)
                 self.assertEqual(loaded.agents["openrouter_worker"].model, "deepseek/deepseek-chat-v3")
+                self.assertEqual(loaded.roles["reviewer"], "openrouter_worker")
+                self.assertEqual(loaded.roles["escalator"], "openrouter_worker")
         finally:
             if old_xdg is None:
                 os.environ.pop("XDG_CONFIG_HOME", None)

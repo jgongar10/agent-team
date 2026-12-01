@@ -291,51 +291,117 @@ class WebAndChatHubTests(unittest.TestCase):
                     "lead_m": AgentSpec(
                         name="lead_m",
                         adapter="mock",
-                        mock_script={"chat_reply": "Buen plan. @worker por favor revisa los archivos."},
+                        mock_script={"chat_reply": "Buen plan. @reviewer por favor revisa los archivos."},
                     ),
                     "worker_m": AgentSpec(
                         name="worker_m",
                         adapter="mock",
-                        mock_script={"chat_reply": "Recibido líder, revisando ahora mismo."},
+                        mock_script={"chat_reply": "worker dinámico listo."},
                     ),
                     "rev_m": AgentSpec(
                         name="rev_m",
                         adapter="mock",
-                        mock_script={"chat_reply": "Listo para revisar diffs."},
+                        mock_script={"chat_reply": "Recibido líder, revisando ahora mismo."},
                     ),
                 },
             )
             hub = ChatHub(repo_root=repo, config=cfg)
 
+            # Fixed roster has only lead + reviewer (workers are dynamic!)
+            self.assertEqual(set(hub.agents.keys()), {"lead", "reviewer"})
+
             # Mention parsing rules
             self.assertEqual(parse_team_mentions("hola equipo", hub.agents, "lead"), ("lead", ["lead"]))
-            self.assertEqual(parse_team_mentions("@worker haz esto", hub.agents, "lead"), ("mention", ["worker"]))
+            self.assertEqual(parse_team_mentions("@reviewer revisa esto", hub.agents, "lead"), ("mention", ["reviewer"]))
             mode_all, all_ids = parse_team_mentions("@todos estado", hub.agents, "lead")
             self.assertEqual(mode_all, "broadcast")
-            self.assertEqual(set(all_ids), {"lead", "worker", "reviewer"})
+            self.assertEqual(set(all_ids), {"lead", "reviewer"})
 
-            # 1-on-1 direct chat
-            hub.send_direct_message("worker", "Explica tu tarea", async_exec=False)
-            self.assertEqual(len(hub.agents["worker"].direct_messages), 2)
-            self.assertTrue(hub.agents["worker"].reasoning_log)
-            self.assertTrue(hub.agents["worker"].tool_log)
+            # 1-on-1 direct chat with fixed reviewer
+            hub.send_direct_message("reviewer", "Explica tu criterio", async_exec=False)
+            self.assertEqual(len(hub.agents["reviewer"].direct_messages), 2)
+            self.assertTrue(hub.agents["reviewer"].reasoning_log)
+            self.assertTrue(hub.agents["reviewer"].tool_log)
 
-            # #equipo without mention -> lead replies AND 1-hop delegates to @worker!
+            # #equipo without mention -> lead replies AND 1-hop delegates to @reviewer!
             hub.send_team_message("Organicemos la release", allow_delegation=True, async_exec=False)
             senders = [m["sender_id"] for m in hub.team_messages]
-            self.assertEqual(senders, ["user", "lead", "worker"])
+            self.assertEqual(senders, ["user", "lead", "reviewer"])
 
-            # #equipo @todos -> all 3 agents answer
+            # Explicit @worker mention spawns an ad-hoc dynamic worker cleanly
+            hub.send_team_message("@worker chequea rápido", async_exec=False)
+            self.assertIn("task:worker", hub.agents)
+            self.assertEqual(hub.team_messages[-1]["sender_id"], "task:worker")
+
+            # #equipo @todos -> all active agents answer
             hub.send_team_message("@todos reportad estado", async_exec=False)
             after_broadcast = {m["sender_id"] for m in hub.team_messages[-3:]}
-            self.assertEqual(after_broadcast, {"lead", "worker", "reviewer"})
+            self.assertEqual(after_broadcast, {"lead", "reviewer", "task:worker"})
 
-            # Live orchestrated run updates roster + diffs
+            # Live orchestrated run spawns dynamic workers + diffs
             run_res = hub.start_run("Build demo modules", dry_run=True, async_exec=False)
             self.assertEqual(run_res["status"], "completed")
             self.assertIn("task:core-module", hub.agents)
             diff_txt = hub.get_agent_diff("task:core-module")
             self.assertIn("agent_output_core-module.txt", diff_txt)
+
+    def test_team_chat_cheap_scout_answer_and_plan_offload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+
+            # 1. Scout intent="answer": cheap worker answers code question directly (no worktrees!)
+            cfg_answer = TeamConfig(
+                preset="lead-workers",
+                roles={"lead": "lead_m", "worker": "worker_m", "reviewer": "rev_m"},
+                agents={
+                    "lead_m": AgentSpec(
+                        name="lead_m",
+                        adapter="mock",
+                        mock_script={"router_mode": "scout", "scout_intent": "answer"},
+                    ),
+                    "worker_m": AgentSpec(
+                        name="worker_m",
+                        adapter="mock",
+                        mock_script={"scout_reply": "Respuesta directa del scout tras leer README.md."},
+                    ),
+                    "rev_m": AgentSpec(name="rev_m", adapter="mock"),
+                },
+            )
+            hub_ans = ChatHub(repo_root=repo, config=cfg_answer)
+            hub_ans.send_team_message("¿Cómo está estructurado este proyecto?", async_exec=False)
+            self.assertEqual(hub_ans.active_run_id, "")
+            self.assertIn("task:scout", hub_ans.agents)
+            self.assertEqual(hub_ans.team_messages[-1]["sender_id"], "task:scout")
+            self.assertIn("Respuesta directa del scout", hub_ans.team_messages[-1]["content"])
+
+            # 2. Scout intent="plan": cheap worker inspects -> hands digest to Lead -> Lead launches dynamic workers!
+            cfg_plan = TeamConfig(
+                preset="lead-workers",
+                roles={"lead": "lead_m", "worker": "worker_m", "reviewer": "rev_m"},
+                agents={
+                    "lead_m": AgentSpec(
+                        name="lead_m",
+                        adapter="mock",
+                        mock_script={"router_mode": "scout", "scout_intent": "plan"},
+                    ),
+                    "worker_m": AgentSpec(
+                        name="worker_m",
+                        adapter="mock",
+                        mock_script={"scout_reply": "Hallazgo compacto: README.md existe en raíz."},
+                    ),
+                    "rev_m": AgentSpec(name="rev_m", adapter="mock"),
+                },
+            )
+            hub_plan = ChatHub(repo_root=repo, config=cfg_plan)
+            hub_plan.send_team_message("Implementa un módulo nuevo completo", async_exec=False)
+            self.assertTrue(hub_plan.active_run_id)
+            self.assertIsNotNone(hub_plan.active_run)
+            self.assertEqual(hub_plan.active_run.status, "completed")
+            self.assertEqual(hub_plan.active_run.review_mode, "final")
+            self.assertIn("task:core-module", hub_plan.agents)
+            self.assertEqual(hub_plan.agents["task:core-module"].label, "backend · core-module")
+            # Final system summary in #equipo displays token breakdown by tier
+            self.assertIn("Tokens —", hub_plan.team_messages[-1]["content"])
 
     def test_team_chat_auto_worktree_routing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

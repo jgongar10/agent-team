@@ -12,16 +12,23 @@ from agent_team.adapters import AgentRequest, create_adapter
 from agent_team.models import AgentSpec, RunState, TaskSpec, TaskState, TeamConfig
 from agent_team.prompts import (
     OutputParseError,
+    build_final_reviewer_brief,
+    build_incremental_reviewer_brief,
     build_judge_brief,
     build_lead_brief,
     build_spec_brief,
+    build_worker_brief,
+    collect_compact_tree,
     collect_repo_snapshot,
     extract_json_object,
     load_role_prompt,
+    parse_plan_metadata,
+    parse_review_result,
     parse_task_plan,
 )
 from agent_team.scheduler import DAGError, DAGScheduler, TaskExecutor, validate_dag
 from agent_team.state import RunStore, generate_run_id
+from agent_team.verifier import run_verification
 
 LogCallback = Callable[[str], None]
 OrchestratorEventCallback = Callable[[str, dict[str, Any]], None]
@@ -112,16 +119,23 @@ class Orchestrator:
         draft_pr: bool = True,
         cleanup_override: bool | None = None,
         preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
+        review_mode_override: str | None = None,
+        scout_brief: str = "",
+        lead_usage: dict[str, Any] | None = None,
     ) -> RunState:
         """Start a brand-new orchestration run."""
         preset = (preset_override or self.config.preset).lower()
         state = self._init_run_state(goal, preset)
+        if lead_usage:
+            state.record_usage("lead", lead_usage)
         return self._execute_state(
             state,
             open_pr=open_pr,
             draft_pr=draft_pr,
             cleanup_override=cleanup_override,
             preplanned_tasks=preplanned_tasks,
+            review_mode_override=review_mode_override,
+            scout_brief=scout_brief,
         )
 
     def resume(
@@ -187,10 +201,17 @@ class Orchestrator:
         draft_pr: bool,
         cleanup_override: bool | None,
         preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
+        review_mode_override: str | None = None,
+        scout_brief: str = "",
     ) -> RunState:
         try:
             if state.preset == "lead-workers":
-                ok = self._run_lead_workers(state, preplanned_tasks=preplanned_tasks)
+                ok = self._run_lead_workers(
+                    state,
+                    preplanned_tasks=preplanned_tasks,
+                    review_mode_override=review_mode_override,
+                    scout_brief=scout_brief,
+                )
             elif state.preset == "pipeline":
                 ok = self._run_pipeline(state)
             elif state.preset == "tournament":
@@ -231,17 +252,326 @@ class Orchestrator:
                 "run_id": state.run_id,
                 "status": state.status,
                 "integration_branch": state.integration_branch,
+                "review_mode": state.review_mode,
+                "final_review": state.final_review,
+                "token_usage": state.token_usage,
                 "error": state.error,
             },
         )
         return state
+
+    def _resolve_review_mode(
+        self,
+        state: RunState,
+        *,
+        requested_mode: str | None = None,
+    ) -> str:
+        if not self.config.review_enabled or "reviewer" not in self.config.roles:
+            return "none"
+        raw = (requested_mode or self.config.review_mode or "auto").strip().lower()
+        if raw == "none":
+            return "none"
+        if raw == "auto":
+            return "per_task" if len(state.tasks) <= 1 else "final"
+        if raw in ("final", "per_task"):
+            return raw
+        return "final"
+
+    def _run_final_review_loop(self, state: RunState) -> bool:
+        """Run one integrated final review + bounded cheap-worker fixup rounds (zero lead tokens)."""
+        if "reviewer" not in self.config.roles:
+            return True
+        integration_wt = Path(state.integration_worktree)
+        full_diff = git_ops.run_git(
+            integration_wt, ["diff", f"{state.base_sha}..HEAD"], check=False
+        ).stdout
+        if not full_diff.strip():
+            state.final_review = {
+                "approved": True,
+                "summary": "Sin cambios en diff; revisión omitida (0 tokens).",
+                "issues": [],
+                "affected_tasks": [],
+                "round": 0,
+            }
+            self.store.save_state(state)
+            self.log(f"[run:{state.run_id}] Final review skipped (empty diff).")
+            return True
+
+        verify_summary = "All task verifications passed."
+        if self.config.verify_cmds:
+            vres = run_verification(
+                integration_wt,
+                self.config.verify_cmds,
+                timeout_seconds=self.config.verify_timeout_seconds,
+            )
+            verify_summary = vres.summary
+
+        reviewer_spec = self.config.agent_for_role("reviewer")
+        reviewer_adapter = create_adapter(reviewer_spec)
+        reviewer_prompt = load_role_prompt("reviewer", self.repo_root, self.config.roles_dir)
+        task_specs = [ts.spec for ts in state.tasks.values()]
+
+        max_rounds = 3
+        last_issues: list[str] = []
+        last_fixup_diff = ""
+
+        for round_idx in range(1, max_rounds + 1):
+            if round_idx == 1:
+                review_brief = build_final_reviewer_brief(
+                    role_prompt=reviewer_prompt,
+                    goal=state.goal,
+                    tasks=task_specs,
+                    diff_text=full_diff,
+                    verify_summary=verify_summary,
+                )
+            else:
+                review_brief = build_incremental_reviewer_brief(
+                    role_prompt=reviewer_prompt,
+                    goal=state.goal,
+                    previous_issues=last_issues,
+                    fixup_diff=last_fixup_diff,
+                    verify_summary=verify_summary,
+                )
+
+            rev_key = f"final-review-round-{round_idx}"
+            rev_prompt_file = self.store.write_prompt(state.run_id, rev_key, review_brief)
+            self._emit(
+                "agent_status",
+                {
+                    "agent_id": "reviewer",
+                    "status": "reviewing",
+                    "detail": (
+                        f"Revisión final integrada ({len(task_specs)} tareas)"
+                        if round_idx == 1
+                        else f"Re-revisión incremental (ronda {round_idx})"
+                    ),
+                    "brief": review_brief,
+                },
+            )
+            rev_resp = reviewer_adapter.invoke(
+                AgentRequest(
+                    role="reviewer",
+                    prompt=review_brief,
+                    prompt_file=rev_prompt_file,
+                    workdir=integration_wt,
+                    task_id="final-review",
+                    attempt=round_idx,
+                    allow_file_edits=False,
+                    on_event=(
+                        (lambda ev: self._emit("agent_stream", {"agent_id": "reviewer", "event": ev}))
+                        if self.on_event is not None
+                        else None
+                    ),
+                )
+            )
+            with self.git_lock:
+                state.record_usage("reviewer", rev_resp.usage)
+            self._emit("agent_status", {"agent_id": "reviewer", "status": "idle", "detail": "Listo"})
+            self.store.write_output(
+                state.run_id,
+                rev_key,
+                f"=== STDOUT ===\n{rev_resp.output}\n\n=== STDERR ===\n{rev_resp.stderr}\n",
+            )
+
+            if not rev_resp.ok:
+                state.final_review = {
+                    "approved": False,
+                    "summary": f"Reviewer error: {rev_resp.stderr or rev_resp.summary}",
+                    "issues": [rev_resp.stderr or rev_resp.summary],
+                    "affected_tasks": [],
+                    "round": round_idx,
+                }
+                state.error = state.final_review["summary"]
+                self.store.save_state(state)
+                return False
+
+            try:
+                parsed_review = parse_review_result(rev_resp.output)
+            except OutputParseError as exc:
+                state.final_review = {
+                    "approved": False,
+                    "summary": f"Reviewer returned malformed JSON: {exc}",
+                    "issues": [str(exc)],
+                    "affected_tasks": [],
+                    "round": round_idx,
+                }
+                state.error = state.final_review["summary"]
+                self.store.save_state(state)
+                return False
+
+            state.final_review = {**parsed_review.to_dict(), "round": round_idx}
+            self.store.save_state(state)
+
+            if parsed_review.approved:
+                self._emit(
+                    "team_note",
+                    {
+                        "sender_id": "reviewer",
+                        "content": f"Revisión final aprobada: {parsed_review.summary}",
+                        "reasoning": rev_resp.reasoning,
+                        "usage": rev_resp.usage,
+                    },
+                )
+                self.log(f"[run:{state.run_id}] Final integrated review approved (round {round_idx}).")
+                return True
+
+            last_issues = list(parsed_review.issues) or [parsed_review.summary]
+            if round_idx >= max_rounds:
+                state.error = parsed_review.feedback_text()
+                self.store.save_state(state)
+                self._emit(
+                    "team_note",
+                    {
+                        "sender_id": "reviewer",
+                        "content": f"Revisión final bloqueada tras {max_rounds} rondas:\n{parsed_review.feedback_text()}",
+                        "usage": rev_resp.usage,
+                    },
+                )
+                return False
+
+            # Run a targeted fixup commit (round 1 -> cheap worker; round 2 -> escalator)
+            fix_role = (
+                "escalator"
+                if (round_idx >= 2 and "escalator" in self.config.roles)
+                else "worker"
+            )
+            fix_spec = self.config.agent_for_role(fix_role)
+            fix_adapter = create_adapter(fix_spec)
+            fix_id = f"review-fix-{round_idx}"
+            fix_aid = f"task:{fix_id}"
+            fix_branch = f"agent-team/{state.run_id}/{fix_id}"
+            fix_wt = (self.repo_root / self.config.worktree_root / state.run_id / fix_id).resolve()
+
+            with self.git_lock:
+                pre_fix_sha = git_ops.resolve_commit_sha(integration_wt, "HEAD")
+                git_ops.create_worktree(self.repo_root, fix_wt, fix_branch, pre_fix_sha)
+
+            self._emit(
+                "team_note",
+                {
+                    "sender_id": "reviewer",
+                    "content": (
+                        f"Revisión final pidió ajustes (ronda {round_idx}) — "
+                        f"lanzando `{fix_id}` con `{fix_spec.name}`:\n"
+                        + "\n".join(f"- {iss}" for iss in last_issues[:6])
+                    ),
+                    "usage": rev_resp.usage,
+                },
+            )
+            self._emit(
+                "task_registered",
+                {
+                    "task_id": fix_id,
+                    "worker_role": "fixup",
+                    "spec_name": fix_spec.name,
+                    "branch": fix_branch,
+                    "worktree": str(fix_wt),
+                    "brief": parsed_review.feedback_text(),
+                    "scope_files": [],
+                    "status": "working",
+                    "detail": f"Corrigiendo revisión ({fix_spec.name})",
+                },
+            )
+
+            fix_task = TaskSpec(
+                id=fix_id,
+                title=f"Address final review feedback (round {round_idx})",
+                description=(
+                    "Fix every blocking issue raised in final code review cleanly without "
+                    "unrelated edits:\n" + parsed_review.feedback_text()
+                ),
+                worker_role="fixup",
+            )
+            role_prompt = load_role_prompt(fix_role, self.repo_root, self.config.roles_dir)
+            snapshot = (
+                collect_repo_snapshot(fix_wt)
+                if fix_adapter.uses_http_file_protocol
+                else ""
+            )
+            fix_brief = build_worker_brief(
+                role_prompt=role_prompt,
+                goal=state.goal,
+                task=fix_task,
+                verify_cmds=self.config.verify_cmds,
+                previous_feedback=parsed_review.feedback_text(),
+                include_http_file_protocol=fix_adapter.uses_http_file_protocol,
+                repo_snapshot=snapshot,
+            )
+            fix_prompt_file = self.store.write_prompt(state.run_id, fix_id, fix_brief)
+            fix_resp = fix_adapter.invoke(
+                AgentRequest(
+                    role=fix_role,
+                    prompt=fix_brief,
+                    prompt_file=fix_prompt_file,
+                    workdir=fix_wt,
+                    task_id=fix_id,
+                    attempt=round_idx,
+                    allow_file_edits=True,
+                    on_event=(
+                        (lambda ev: self._emit("agent_stream", {"agent_id": fix_aid, "event": ev}))
+                        if self.on_event is not None
+                        else None
+                    ),
+                )
+            )
+            with self.git_lock:
+                state.record_usage(fix_role, fix_resp.usage)
+            self.store.write_output(
+                state.run_id,
+                fix_id,
+                f"=== STDOUT ===\n{fix_resp.output}\n\n=== STDERR ===\n{fix_resp.stderr}\n",
+            )
+            if not fix_resp.ok:
+                self._emit("agent_status", {"agent_id": fix_aid, "status": "failed", "detail": fix_resp.summary})
+                state.error = f"Fixup '{fix_id}' failed: {fix_resp.stderr or fix_resp.summary}"
+                self.store.save_state(state)
+                return False
+
+            if self.config.verify_cmds:
+                fix_vres = run_verification(
+                    fix_wt,
+                    self.config.verify_cmds,
+                    timeout_seconds=self.config.verify_timeout_seconds,
+                )
+                verify_summary = fix_vres.summary
+                if not fix_vres.passed:
+                    last_issues = [f"Verification failed after fixup:\n{fix_vres.failure_report(2000)}"]
+                    last_fixup_diff = git_ops.get_worktree_diff(fix_wt, base_ref="HEAD")
+                    self._emit("agent_status", {"agent_id": fix_aid, "status": "failed", "detail": fix_vres.summary})
+                    continue
+
+            fix_sha = git_ops.commit_all(fix_wt, f"agent-team({fix_id}): Address final review")
+            with self.git_lock:
+                git_ops.merge_branch_into_worktree(
+                    integration_wt,
+                    fix_branch,
+                    f"Merge agent-team fixup '{fix_id}'",
+                )
+                last_fixup_diff = git_ops.run_git(
+                    integration_wt, ["diff", f"{pre_fix_sha}..HEAD"], check=False
+                ).stdout
+
+            self._emit("agent_status", {"agent_id": fix_aid, "status": "completed", "detail": f"Corregido ({fix_sha[:8]})"})
+            self._emit(
+                "team_note",
+                {
+                    "sender_id": fix_aid,
+                    "content": f"Ajuste `{fix_id}` integrado (`{fix_sha[:8]}`): {fix_resp.summary}",
+                    "usage": fix_resp.usage,
+                },
+            )
+
+        return False
 
     def _run_lead_workers(
         self,
         state: RunState,
         *,
         preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
+        review_mode_override: str | None = None,
+        scout_brief: str = "",
     ) -> bool:
+        plan_meta: dict[str, Any] = {}
         if not state.tasks:
             if preplanned_tasks is not None:
                 plan_summary, tasks = preplanned_tasks
@@ -261,6 +591,7 @@ class Orchestrator:
                         "task_registered",
                         {
                             "task_id": task.id,
+                            "worker_role": task.worker_role,
                             "brief": task.description,
                             "scope_files": task.scope_files,
                             "status": "idle",
@@ -276,8 +607,8 @@ class Orchestrator:
                 lead_spec = self.config.agent_for_role("lead")
                 lead_adapter = create_adapter(lead_spec)
                 role_prompt = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
-                snapshot = collect_repo_snapshot(Path(state.integration_worktree))
-                brief = build_lead_brief(role_prompt, state.goal, snapshot)
+                compact_tree = collect_compact_tree(Path(state.integration_worktree))
+                brief = build_lead_brief(role_prompt, state.goal, compact_tree, scout_brief=scout_brief)
 
                 prompt_file = self.store.write_prompt(state.run_id, "lead-plan", brief)
                 self.log(f"[run:{state.run_id}] Planning task DAG with lead agent '{lead_spec.name}'...")
@@ -304,6 +635,8 @@ class Orchestrator:
                         ),
                     )
                 )
+                with self.git_lock:
+                    state.record_usage("lead", resp.usage)
                 self._emit("agent_status", {"agent_id": "lead", "status": "idle", "detail": "Plan generado"})
                 self.store.write_output(
                     state.run_id,
@@ -315,6 +648,7 @@ class Orchestrator:
 
                 try:
                     plan_summary, tasks = parse_task_plan(resp.output)
+                    plan_meta = parse_plan_metadata(resp.output)
                     topo_order = validate_dag(tasks)
                 except (OutputParseError, DAGError) as exc:
                     raise OrchestrationError(f"Invalid plan from lead agent: {exc}") from exc
@@ -324,6 +658,7 @@ class Orchestrator:
                     "plan.json",
                     {
                         "plan_summary": plan_summary,
+                        "review_mode": plan_meta.get("review_mode", ""),
                         "topological_order": topo_order,
                         "tasks": [t.to_dict() for t in tasks],
                     },
@@ -334,6 +669,7 @@ class Orchestrator:
                         "task_registered",
                         {
                             "task_id": task.id,
+                            "worker_role": task.worker_role,
                             "brief": task.description,
                             "scope_files": task.scope_files,
                             "status": "idle",
@@ -356,6 +692,11 @@ class Orchestrator:
                     f"[run:{state.run_id}] Planned {len(tasks)} task(s): {', '.join(topo_order)}"
                 )
 
+        effective_review_mode = self._resolve_review_mode(
+            state,
+            requested_mode=review_mode_override or plan_meta.get("review_mode"),
+        )
+        state.review_mode = effective_review_mode
         state.status = "running"
         self.store.save_state(state)
 
@@ -375,8 +716,12 @@ class Orchestrator:
             state=state,
             git_lock=self.git_lock,
             log=self.log,
+            per_task_review=(effective_review_mode == "per_task"),
         )
-        return scheduler.run_all()
+        ok = scheduler.run_all()
+        if ok and effective_review_mode == "final":
+            ok = self._run_final_review_loop(state)
+        return ok
 
     def _run_pipeline(self, state: RunState) -> bool:
         if not state.tasks:
@@ -386,7 +731,7 @@ class Orchestrator:
             spec_agent = self.config.agent_for_role(spec_role)
             adapter = create_adapter(spec_agent)
             role_prompt = load_role_prompt("spec", self.repo_root, self.config.roles_dir)
-            snapshot = collect_repo_snapshot(Path(state.integration_worktree))
+            snapshot = collect_compact_tree(Path(state.integration_worktree))
             brief = build_spec_brief(role_prompt, state.goal, snapshot)
 
             prompt_file = self.store.write_prompt(state.run_id, "pipeline-spec", brief)

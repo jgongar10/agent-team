@@ -9,11 +9,15 @@
 # Presets: "lead-workers" | "pipeline" | "tournament"
 preset = "lead-workers"
 base_ref = "HEAD"
-max_parallel = 3
-max_attempts = 4
-# Attempts 1..escalate_after run on `worker`; attempts > escalate_after escalate to `escalator`.
-escalate_after = 2
+max_parallel = 6
+max_attempts = 5
+# Attempts 1..escalate_after run on cheap `worker`; attempts > escalate_after escalate to `escalator`.
+escalate_after = 3
 review_enabled = true
+# Review modes: "auto" (1 final integrated review when >1 worker) | "final" | "per_task" | "none"
+review_mode = "auto"
+# Allow Lead to offload heavy code reading to cheap read-only Scout workers
+scout_enabled = true
 auto_merge_integration = true
 cleanup_worktrees = false
 fail_fast = false
@@ -28,11 +32,11 @@ commands = [
 timeout_seconds = 300
 
 [roles]
-# Map each logical role to any agent defined under [agents.<name>] below.
+# 3-tier default: frontier Lead + cheap parallel Workers + intermediate Reviewer/Escalator
 lead = "frontier_cli"
 spec = "frontier_cli"
 worker = "fast_cli"
-escalator = "frontier_cli"
+escalator = "reviewer_api"
 reviewer = "reviewer_api"
 judge = "reviewer_api"
 

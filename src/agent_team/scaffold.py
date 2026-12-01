@@ -11,7 +11,7 @@ from pathlib import Path
 from agent_team import git_ops
 from agent_team.config import ConfigError, find_config_path, load_config
 
-ROLE_FILES = ("lead.md", "spec.md", "worker.md", "escalator.md", "reviewer.md", "judge.md")
+ROLE_FILES = ("lead.md", "scout.md", "spec.md", "worker.md", "escalator.md", "reviewer.md", "judge.md")
 GITIGNORE_ENTRIES = (".agent-team/runs/", ".agent-team/worktrees/")
 
 

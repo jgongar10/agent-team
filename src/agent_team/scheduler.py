@@ -150,6 +150,7 @@ class TaskExecutor:
             "task_registered",
             {
                 "task_id": task_id,
+                "worker_role": task_spec.worker_role,
                 "branch": branch,
                 "worktree": str(worktree_path),
                 "brief": task_spec.description,
@@ -237,6 +238,8 @@ class TaskExecutor:
                 ),
             )
             resp = adapter.invoke(req)
+            with self.git_lock:
+                self.state.record_usage(role, resp.usage)
             output_file = self.store.write_output(
                 self.state.run_id,
                 prompt_key,
@@ -317,92 +320,98 @@ class TaskExecutor:
 
             review_approved: bool | None = None
             if review_enabled and "reviewer" in self.config.roles:
-                reviewer_spec = self.config.agent_for_role("reviewer")
-                reviewer_adapter = create_adapter(reviewer_spec)
-                reviewer_prompt = load_role_prompt("reviewer", self.repo_root, self.config.roles_dir)
-                review_brief = build_reviewer_brief(
-                    role_prompt=reviewer_prompt,
-                    goal=self.state.goal,
-                    task=task_spec,
-                    diff_text=diff_text,
-                    verify_summary=verify_res.summary,
-                )
-                rev_key = f"{task_id}-attempt-{attempt}-reviewer"
-                rev_prompt_file = self.store.write_prompt(self.state.run_id, rev_key, review_brief)
-                self._emit(
-                    "agent_status",
-                    {
-                        "agent_id": task_aid,
-                        "status": "reviewing",
-                        "detail": f"En revisión por {reviewer_spec.name}...",
-                    },
-                )
-                self._emit(
-                    "agent_status",
-                    {
-                        "agent_id": "reviewer",
-                        "status": "reviewing",
-                        "detail": f"Revisando `{task_id}` (intento {attempt})...",
-                        "brief": review_brief,
-                    },
-                )
-                rev_resp = reviewer_adapter.invoke(
-                    AgentRequest(
-                        role="reviewer",
-                        prompt=review_brief,
-                        prompt_file=rev_prompt_file,
-                        workdir=worktree_path,
-                        task_id=task_id,
-                        attempt=attempt,
-                        allow_file_edits=False,
-                        on_event=(
-                            (lambda ev: self._emit("agent_stream", {"agent_id": "reviewer", "event": ev}))
-                            if self.on_event is not None
-                            else None
-                        ),
-                    )
-                )
-                self._emit("agent_status", {"agent_id": "reviewer", "status": "idle", "detail": "Listo"})
-                self.store.write_output(
-                    self.state.run_id,
-                    rev_key,
-                    f"=== STDOUT ===\n{rev_resp.output}\n\n=== STDERR ===\n{rev_resp.stderr}\n",
-                )
-
-                if not rev_resp.ok:
-                    feedback = f"Reviewer invocation failed: {rev_resp.stderr or rev_resp.summary}"
-                    review_approved = False
+                if not diff_text.strip():
+                    review_approved = True
+                    self.log(f"[{task_id}] Skipped per-task review (empty diff).")
                 else:
-                    try:
-                        parsed_review = parse_review_result(rev_resp.output)
-                        review_approved = parsed_review.approved
-                        feedback = parsed_review.feedback_text()
-                    except OutputParseError as exc:
-                        review_approved = False
-                        feedback = f"Reviewer returned malformed JSON: {exc}"
-
-                if not review_approved:
-                    record = AttemptRecord(
-                        attempt=attempt,
-                        role=role,
-                        agent_name=agent_spec.name,
-                        status="review_rejected",
-                        started_at=started_iso,
-                        finished_at=utc_now_iso(),
-                        duration_seconds=round(time.monotonic() - started_mono, 3),
-                        summary=f"Review rejected attempt {attempt}",
-                        verify_passed=True,
-                        review_approved=False,
-                        feedback=feedback,
-                        prompt_file=str(prompt_file),
-                        output_file=str(output_file),
+                    reviewer_spec = self.config.agent_for_role("reviewer")
+                    reviewer_adapter = create_adapter(reviewer_spec)
+                    reviewer_prompt = load_role_prompt("reviewer", self.repo_root, self.config.roles_dir)
+                    review_brief = build_reviewer_brief(
+                        role_prompt=reviewer_prompt,
+                        goal=self.state.goal,
+                        task=task_spec,
+                        diff_text=diff_text,
+                        verify_summary=verify_res.summary,
                     )
-                    task_state.attempts.append(record)
-                    task_state.last_error = feedback
-                    previous_feedback = feedback
-                    self.store.save_state(self.state)
-                    self.log(f"[{task_id}] Attempt {attempt} rejected by reviewer.")
-                    continue
+                    rev_key = f"{task_id}-attempt-{attempt}-reviewer"
+                    rev_prompt_file = self.store.write_prompt(self.state.run_id, rev_key, review_brief)
+                    self._emit(
+                        "agent_status",
+                        {
+                            "agent_id": task_aid,
+                            "status": "reviewing",
+                            "detail": f"En revisión por {reviewer_spec.name}...",
+                        },
+                    )
+                    self._emit(
+                        "agent_status",
+                        {
+                            "agent_id": "reviewer",
+                            "status": "reviewing",
+                            "detail": f"Revisando `{task_id}` (intento {attempt})...",
+                            "brief": review_brief,
+                        },
+                    )
+                    rev_resp = reviewer_adapter.invoke(
+                        AgentRequest(
+                            role="reviewer",
+                            prompt=review_brief,
+                            prompt_file=rev_prompt_file,
+                            workdir=worktree_path,
+                            task_id=task_id,
+                            attempt=attempt,
+                            allow_file_edits=False,
+                            on_event=(
+                                (lambda ev: self._emit("agent_stream", {"agent_id": "reviewer", "event": ev}))
+                                if self.on_event is not None
+                                else None
+                            ),
+                        )
+                    )
+                    with self.git_lock:
+                        self.state.record_usage("reviewer", rev_resp.usage)
+                    self._emit("agent_status", {"agent_id": "reviewer", "status": "idle", "detail": "Listo"})
+                    self.store.write_output(
+                        self.state.run_id,
+                        rev_key,
+                        f"=== STDOUT ===\n{rev_resp.output}\n\n=== STDERR ===\n{rev_resp.stderr}\n",
+                    )
+
+                    if not rev_resp.ok:
+                        feedback = f"Reviewer invocation failed: {rev_resp.stderr or rev_resp.summary}"
+                        review_approved = False
+                    else:
+                        try:
+                            parsed_review = parse_review_result(rev_resp.output)
+                            review_approved = parsed_review.approved
+                            feedback = parsed_review.feedback_text()
+                        except OutputParseError as exc:
+                            review_approved = False
+                            feedback = f"Reviewer returned malformed JSON: {exc}"
+
+                    if not review_approved:
+                        record = AttemptRecord(
+                            attempt=attempt,
+                            role=role,
+                            agent_name=agent_spec.name,
+                            status="review_rejected",
+                            started_at=started_iso,
+                            finished_at=utc_now_iso(),
+                            duration_seconds=round(time.monotonic() - started_mono, 3),
+                            summary=f"Review rejected attempt {attempt}",
+                            verify_passed=True,
+                            review_approved=False,
+                            feedback=feedback,
+                            prompt_file=str(prompt_file),
+                            output_file=str(output_file),
+                        )
+                        task_state.attempts.append(record)
+                        task_state.last_error = feedback
+                        previous_feedback = feedback
+                        self.store.save_state(self.state)
+                        self.log(f"[{task_id}] Attempt {attempt} rejected by reviewer.")
+                        continue
 
             # Passed verification and review -> commit & optionally merge into integration branch
             commit_sha = git_ops.commit_all(
@@ -528,6 +537,7 @@ class DAGScheduler:
         state: RunState,
         git_lock: threading.Lock,
         log: LogCallback,
+        per_task_review: bool | None = None,
     ) -> None:
         self.executor = executor
         self.config = config
@@ -535,6 +545,7 @@ class DAGScheduler:
         self.state = state
         self.git_lock = git_lock
         self.log = log
+        self.per_task_review = per_task_review
 
     def run_all(self) -> bool:
         """Run all pending tasks in dependency order. Return True iff every task completed."""
@@ -585,6 +596,7 @@ class DAGScheduler:
                                 tid,
                                 start_ref=start_ref,
                                 merge_into_integration=True,
+                                review_override=self.per_task_review,
                             )
                             in_flight[fut] = tid
 

@@ -16,6 +16,7 @@ from agent_team.config import (
     CLI_PRESETS,
     HTTP_PRESETS,
     VALID_PRESETS,
+    VALID_REVIEW_MODES,
     build_mock_config,
     global_config_path,
     load_config,
@@ -63,7 +64,7 @@ class AgentDraft:
 
 @dataclass
 class WizardState:
-    """Complete setup state with opinionated best-practice defaults."""
+    """Complete setup state with opinionated best-practice 3-tier defaults."""
 
     repo_root: Path
     global_mode: bool = False
@@ -71,10 +72,12 @@ class WizardState:
     with_workflow: bool = True
     preset: str = "lead-workers"
     base_ref: str = "HEAD"
-    max_parallel: int = 3
-    max_attempts: int = 4
-    escalate_after: int = 2
+    max_parallel: int = 6
+    max_attempts: int = 5
+    escalate_after: int = 3
     review_enabled: bool = True
+    review_mode: str = "auto"
+    scout_enabled: bool = True
     auto_merge_integration: bool = True
     fail_fast: bool = False
     cleanup_worktrees: bool = False
@@ -318,6 +321,8 @@ def render_team_toml(state: WizardState) -> str:
         f"max_attempts = {state.max_attempts}",
         f"escalate_after = {state.escalate_after}",
         f"review_enabled = {_toml_bool(state.review_enabled)}",
+        f"review_mode = {_toml_str(state.review_mode)}",
+        f"scout_enabled = {_toml_bool(state.scout_enabled)}",
         f"auto_merge_integration = {_toml_bool(state.auto_merge_integration)}",
         f"cleanup_worktrees = {_toml_bool(state.cleanup_worktrees)}",
         f"fail_fast = {_toml_bool(state.fail_fast)}",
@@ -508,6 +513,7 @@ def _build_unified_provider_options(
     env_info: dict[str, object],
     *,
     allow_same_as: str | None = None,
+    extra_reuse_options: list[tuple[str, str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Build a single clean provider list with detected/installed tools first."""
     clis: dict[str, str | None] = env_info["clis"]  # type: ignore[assignment]
@@ -516,7 +522,9 @@ def _build_unified_provider_options(
     ready_opts: list[tuple[str, str]] = []
     other_opts: list[tuple[str, str]] = []
 
-    if allow_same_as:
+    if extra_reuse_options:
+        ready_opts.extend(extra_reuse_options)
+    elif allow_same_as:
         ready_opts.append(
             ("same", f"Usar el mismo agente principal ({allow_same_as}) — más simple")
         )
@@ -567,16 +575,28 @@ def _prompt_agent_quick(
     existing_names: set[str],
     discover_fn: DiscoverModelsFn,
     allow_same_as: str | None = None,
-) -> AgentDraft | None:
-    """Ask only provider + filterable model (2 clicks); returns None if 'same' selected."""
+    extra_reuse_options: list[tuple[str, str]] | None = None,
+    default_index_override: int | None = None,
+) -> AgentDraft | str | None:
+    """Ask only provider + filterable model; returns AgentDraft, reuse key ('same:...'), or None."""
     io.println("")
     io.println(io.bold(purpose_title))
-    options = _build_unified_provider_options(io, env_info, allow_same_as=allow_same_as)
-    default_idx = 2 if (allow_same_as and len(options) > 1) else 1
+    options = _build_unified_provider_options(
+        io,
+        env_info,
+        allow_same_as=allow_same_as,
+        extra_reuse_options=extra_reuse_options,
+    )
+    if default_index_override is not None:
+        default_idx = min(default_index_override, len(options))
+    else:
+        default_idx = 2 if (allow_same_as and len(options) > 1) else 1
     chosen = io.ask_choice("Elige herramienta/proveedor", options, default_index=default_idx)
 
     if chosen == "same":
         return None
+    if chosen.startswith("reuse:"):
+        return chosen.split(":", 1)[1]
 
     kind, preset = chosen.split(":", 1)
 
@@ -708,37 +728,62 @@ def _configure_recipe_and_agents(
     if state.preset == "lead-workers":
         lead_ag = _prompt_agent_quick(
             io,
-            purpose_title="1) Agente PRINCIPAL (planifica, escala fallos y revisa el código):",
+            purpose_title="1) LÍDER fijo (modelo frontera — solo planifica con mínimo gasto de tokens):",
             alias_suffix="lead",
             env_info=env_info,
             existing_names=set(),
             discover_fn=discover_fn,
         )
-        assert lead_ag is not None
+        assert isinstance(lead_ag, AgentDraft)
         state.agents[lead_ag.name] = lead_ag
 
         worker_ag = _prompt_agent_quick(
             io,
-            purpose_title="2) Agente TRABAJADOR (ejecuta tareas en paralelo — ideal rápido/económico):",
+            purpose_title="2) WORKERS dinámicos (modelo barato — se crean en paralelo los necesarios):",
             alias_suffix="worker",
             env_info=env_info,
             existing_names=set(state.agents.keys()),
             discover_fn=discover_fn,
             allow_same_as=lead_ag.name,
         )
-        if worker_ag is None:
+        if not isinstance(worker_ag, AgentDraft):
             worker_name = lead_ag.name
         else:
             state.agents[worker_ag.name] = worker_ag
             worker_name = worker_ag.name
 
+        reuse_opts: list[tuple[str, str]] = [
+            (f"reuse:{worker_name}", f"Reutilizar el modelo barato ({worker_name}) — mínimo coste"),
+        ]
+        if worker_name != lead_ag.name:
+            reuse_opts.append(
+                (f"reuse:{lead_ag.name}", f"Reutilizar el líder frontera ({lead_ag.name}) — más gasto frontera")
+            )
+        mid_ag = _prompt_agent_quick(
+            io,
+            purpose_title="3) REVISOR + ESCALADOR fijo (modelo intermedio — revisa 1 vez y rescata fallos sin gastar tokens del líder):",
+            alias_suffix="reviewer",
+            env_info=env_info,
+            existing_names=set(state.agents.keys()),
+            discover_fn=discover_fn,
+            extra_reuse_options=reuse_opts,
+            default_index_override=1,
+        )
+        if isinstance(mid_ag, AgentDraft):
+            state.agents[mid_ag.name] = mid_ag
+            mid_name = mid_ag.name
+        elif isinstance(mid_ag, str) and mid_ag in state.agents:
+            mid_name = mid_ag
+        else:
+            mid_name = worker_name
+
         state.roles = {
             "lead": lead_ag.name,
             "spec": lead_ag.name,
             "worker": worker_name,
-            "escalator": lead_ag.name,
-            "reviewer": lead_ag.name,
-            "judge": lead_ag.name,
+            "escalator": mid_name,
+            "reviewer": mid_name,
+            "judge": mid_name,
         }
         state.tournament_candidates = list(state.agents.keys())
 
@@ -836,7 +881,7 @@ def _advanced_menu(
         io.println(io.bold(io.cyan("--- Ajustes avanzados ---")))
         opts: list[tuple[str, str]] = [
             ("exec", f"Paralelismo, intentos, escalado y rama base (paralelo={state.max_parallel}, intentos={state.max_attempts}, escalar={state.escalate_after}, base={state.base_ref})"),
-            ("flags", f"Revisión, merge y limpieza (review={state.review_enabled}, auto_merge={state.auto_merge_integration}, fail_fast={state.fail_fast}, cleanup={state.cleanup_worktrees})"),
+            ("flags", f"Revisión, scout, merge y limpieza (review={state.review_enabled}/{state.review_mode}, scout={state.scout_enabled}, auto_merge={state.auto_merge_integration}, fail_fast={state.fail_fast}, cleanup={state.cleanup_worktrees})"),
             ("roles", "Reasignar roles individuales o añadir un agente extra"),
             ("verify", f"Comandos de verificación y timeout ({len(state.verify_cmds)} cmd, {state.verify_timeout_seconds}s)"),
             ("preview", "Ver vista previa completa de team.toml"),
@@ -863,11 +908,21 @@ def _advanced_menu(
             )
         elif pick == "flags":
             state.review_enabled = io.ask_bool("¿Activar revisión independiente (review_enabled)?", default=state.review_enabled)
+            if state.review_enabled:
+                rm_opts = [
+                    ("auto", "auto — 1 revisión final integrada si hay varios workers, o por tarea si es 1 (Recomendado)"),
+                    ("final", "final — siempre 1 sola revisión sobre el diff integrado completo"),
+                    ("per_task", "per_task — revisar cada tarea individualmente"),
+                    ("none", "none — omitir revisión"),
+                ]
+                rm_def = list(VALID_REVIEW_MODES).index(state.review_mode) + 1 if state.review_mode in VALID_REVIEW_MODES else 1
+                state.review_mode = io.ask_choice("Modo de revisión (review_mode)", rm_opts, default_index=rm_def)
+            state.scout_enabled = io.ask_bool("¿Permitir worker scout barato para que el líder no lea archivos grandes?", default=state.scout_enabled)
             state.auto_merge_integration = io.ask_bool("¿Fusionar automáticamente a la rama de integración?", default=state.auto_merge_integration)
             state.fail_fast = io.ask_bool("¿Detener nuevas tareas si una falla (fail_fast)?", default=state.fail_fast)
             state.cleanup_worktrees = io.ask_bool("¿Limpiar worktrees temporales al terminar?", default=state.cleanup_worktrees)
             if state.review_enabled and "reviewer" not in state.roles and state.agents:
-                state.roles["reviewer"] = state.roles.get("lead") or next(iter(state.agents))
+                state.roles["reviewer"] = state.roles.get("escalator") or state.roles.get("lead") or next(iter(state.agents))
         elif pick == "roles":
             if io.ask_bool("¿Añadir un agente adicional al catálogo antes de asignar roles?", default=False):
                 extra = _prompt_agent_quick(
@@ -927,7 +982,8 @@ def _print_compact_summary(io: WizardIO, state: WizardState) -> None:
     io.println(f"  Topología:    {state.preset}")
     io.println(
         f"  Políticas:    paralelo={state.max_parallel}, intentos={state.max_attempts}, "
-        f"escalar tras {state.escalate_after} fallos, review={'sí' if state.review_enabled else 'no'}"
+        f"escalar tras {state.escalate_after} fallos, review={'sí (' + state.review_mode + ')' if state.review_enabled else 'no'}, "
+        f"scout={'sí' if state.scout_enabled else 'no'}"
     )
     io.println(f"  Verificación: {', '.join(state.verify_cmds) if state.verify_cmds else '(sin comandos aún)'}")
     io.println("  Agentes:")

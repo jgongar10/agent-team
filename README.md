@@ -8,8 +8,12 @@ Combina lo mejor de *"Workflow as Code"* y el aislamiento real con **`git worktr
 
 ## Qué incluye
 
+- **Arquitectura de 3 niveles optimizada en tokens (sin perder calidad):**
+  - **Líder fijo (`lead`, modelo frontera):** recibe solo un árbol compacto agrupado por carpeta e historial recortado; si necesita leer archivos grandes delega primero en un **worker explorador barato (`scout`)** en solo lectura; nunca escribe código ni revisa diffs.
+  - **Workers dinámicos (`worker`, modelo barato):** el líder crea tantos workers especializados en paralelo (`max_parallel = 6` por defecto, con `worker_role` y `scope_files` disjuntos) como convenga en `git worktree` aislados, dándoles varios intentos con verificación objetiva (`escalate_after = 3`).
+  - **Revisor + Escalador fijo (`reviewer` + `escalator`, modelo intermedio):** revisa **una sola vez** el diff integrado final (`review_mode = "auto" | "final"`) tras compactar y filtrar lockfiles/minificados/ruido, usa re-revisión incremental sobre el diff mínimo tras ajustes, y rescata workers bloqueados sin gastar tokens del modelo frontera.
 - **3 topologías configurables (presets):**
-  1. **`lead-workers`**: un agente `lead` descompone el objetivo en un DAG de tareas -> trabajadores (`worker`) ejecutan subtareas independientes en paralelo en `git worktree` aislados -> verificación objetiva (`verify.commands`) -> escalado automático a `escalator` tras `N` fallos -> revisor independiente (`reviewer`) -> integración en rama `agent-team/<run-id>/integration`.
+  1. **`lead-workers`**: `lead` frontera (con `scout` barato opcional) descompone en DAG dinámico -> `worker` baratos en paralelo en `git worktree` aislados -> verificación objetiva (`verify.commands`) -> escalado automático a `escalator` intermedio -> 1 revisión final integrada (`reviewer`) -> rama `agent-team/<run-id>/integration`.
   2. **`pipeline`**: flujo secuencial determinista `spec -> implement -> verify -> review` con bucle acotado de corrección y escalado.
   3. **`tournament`** (*best-of-N*): ejecuta varios candidatos/modelos en paralelo sobre el mismo objetivo en worktrees separados, corre la verificación en cada uno y un juez (`judge`) con contexto limpio elige la rama ganadora.
 - **Agnóstico de proveedor (CLIs + APIs HTTP + Mock):**

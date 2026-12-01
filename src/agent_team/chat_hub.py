@@ -19,9 +19,12 @@ from agent_team.events import EventBus
 from agent_team.models import AgentSpec, RunState, TaskSpec, TeamConfig, utc_now_iso
 from agent_team.prompts import (
     OutputParseError,
+    build_scout_brief,
+    collect_compact_tree,
     collect_repo_snapshot,
     extract_json_object,
     load_role_prompt,
+    parse_plan_metadata,
     parse_task_plan,
 )
 from agent_team.scheduler import DAGError, validate_dag
@@ -92,6 +95,70 @@ def parse_team_mentions(
     return "lead", ([first] if first else [])
 
 
+def _format_compact_transcript(
+    messages: list[dict[str, Any]],
+    *,
+    max_messages: int = 6,
+    max_chars_per_msg: int = 320,
+    max_total_chars: int = 1_800,
+) -> str:
+    """Keep recent #equipo history ultra-compact to minimize Lead input tokens."""
+    filtered = [m for m in messages if m.get("sender_role") != "system"]
+    lines: list[str] = []
+    total = 0
+    for msg in reversed(filtered[-max_messages:]):
+        text = str(msg.get("content", "")).strip()
+        if not text:
+            continue
+        # Strip bulky fenced code blocks from old turns
+        text = re.sub(r"```[\s\S]*?```", "[código omitido]", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) > max_chars_per_msg:
+            text = text[: max_chars_per_msg - 1].rstrip() + "…"
+        entry = f"[{msg.get('sender_label', '?')} (@{msg.get('sender_id', '?')})]: {text}"
+        if total + len(entry) > max_total_chars and lines:
+            break
+        lines.append(entry)
+        total += len(entry)
+    lines.reverse()
+    return "\n".join(lines) or "(sin historial previo)"
+
+
+def _format_tok_num(value: int) -> str:
+    if value >= 1_000:
+        return f"{value / 1000:.1f}k"
+    return str(value)
+
+
+def _format_token_breakdown(token_usage: dict[str, dict[str, int]] | None) -> str:
+    """Render concise per-tier token totals for `#equipo` summaries."""
+    if not token_usage or not isinstance(token_usage, dict):
+        return ""
+    buckets: dict[str, int] = {}
+    for tier, stats in token_usage.items():
+        if not isinstance(stats, dict):
+            continue
+        total = int(stats.get("input", 0)) + int(stats.get("output", 0)) + int(stats.get("thinking", 0))
+        if total <= 0:
+            continue
+        label = {
+            "lead": "Lead",
+            "reviewer": "Revisor",
+            "escalator": "Escalador",
+            "worker": "Workers",
+            "scout": "Scout",
+        }.get(tier, tier)
+        buckets[label] = buckets.get(label, 0) + total
+    if not buckets:
+        return ""
+    order = ("Lead", "Revisor", "Escalador", "Scout", "Workers")
+    parts = [f"{k}: {_format_tok_num(buckets[k])}" for k in order if k in buckets]
+    for k, v in buckets.items():
+        if k not in order:
+            parts.append(f"{k}: {_format_tok_num(v)}")
+    return " · ".join(parts)
+
+
 class ChatHub:
     """Coordinates live agent statuses, 1-on-1 chats, `#equipo` chat, and orchestrated runs."""
 
@@ -140,31 +207,26 @@ class ChatHub:
             return self._agent_locks[agent_id]
 
     def _init_base_roster(self) -> None:
+        """Register only fixed team roles (Lead + fixed Reviewer); workers are dynamic per task."""
         branch = git_ops.run_git(
             self.repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False
         ).stdout.strip() or "HEAD"
 
-        primary_roles = ("lead", "worker", "reviewer", "escalator")
-        seen_escalator_same = False
-        for role in primary_roles:
-            spec_name = self.config.roles.get(role)
-            if not spec_name or spec_name not in self.config.agents:
-                continue
-            if role == "escalator" and spec_name == self.config.roles.get("lead"):
-                seen_escalator_same = True
-                continue
-            spec = self.config.agents[spec_name]
-            label_map = {
-                "lead": "Líder" + (" / Escalador" if seen_escalator_same else ""),
-                "worker": "Trabajador",
-                "reviewer": "Revisor",
-                "escalator": "Escalador",
-            }
-            self.agents[role] = LiveAgent(
-                agent_id=role,
-                label=label_map.get(role, role),
-                role=role,
-                spec_name=spec_name,
+        lead_spec_name = self.config.roles.get("lead")
+        reviewer_spec_name = self.config.roles.get("reviewer") if self.config.review_enabled else None
+        escalator_spec_name = self.config.roles.get("escalator")
+
+        # 1. Fixed Lead (frontier model)
+        if lead_spec_name and lead_spec_name in self.config.agents:
+            spec = self.config.agents[lead_spec_name]
+            lead_label = "Líder"
+            if escalator_spec_name == lead_spec_name and escalator_spec_name != reviewer_spec_name:
+                lead_label = "Líder / Escalador"
+            self.agents["lead"] = LiveAgent(
+                agent_id="lead",
+                label=lead_label,
+                role="lead",
+                spec_name=lead_spec_name,
                 adapter=spec.adapter,
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
@@ -172,8 +234,44 @@ class ChatHub:
                 worktree=str(self.repo_root),
             )
 
-        if "lead" in self.agents and self.config.roles.get("escalator") == self.config.roles.get("lead"):
-            self.agents["lead"].label = "Líder / Escalador"
+        # 2. Fixed Reviewer (1 single reviewer; shows "/ Escalador" if sharing the intermediate tier)
+        if reviewer_spec_name and reviewer_spec_name in self.config.agents:
+            spec = self.config.agents[reviewer_spec_name]
+            rev_label = (
+                "Revisor / Escalador"
+                if escalator_spec_name == reviewer_spec_name
+                else "Revisor"
+            )
+            self.agents["reviewer"] = LiveAgent(
+                agent_id="reviewer",
+                label=rev_label,
+                role="reviewer",
+                spec_name=reviewer_spec_name,
+                adapter=spec.adapter,
+                preset=spec.preset or spec.adapter,
+                model=spec.model or "(default CLI)",
+                branch=branch,
+                worktree=str(self.repo_root),
+            )
+
+        # 3. Dedicated Escalator only if configured as a distinct agent from Lead & Reviewer
+        if (
+            escalator_spec_name
+            and escalator_spec_name in self.config.agents
+            and escalator_spec_name not in (lead_spec_name, reviewer_spec_name)
+        ):
+            spec = self.config.agents[escalator_spec_name]
+            self.agents["escalator"] = LiveAgent(
+                agent_id="escalator",
+                label="Escalador",
+                role="escalator",
+                spec_name=escalator_spec_name,
+                adapter=spec.adapter,
+                preset=spec.preset or spec.adapter,
+                model=spec.model or "(default CLI)",
+                branch=branch,
+                worktree=str(self.repo_root),
+            )
 
         if not self.agents and self.config.agents:
             first_name, spec = next(iter(self.config.agents.items()))
@@ -365,83 +463,114 @@ class ChatHub:
 
     def _build_team_prompt(self, agent: LiveAgent, user_content: str, *, mode: str) -> str:
         roster_lines = [
-            f"- @{aid} ({ag.label}, rol={ag.role}, estado={ag.status}, modelo={ag.model})"
+            f"- @{aid} ({ag.label}, rol={ag.role}, estado={ag.status})"
             for aid, ag in self.agents.items()
         ]
-        recent = self.team_messages[-12:]
-        transcript = "\n".join(
-            f"[{m['sender_label']} (@{m['sender_id']})]: {m['content']}" for m in recent
-        )
         workdir = Path(agent.worktree) if agent.worktree else self.repo_root
-        snapshot = collect_repo_snapshot(workdir, scope_files=agent.scope_files[:6], max_total_bytes=10_000)
+        if agent.role in ("lead", "reviewer"):
+            transcript = _format_compact_transcript(self.team_messages, max_messages=6)
+            snapshot = collect_compact_tree(workdir)
+        else:
+            recent = self.team_messages[-10:]
+            transcript = "\n".join(
+                f"[{m['sender_label']} (@{m['sender_id']})]: {m['content']}" for m in recent
+            )
+            snapshot = collect_repo_snapshot(workdir, scope_files=agent.scope_files[:6], max_total_bytes=10_000)
 
         role_instruction = (
-            "Eres el líder coordinador del equipo en el canal grupal #equipo. "
-            "Responde al usuario de forma clara y práctica. Si consideras que un compañero concreto debe "
-            "actuar o opinar, menciónalo explícitamente con @<id> (por ejemplo @worker) al final de tu respuesta."
+            "Eres el líder coordinador en #equipo. Sé breve para ahorrar tokens; si procede delegar, menciona @<id>."
             if (mode == "lead" and agent.role == "lead")
-            else f"Eres @{agent.agent_id} ({agent.label}, rol={agent.role}) respondiendo en el canal grupal #equipo."
+            else f"Eres @{agent.agent_id} ({agent.label}, rol={agent.role}) respondiendo en #equipo."
         )
 
         return (
             f"{role_instruction}\n\n"
-            f"# Equipo activo en {self.repo_root.name}\n"
+            f"# Equipo en {self.repo_root.name}\n"
             + "\n".join(roster_lines)
-            + f"\n\n# Historial reciente de #equipo\n{transcript}\n\n"
-            f"# Mensaje actual a responder\n{user_content}\n\n"
+            + f"\n\n# Historial reciente\n{transcript}\n\n"
+            f"# Mensaje actual\n{user_content}\n\n"
             f"{snapshot}\n"
         )
 
-    def _build_team_router_prompt(self, agent: LiveAgent, user_content: str) -> str:
-        """Build a smart coordinator prompt deciding between chat reply vs parallel worktree DAG."""
+    def _build_team_router_prompt(
+        self,
+        agent: LiveAgent,
+        user_content: str,
+        *,
+        scout_brief: str = "",
+    ) -> str:
+        """Build a token-minimal Lead router prompt: chat vs cheap scout vs parallel dynamic workers."""
         lead_rules = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
-        roster_lines = [
-            f"- @{aid} ({ag.label}, rol={ag.role}, estado={ag.status}, modelo={ag.model})"
-            for aid, ag in self.agents.items()
-        ]
-        recent = self.team_messages[-12:]
-        transcript = "\n".join(
-            f"[{m['sender_label']} (@{m['sender_id']})]: {m['content']}" for m in recent
+        transcript = _format_compact_transcript(self.team_messages, max_messages=6)
+        compact_tree = collect_compact_tree(self.repo_root)
+        can_scout = (
+            self.config.scout_enabled
+            and not scout_brief.strip()
+            and "worker" in self.config.roles
         )
-        snapshot = collect_repo_snapshot(self.repo_root, max_total_bytes=12_000)
+        worker_spec_name = self.config.roles.get("worker", "")
+        worker_model = (
+            self.config.agents[worker_spec_name].model
+            if worker_spec_name in self.config.agents
+            else ""
+        )
+
+        scout_option = ""
+        if can_scout:
+            scout_option = (
+                '- `"mode": "scout"`: cuando necesites leer archivos del repo antes de planificar '
+                '(`"intent": "plan"`) o para responder una pregunta profunda sobre el código '
+                '(`"intent": "answer"`). Así un worker barato lee el código por ti y ahorras tus tokens.\n'
+            )
+
+        scout_schema = ""
+        if can_scout:
+            scout_schema = (
+                "Si necesitas que un scout barato inspeccione archivos primero:\n"
+                '```json\n{"mode": "scout", "intent": "plan", "reply": "Lanzo scout barato...", '
+                '"questions": ["¿Qué archivos/firmas tocar?"], "paths": ["src/"]}\n```\n'
+            )
+
+        scout_block = (
+            f"\n\n# Hallazgos del Scout (worker barato)\n{scout_brief.strip()}\n"
+            "Ya tienes el contexto necesario: devuelve directamente `mode: \"execute\"` (o `chat` si no hay cambios)."
+            if scout_brief.strip()
+            else ""
+        )
 
         return (
             f"{lead_rules}\n\n"
-            "# Modo Coordinador Automático en #equipo\n"
-            "El usuario escribe en el canal principal `#equipo`. Decide automáticamente:\n"
-            "- Usa `\"mode\": \"chat\"` SOLO si el usuario saluda, hace una pregunta informativa, "
-            "pide una explicación o conversa sin pedir cambios en archivos del proyecto.\n"
-            "- Usa `\"mode\": \"execute\"` SIEMPRE que el usuario pida crear, modificar, arreglar, "
-            "mejorar, eliminar, refactorizar o implementar algo en el repositorio. "
-            "En ese caso descompón el trabajo en tareas independientes para ejecutarlas "
-            "automáticamente en paralelo con `git worktree` aislados.\n\n"
-            f"# Equipo activo en {self.repo_root.name}\n"
-            + "\n".join(roster_lines)
-            + f"\n\n# Historial reciente de #equipo\n{transcript}\n\n"
+            f"# Coordinador en #equipo ({self.repo_root.name})\n"
+            f"Pool dinámico de workers baratos: `{worker_model or worker_spec_name or 'worker'}` "
+            f"(hasta {self.config.max_parallel} en paralelo — crea los workers que sean óptimos).\n"
+            "IMPORTANTE: NO abras ni leas archivos grandes tú mismo; decide directamente con el árbol compacto:\n"
+            '- `"mode": "chat"`: saludos o preguntas breves que no requieren leer código ni editar archivos.\n'
+            f"{scout_option}"
+            '- `"mode": "execute"`: cualquier petición de crear/modificar/arreglar/refactorizar código. '
+            "Crea tantos workers dinámicos independientes como convenga (con `worker_role` y `scope_files` disjuntos) "
+            'y elige `review_mode`: `"none"` (trivial/docs), `"final"` (defecto, 1 revisión final), o `"per_task"` (crítico).\n\n'
+            f"# Historial reciente\n{transcript}\n\n"
             f"# Mensaje actual del usuario\n{user_content}\n\n"
-            f"{snapshot}\n\n"
-            "# Formato de salida obligatorio (devuelve SOLO un objeto JSON válido)\n"
-            "Si es solo conversación/pregunta:\n"
-            "```json\n"
-            "{\n"
-            '  "mode": "chat",\n'
-            '  "reply": "Tu respuesta clara y directa en español (puedes mencionar @agente si procede)"\n'
-            "}\n"
-            "```\n"
-            "Si requiere cambios de código en el repositorio:\n"
+            f"{compact_tree}{scout_block}\n\n"
+            "# Salida (SOLO JSON válido)\n"
+            'Chat:\n```json\n{"mode": "chat", "reply": "Respuesta breve en español"}\n```\n'
+            f"{scout_schema}"
+            "Ejecución en worktrees:\n"
             "```json\n"
             "{\n"
             '  "mode": "execute",\n'
-            '  "reply": "Resumen breve en español de cómo el equipo va a implementar esto en worktrees",\n'
-            '  "plan_summary": "Short architectural summary",\n'
+            '  "review_mode": "final",\n'
+            '  "reply": "Resumen breve en español",\n'
+            '  "plan_summary": "1-sentence plan",\n'
             '  "tasks": [\n'
             "    {\n"
-            '      "id": "slug-task-id",\n'
-            '      "title": "Short imperative task title",\n'
-            '      "description": "Concrete self-contained implementation instructions",\n'
+            '      "id": "slug-id",\n'
+            '      "worker_role": "backend",\n'
+            '      "title": "Imperative title",\n'
+            '      "description": "Self-contained instructions & contracts",\n'
             '      "depends_on": [],\n'
             '      "scope_files": ["path/to/file"],\n'
-            '      "acceptance_criteria": ["Observable requirement"],\n'
+            '      "acceptance_criteria": ["Observable check"],\n'
             '      "verify_cmds": []\n'
             "    }\n"
             "  ]\n"
@@ -651,17 +780,116 @@ class ChatHub:
             _work()
         return user_msg
 
+    def _run_scout_worker(
+        self,
+        user_content: str,
+        *,
+        questions: list[str],
+        paths: list[str],
+        answer_directly: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        """Run a cheap read-only Scout worker so the frontier Lead never reads bulky files."""
+        worker_spec_name = self.config.roles.get("worker") or next(iter(self.config.agents))
+        spec = self.config.agents[worker_spec_name]
+        adapter = create_adapter(spec)
+        scout_aid = "task:scout"
+        turn_id = uuid.uuid4().hex[:10]
+
+        self.register_or_update_agent(
+            scout_aid,
+            label="scout · explorador",
+            role="task",
+            spec_name=worker_spec_name,
+            worktree=str(self.repo_root),
+            scope_files=paths[:10],
+            status="working",
+            status_detail="Explorando código (worker barato)...",
+        )
+
+        role_prompt = load_role_prompt("scout", self.repo_root, self.config.roles_dir)
+        compact_tree = collect_compact_tree(self.repo_root)
+        prompt = build_scout_brief(
+            role_prompt=role_prompt,
+            goal=user_content,
+            questions=questions,
+            paths=paths,
+            repo_tree=compact_tree,
+            answer_directly=answer_directly,
+        )
+        prompt_dir = self.repo_root / ".agent-team" / "chat-prompts"
+        prompt_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = prompt_dir / f"scout-{turn_id}.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+
+        stream_tools: list[dict[str, Any]] = []
+        stream_reasoning: list[str] = []
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            etype = ev.get("type")
+            if etype == "reasoning_delta" and ev.get("delta"):
+                delta = str(ev["delta"])
+                stream_reasoning.append(delta)
+                self.bus.emit("agent_reasoning", {"agent_id": scout_aid, "turn_id": turn_id, "delta": delta})
+            elif etype == "tool" and isinstance(ev.get("tool"), dict):
+                entry = {**ev["tool"], "timestamp": utc_now_iso()}
+                stream_tools.append(entry)
+                self.set_agent_status(scout_aid, "running_tool", f"Leyendo: {entry.get('name', 'tool')}")
+                self.bus.emit("agent_tool", {"agent_id": scout_aid, "turn_id": turn_id, **entry})
+            elif etype == "usage" and isinstance(ev.get("usage"), dict):
+                ag = self.agents.get(scout_aid)
+                if ag:
+                    with self._lock:
+                        ag.usage = dict(ev["usage"])
+                    self.set_agent_status(scout_aid, ag.status, ag.status_detail)
+
+        resp = adapter.invoke(
+            AgentRequest(
+                role="scout",
+                prompt=prompt,
+                prompt_file=prompt_file,
+                workdir=self.repo_root,
+                task_id="scout",
+                attempt=1,
+                allow_file_edits=False,
+                on_event=_on_event,
+            )
+        )
+        final_reasoning = resp.reasoning or "".join(stream_reasoning)
+        final_tools = resp.tools or stream_tools
+        if resp.ok:
+            summary = resp.output.strip() or "(Scout sin hallazgos)"
+            self.set_agent_status(scout_aid, "completed", "Exploración completada")
+            self._append_message(
+                channel="team",
+                sender_id=scout_aid,
+                sender_label="scout · explorador",
+                sender_role="task",
+                content=summary if answer_directly else f"Resumen de exploración listo ({len(summary)} chars):\n\n{summary[:800]}",
+                reasoning=final_reasoning,
+                tools=final_tools,
+                usage=resp.usage,
+            )
+            return summary[:2_400], dict(resp.usage or {})
+
+        self.set_agent_status(scout_aid, "failed", resp.summary or "Error en scout")
+        return "", dict(resp.usage or {})
+
     def _run_team_router_turn(
         self,
         lead_id: str,
         user_content: str,
         *,
         allow_delegation: bool,
+        scout_brief: str = "",
+        prior_lead_usage: dict[str, Any] | None = None,
     ) -> None:
-        """Let the lead decide seamlessly between chat reply vs automatic parallel worktree run."""
+        """Let the Lead decide seamlessly between chat, cheap scout offload, or parallel dynamic workers."""
         lock = self._lock_for_agent(lead_id)
         plan_to_execute: tuple[str, list[TaskSpec]] | None = None
+        review_mode_choice: str | None = None
+        scout_request: dict[str, Any] | None = None
         chat_reply_msg: dict[str, Any] | None = None
+        combined_lead_usage: dict[str, Any] = dict(prior_lead_usage or {})
 
         with lock:
             agent = self.agents.get(lead_id)
@@ -670,7 +898,7 @@ class ChatHub:
             spec = self._resolve_spec(agent)
             adapter = create_adapter(spec)
             turn_id = uuid.uuid4().hex[:10]
-            prompt = self._build_team_router_prompt(agent, user_content)
+            prompt = self._build_team_router_prompt(agent, user_content, scout_brief=scout_brief)
 
             prompt_dir = self.repo_root / ".agent-team" / "chat-prompts"
             prompt_dir.mkdir(parents=True, exist_ok=True)
@@ -720,6 +948,9 @@ class ChatHub:
             if resp.usage:
                 with self._lock:
                     agent.usage = dict(resp.usage)
+                for key in ("input_tokens", "output_tokens", "thinking_tokens", "prompt_tokens", "completion_tokens"):
+                    if key in resp.usage:
+                        combined_lead_usage[key] = int(combined_lead_usage.get(key, 0)) + int(resp.usage[key])
             if final_reasoning:
                 with self._lock:
                     agent.reasoning_log.append(
@@ -748,13 +979,44 @@ class ChatHub:
             except OutputParseError:
                 parsed = None
 
-            if isinstance(parsed, dict) and str(parsed.get("mode", "")).lower() == "execute":
+            decision_mode = str(parsed.get("mode", "")).lower() if isinstance(parsed, dict) else ""
+
+            if (
+                decision_mode == "scout"
+                and self.config.scout_enabled
+                and not scout_brief.strip()
+                and "worker" in self.config.roles
+                and isinstance(parsed, dict)
+            ):
+                scout_request = {
+                    "intent": str(parsed.get("intent", "plan")).strip().lower(),
+                    "questions": [str(q) for q in parsed.get("questions", []) if str(q).strip()],
+                    "paths": [str(p) for p in parsed.get("paths", []) if str(p).strip()],
+                }
+                intro = str(parsed.get("reply") or "Lanzo un scout barato para inspeccionar el código.").strip()
+                self._append_message(
+                    channel="team",
+                    sender_id=lead_id,
+                    sender_label=agent.label,
+                    sender_role=agent.role,
+                    content=intro,
+                    reasoning=final_reasoning,
+                    tools=final_tools,
+                    usage=agent.usage,
+                )
+            elif decision_mode == "execute" and isinstance(parsed, dict):
                 try:
-                    plan_summary, tasks = parse_task_plan(json.dumps(parsed, ensure_ascii=False))
+                    raw_json = json.dumps(parsed, ensure_ascii=False)
+                    plan_summary, tasks = parse_task_plan(raw_json)
+                    plan_meta = parse_plan_metadata(raw_json)
+                    review_mode_choice = plan_meta.get("review_mode")
                     validate_dag(tasks)
                     plan_to_execute = (plan_summary, tasks)
-                    intro = str(parsed.get("reply") or plan_summary or "Lanzando tareas en worktrees paralelos.").strip()
-                    task_lines = "\n".join(f"- `{t.id}`: {t.title}" for t in tasks)
+                    intro = str(parsed.get("reply") or plan_summary or "Lanzando workers en worktrees paralelos.").strip()
+                    task_lines = "\n".join(
+                        f"- `{t.id}`" + (f" ({t.worker_role})" if t.worker_role else "") + f": {t.title}"
+                        for t in tasks
+                    )
                     self._append_message(
                         channel="team",
                         sender_id=lead_id,
@@ -768,7 +1030,7 @@ class ChatHub:
                 except (OutputParseError, DAGError):
                     plan_to_execute = None
 
-            if plan_to_execute is None:
+            if plan_to_execute is None and scout_request is None:
                 if isinstance(parsed, dict) and parsed.get("reply"):
                     reply_text = str(parsed["reply"]).strip()
                 else:
@@ -784,7 +1046,25 @@ class ChatHub:
                     usage=agent.usage,
                 )
 
-        # Outside the lead lock: launch parallel worktree execution or 1-hop delegation
+        # Outside the lead lock: run cheap scout offload, parallel worktree execution, or 1-hop delegation
+        if scout_request is not None:
+            answer_directly = scout_request["intent"] == "answer"
+            findings, _scout_usage = self._run_scout_worker(
+                user_content,
+                questions=scout_request["questions"],
+                paths=scout_request["paths"],
+                answer_directly=answer_directly,
+            )
+            if not answer_directly and findings:
+                self._run_team_router_turn(
+                    lead_id,
+                    user_content,
+                    allow_delegation=allow_delegation,
+                    scout_brief=findings,
+                    prior_lead_usage=combined_lead_usage,
+                )
+            return
+
         if plan_to_execute is not None:
             try:
                 self.start_run(
@@ -793,6 +1073,8 @@ class ChatHub:
                     dry_run=self.dry_run,
                     async_exec=False,
                     preplanned_tasks=plan_to_execute,
+                    review_mode_override=review_mode_choice,
+                    lead_usage=combined_lead_usage or None,
                 )
             except Exception as exc:
                 self._append_message(
@@ -843,6 +1125,17 @@ class ChatHub:
             raise ValueError("El mensaje no puede estar vacío.")
 
         lead_id = "lead" if "lead" in self.agents else next(iter(self.agents), "")
+        raw_mentions = [m.lower() for m in MENTION_RE.findall(content)]
+        if "worker" in raw_mentions and "worker" not in self.agents and "worker" in self.config.roles:
+            self.register_or_update_agent(
+                "task:worker",
+                label="worker · ad-hoc",
+                role="task",
+                spec_name=self.config.roles["worker"],
+                worktree=str(self.repo_root),
+                status="idle",
+                status_detail="Worker dinámico",
+            )
         mode, targets = parse_team_mentions(content, self.agents, lead_id)
 
         user_msg = self._append_message(
@@ -939,9 +1232,17 @@ class ChatHub:
         if event_type == "task_registered":
             tid = str(payload["task_id"])
             aid = f"task:{tid}"
+            wrole = str(payload.get("worker_role", "")).strip()
+            existing = self.agents.get(aid)
+            if wrole:
+                label = f"{wrole} · {tid}"
+            elif existing and existing.label and not existing.label.startswith("Tarea:"):
+                label = existing.label
+            else:
+                label = f"worker · {tid}"
             self.register_or_update_agent(
                 aid,
-                label=f"Tarea: {tid}",
+                label=label,
                 role="task",
                 spec_name=payload.get("spec_name"),
                 branch=str(payload.get("branch", "")),
@@ -1029,15 +1330,17 @@ class ChatHub:
             except FileNotFoundError:
                 pass
             status_val = str(payload.get("status", ""))
+            tok_summary = _format_token_breakdown(payload.get("token_usage"))
+            tok_suffix = f"\nTokens — {tok_summary}" if tok_summary else ""
             if status_val == "completed":
                 note = (
                     f"Cambios listos en `{payload.get('integration_branch', '-')}` — "
-                    "puedes revisar el diff, aplicar (merge) o crear PR desde la barra superior."
+                    f"puedes revisar el diff, aplicar (merge) o crear PR desde la barra superior.{tok_suffix}"
                 )
             else:
                 note = (
                     f"El trabajo en worktrees terminó con estado **`{status_val}`** "
-                    f"(`{payload.get('integration_branch', '-')}`)."
+                    f"(`{payload.get('integration_branch', '-')}`).{tok_suffix}"
                 )
             self._append_message(
                 channel="team",
@@ -1056,6 +1359,8 @@ class ChatHub:
         dry_run: bool = False,
         async_exec: bool = True,
         preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
+        review_mode_override: str | None = None,
+        lead_usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Launch a full orchestrated run wired into the live EventBus and UI."""
         goal = goal.strip()
@@ -1082,6 +1387,8 @@ class ChatHub:
                     goal,
                     preset_override=preset,
                     preplanned_tasks=preplanned_tasks,
+                    review_mode_override=review_mode_override,
+                    lead_usage=lead_usage,
                 )
                 with self._lock:
                     self.active_run_id = state.run_id
@@ -1124,9 +1431,11 @@ class ChatHub:
             for tid, ts in state.tasks.items():
                 aid = f"task:{tid}"
                 last_agent = ts.attempts[-1].agent_name if ts.attempts else self.config.roles.get("worker")
+                wrole = ts.spec.worker_role.strip()
+                label = f"{wrole} · {tid}" if wrole else f"worker · {tid}"
                 self.register_or_update_agent(
                     aid,
-                    label=f"Tarea: {tid}",
+                    label=label,
                     role="task",
                     spec_name=last_agent,
                     branch=ts.branch,

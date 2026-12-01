@@ -11,6 +11,7 @@ from typing import Any
 from agent_team.models import AgentSpec, TeamConfig
 
 VALID_PRESETS = ("lead-workers", "pipeline", "tournament")
+VALID_REVIEW_MODES = ("auto", "final", "per_task", "none")
 VALID_ADAPTERS = ("cli", "http", "mock")
 VALID_INPUT_MODES = ("stdin", "arg", "file")
 
@@ -271,9 +272,15 @@ def load_config(config_path: Path) -> TeamConfig:
     else:
         verify_cmds = [str(cmd) for cmd in raw_verify_cmds]
 
-    max_parallel = int(team_sec.get("max_parallel", 3))
-    max_attempts = int(team_sec.get("max_attempts", 4))
-    escalate_after = int(team_sec.get("escalate_after", 2))
+    max_parallel = int(team_sec.get("max_parallel", 6))
+    max_attempts = int(team_sec.get("max_attempts", 5))
+    escalate_after = int(team_sec.get("escalate_after", 3))
+    review_mode = str(team_sec.get("review_mode", "auto")).strip().lower()
+    if review_mode not in VALID_REVIEW_MODES:
+        raise ConfigError(
+            f"Invalid team.review_mode '{review_mode}' in {config_path}. "
+            f"Valid modes: {', '.join(VALID_REVIEW_MODES)}."
+        )
     if max_parallel < 1:
         raise ConfigError("team.max_parallel must be >= 1.")
     if max_attempts < 1:
@@ -293,6 +300,8 @@ def load_config(config_path: Path) -> TeamConfig:
         max_attempts=max_attempts,
         escalate_after=escalate_after,
         review_enabled=bool(team_sec.get("review_enabled", True)),
+        review_mode=review_mode,
+        scout_enabled=bool(team_sec.get("scout_enabled", True)),
         auto_merge_integration=bool(team_sec.get("auto_merge_integration", True)),
         cleanup_worktrees=bool(team_sec.get("cleanup_worktrees", False)),
         fail_fast=bool(team_sec.get("fail_fast", False)),

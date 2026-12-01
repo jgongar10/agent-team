@@ -12,6 +12,209 @@ from agent_team.models import ReviewResult, TaskSpec
 
 FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
+_EXCLUDED_DIRS = {
+    ".git",
+    ".agent-team",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    "target",
+    "coverage",
+}
+
+_NOISE_FILENAMES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "uv.lock",
+    "poetry.lock",
+    "cargo.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "bun.lockb",
+    "bun.lock",
+}
+
+_NOISE_SUFFIXES = (
+    ".lock",
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".snap",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+)
+
+
+def _is_noise_file(rel_path: str) -> bool:
+    low = rel_path.lower()
+    name = low.rsplit("/", 1)[-1]
+    if name in _NOISE_FILENAMES:
+        return True
+    return low.endswith(_NOISE_SUFFIXES)
+
+
+def collect_compact_tree(
+    workdir: Path,
+    *,
+    max_files: int = 90,
+    max_dirs: int = 30,
+    max_per_dir: int = 10,
+) -> str:
+    """Build a token-efficient directory-grouped file tree for the Lead architect."""
+    by_dir: dict[str, list[str]] = {}
+    total_seen = 0
+    truncated_total = False
+
+    for path in sorted(workdir.rglob("*")):
+        rel = path.relative_to(workdir)
+        if any(part in _EXCLUDED_DIRS for part in rel.parts):
+            continue
+        if not path.is_file():
+            continue
+        rel_posix = rel.as_posix()
+        if _is_noise_file(rel_posix):
+            continue
+        total_seen += 1
+        if total_seen > max_files:
+            truncated_total = True
+            break
+        parent = rel.parent.as_posix()
+        key = "." if parent == "." else parent
+        by_dir.setdefault(key, []).append(rel.name)
+
+    if not by_dir:
+        return "## Repo Tree\n(empty repository)"
+
+    lines = ["## Repo Tree (compact)"]
+    shown_dirs = 0
+    for directory, names in by_dir.items():
+        shown_dirs += 1
+        if shown_dirs > max_dirs:
+            lines.append(f"... (+{len(by_dir) - max_dirs} more dirs)")
+            break
+        prefix = "./" if directory == "." else f"{directory}/"
+        if len(names) <= max_per_dir:
+            lines.append(f"{prefix}: {', '.join(names)}")
+        else:
+            head = ", ".join(names[:max_per_dir])
+            lines.append(f"{prefix}: {head} (+{len(names) - max_per_dir} more)")
+    if truncated_total:
+        lines.append("... (tree capped for token efficiency; use scout for deeper inspection)")
+    return "\n".join(lines)
+
+
+def compact_diff_for_review(diff_text: str, *, max_chars: int = 14_000) -> str:
+    """Filter lockfiles/minified noise and fairly budget per-file code hunks for review."""
+    raw = (diff_text or "").strip()
+    if not raw:
+        return "(empty diff)"
+
+    sections: list[tuple[str, list[str], int, int, bool]] = []
+    cur_path = ""
+    cur_lines: list[str] = []
+    adds = 0
+    dels = 0
+
+    def _flush() -> None:
+        nonlocal cur_path, cur_lines, adds, dels
+        if not cur_path and not cur_lines:
+            return
+        path = cur_path or "(diff)"
+        sections.append((path, cur_lines, adds, dels, _is_noise_file(path)))
+        cur_path = ""
+        cur_lines = []
+        adds = 0
+        dels = 0
+
+    for line in raw.splitlines():
+        if line.startswith("diff --git "):
+            _flush()
+            parts = line.split()
+            if len(parts) >= 4:
+                cur_path = parts[3].removeprefix("b/")
+            else:
+                cur_path = line
+            continue
+        if line.startswith(("index ", "old mode ", "new mode ", "--- a/", "+++ b/", "--- /dev/null", "+++ /dev/null")):
+            if line.startswith("+++ b/") and not cur_path:
+                cur_path = line.removeprefix("+++ b/")
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            adds += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            dels += 1
+        cur_lines.append(line)
+    _flush()
+
+    if not sections:
+        return raw[:max_chars] + ("\n... [diff truncated]" if len(raw) > max_chars else "")
+
+    stat_lines = ["### Changed Files"]
+    code_sections: list[tuple[str, list[str], int, int]] = []
+    for path, body_lines, a_cnt, d_cnt, is_noise in sections:
+        if is_noise:
+            stat_lines.append(f"- {path} (+{a_cnt}/-{d_cnt}) [hunks omitted: generated/lockfile]")
+        else:
+            stat_lines.append(f"- {path} (+{a_cnt}/-{d_cnt})")
+            code_sections.append((path, body_lines, a_cnt, d_cnt))
+
+    header_block = "\n".join(stat_lines)
+    if not code_sections:
+        return header_block
+
+    remaining = max(2_000, max_chars - len(header_block) - 120)
+    per_file_floor = max(900, remaining // len(code_sections))
+
+    rendered_blocks: list[str] = [header_block, ""]
+    used = 0
+    for idx, (path, body_lines, _a, _d) in enumerate(code_sections):
+        files_left = len(code_sections) - idx
+        fair_budget = max(per_file_floor, (remaining - used) // max(1, files_left))
+        block_body = "\n".join(body_lines)
+        if len(block_body) > fair_budget:
+            # Prefer keeping hunk headers and +/- lines when a single file exceeds its budget
+            compact_lines = [
+                ln for ln in body_lines
+                if ln.startswith(("@@", "+", "-", "Binary "))
+            ]
+            candidate = "\n".join(compact_lines)
+            if len(candidate) <= fair_budget and candidate:
+                block_body = candidate + "\n# [unchanged context trimmed]"
+            else:
+                block_body = block_body[:fair_budget] + "\n... [file diff truncated]"
+        chunk = f"=== {path} ===\n{block_body}"
+        rendered_blocks.append(chunk)
+        used += len(chunk)
+        if used >= remaining and idx + 1 < len(code_sections):
+            omitted = len(code_sections) - idx - 1
+            rendered_blocks.append(f"... [{omitted} more file(s) truncated; see stat above]")
+            break
+
+    return "\n".join(rendered_blocks)
+
 
 class OutputParseError(ValueError):
     """Raised when an agent response does not contain valid expected JSON."""
@@ -82,30 +285,65 @@ def collect_repo_snapshot(
     return "\n".join(lines)
 
 
-def build_lead_brief(role_prompt: str, goal: str, repo_snapshot: str) -> str:
-    """Build the isolated brief for the Lead planner."""
+def build_lead_brief(
+    role_prompt: str,
+    goal: str,
+    repo_snapshot: str,
+    *,
+    scout_brief: str = "",
+) -> str:
+    """Build a token-efficient isolated brief for the Lead planner."""
+    scout_section = f"\n\n# Scout Findings (from cheap explorer)\n{scout_brief.strip()}" if scout_brief.strip() else ""
     return (
         f"{role_prompt}\n\n"
         f"# Objective\n{goal}\n\n"
-        f"{repo_snapshot}\n\n"
-        "# Required Output Format\n"
-        "Return ONLY a JSON object with this exact schema:\n"
+        f"{repo_snapshot}{scout_section}\n\n"
+        "# Output JSON (ONLY valid JSON)\n"
         "```json\n"
         "{\n"
-        '  "plan_summary": "short architectural summary",\n'
+        '  "plan_summary": "1-sentence plan",\n'
+        '  "review_mode": "final",\n'
         '  "tasks": [\n'
         "    {\n"
-        '      "id": "slug-task-id",\n'
-        '      "title": "Short imperative task title",\n'
-        '      "description": "Concrete implementation instructions with full context",\n'
+        '      "id": "slug-id",\n'
+        '      "worker_role": "backend",\n'
+        '      "title": "Imperative title",\n'
+        '      "description": "Self-contained instructions, contracts & edge cases",\n'
         '      "depends_on": [],\n'
         '      "scope_files": ["path/to/file.py"],\n'
-        '      "acceptance_criteria": ["Observable requirement 1"],\n'
+        '      "acceptance_criteria": ["Observable check"],\n'
         '      "verify_cmds": []\n'
         "    }\n"
         "  ]\n"
         "}\n"
         "```\n"
+    )
+
+
+def build_scout_brief(
+    role_prompt: str,
+    goal: str,
+    questions: list[str],
+    paths: list[str],
+    repo_tree: str,
+    *,
+    answer_directly: bool = False,
+) -> str:
+    """Build a read-only exploration brief for a cheap Scout worker."""
+    q_lines = "\n".join(f"- {q}" for q in questions) if questions else f"- Inspect relevant files for: {goal}"
+    p_lines = "\n".join(f"- {p}" for p in paths) if paths else "- (auto-discover from tree)"
+    mode_note = (
+        "Answer the user's question directly in clear Spanish with exact file paths/symbols."
+        if answer_directly
+        else "Return a dense factual briefing (<= 2,200 chars) so the Team Lead can plan tasks without opening raw files."
+    )
+    return (
+        f"{role_prompt}\n\n"
+        f"# User Request\n{goal}\n\n"
+        f"# Focus Questions\n{q_lines}\n\n"
+        f"# Suggested Paths\n{p_lines}\n\n"
+        f"{repo_tree}\n\n"
+        f"# Deliverable\n{mode_note}\n"
     )
 
 
@@ -207,33 +445,70 @@ def build_reviewer_brief(
     diff_text: str,
     verify_summary: str,
 ) -> str:
-    """Build a fresh-context brief for the independent Reviewer."""
-    clipped_diff = diff_text[:24_000]
-    if len(diff_text) > 24_000:
-        clipped_diff += "\n... [diff truncated]"
+    """Build a token-efficient fresh-context brief for the independent Reviewer."""
+    compact_diff = compact_diff_for_review(diff_text, max_chars=14_000)
 
     criteria = (
         "\n".join(f"- {c}" for c in task.acceptance_criteria)
         if task.acceptance_criteria
-        else "- Matches task description cleanly without regressions"
+        else "- Matches task contract cleanly without regressions"
     )
     return (
         f"{role_prompt}\n\n"
-        f"# Overall Goal\n{goal}\n\n"
-        f"# Task Contract: {task.id} — {task.title}\n{task.description}\n\n"
-        f"# Acceptance Criteria\n{criteria}\n\n"
-        f"# Verification Result\n{verify_summary}\n\n"
-        f"# Diff to Review\n```diff\n{clipped_diff or '(empty diff)'}\n```\n\n"
-        "# Required Output Format\n"
-        "Return ONLY a JSON object with this exact schema:\n"
-        "```json\n"
-        "{\n"
-        '  "approved": true,\n'
-        '  "summary": "Concise review verdict",\n'
-        '  "issues": ["Blocking issue if approved is false"],\n'
-        '  "suggestions": ["Optional non-blocking improvement"]\n'
-        "}\n"
-        "```\n"
+        f"# Goal\n{goal}\n\n"
+        f"# Task: {task.id} — {task.title}\n{task.description[:1200]}\n\n"
+        f"# Criteria\n{criteria}\n\n"
+        f"# Verification\n{verify_summary}\n\n"
+        f"# Diff\n```diff\n{compact_diff}\n```\n\n"
+        "# Output JSON (ONLY valid JSON)\n"
+        '```json\n{"approved": true, "summary": "1-sentence verdict", "issues": [], "suggestions": []}\n```\n'
+    )
+
+
+def build_final_reviewer_brief(
+    role_prompt: str,
+    goal: str,
+    tasks: list[TaskSpec],
+    diff_text: str,
+    verify_summary: str,
+) -> str:
+    """Build a single integrated review brief covering all parallel worker tasks at once."""
+    compact_diff = compact_diff_for_review(diff_text, max_chars=16_000)
+    contract_lines: list[str] = []
+    for t in tasks:
+        crit = "; ".join(t.acceptance_criteria[:3]) if t.acceptance_criteria else t.title
+        contract_lines.append(f"- `{t.id}` ({t.worker_role or 'worker'}): {t.title} — {crit[:180]}")
+    contracts = "\n".join(contract_lines) or "- Match goal cleanly"
+
+    return (
+        f"{role_prompt}\n\n"
+        f"# Goal\n{goal}\n\n"
+        f"# Completed Task Contracts\n{contracts}\n\n"
+        f"# Verification\n{verify_summary}\n\n"
+        f"# Integrated Diff\n```diff\n{compact_diff}\n```\n\n"
+        "# Output JSON (ONLY valid JSON)\n"
+        '```json\n{"approved": true, "summary": "1-sentence verdict", "issues": [], "affected_tasks": []}\n```\n'
+    )
+
+
+def build_incremental_reviewer_brief(
+    role_prompt: str,
+    goal: str,
+    previous_issues: list[str],
+    fixup_diff: str,
+    verify_summary: str,
+) -> str:
+    """Build a tiny incremental re-review brief checking only whether prior issues were fixed."""
+    compact_diff = compact_diff_for_review(fixup_diff, max_chars=10_000)
+    issues_txt = "\n".join(f"- {iss}" for iss in previous_issues) or "- (none listed)"
+    return (
+        f"{role_prompt}\n\n"
+        f"# Goal\n{goal}\n\n"
+        f"# Prior Blocking Issues to Verify Fixed\n{issues_txt}\n\n"
+        f"# Verification\n{verify_summary}\n\n"
+        f"# Incremental Fixup Diff\n```diff\n{compact_diff}\n```\n\n"
+        "# Output JSON (ONLY valid JSON)\n"
+        '```json\n{"approved": true, "summary": "1-sentence verdict", "issues": [], "affected_tasks": []}\n```\n'
     )
 
 
@@ -319,8 +594,19 @@ def parse_review_result(raw_text: str) -> ReviewResult:
         summary=str(payload.get("summary", "")),
         issues=[str(i) for i in payload.get("issues", [])],
         suggestions=[str(s) for s in payload.get("suggestions", [])],
+        affected_tasks=[str(t) for t in payload.get("affected_tasks", [])],
         raw_output=raw_text,
     )
+
+
+def parse_plan_metadata(raw_text: str) -> dict[str, Any]:
+    """Extract optional plan-level directives such as `review_mode` from Lead JSON."""
+    payload = extract_json_object(raw_text)
+    meta: dict[str, Any] = {}
+    rm = str(payload.get("review_mode", "")).strip().lower()
+    if rm in ("auto", "final", "per_task", "none"):
+        meta["review_mode"] = rm
+    return meta
 
 
 def parse_task_plan(raw_text: str) -> tuple[str, list[TaskSpec]]:

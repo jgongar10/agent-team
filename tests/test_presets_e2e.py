@@ -12,6 +12,7 @@ from agent_team import git_ops
 from agent_team.config import build_mock_config
 from agent_team.models import AgentSpec, TeamConfig
 from agent_team.presets import Orchestrator
+from agent_team.prompts import collect_compact_tree, compact_diff_for_review
 
 
 def _init_temp_git_repo(root: Path) -> Path:
@@ -298,6 +299,88 @@ class PresetsE2ETests(unittest.TestCase):
             merged_content = (Path(state.integration_worktree) / "shared.txt").read_text(encoding="utf-8")
             self.assertIn("task one", merged_content)
             self.assertIn("task two", merged_content)
+
+    def test_token_optimization_single_final_review_and_fixup_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_temp_git_repo(Path(tmp))
+            cfg = TeamConfig(
+                preset="lead-workers",
+                max_parallel=4,
+                max_attempts=3,
+                escalate_after=2,
+                review_enabled=True,
+                review_mode="auto",
+                roles={
+                    "lead": "lead_m",
+                    "worker": "worker_m",
+                    "escalator": "mid_esc",
+                    "reviewer": "mid_rev",
+                },
+                agents={
+                    "lead_m": AgentSpec(name="lead_m", adapter="mock"),
+                    "worker_m": AgentSpec(name="worker_m", adapter="mock"),
+                    "mid_esc": AgentSpec(name="mid_esc", adapter="mock"),
+                    # Reject round 1 final review -> triggers cheap worker fixup -> incremental round 2 approves!
+                    "mid_rev": AgentSpec(
+                        name="mid_rev",
+                        adapter="mock",
+                        mock_script={"reject_final_attempts": [1]},
+                    ),
+                },
+            )
+            orch = Orchestrator(repo_root=repo, config=cfg, log=lambda _: None)
+            state = orch.run("Build 3 parallel modules with single final review")
+
+            self.assertEqual(state.status, "completed")
+            # Auto review mode resolves to single integrated final review for multi-task runs
+            self.assertEqual(state.review_mode, "final")
+            self.assertIsNotNone(state.final_review)
+            self.assertTrue(state.final_review["approved"])
+            self.assertEqual(state.final_review["round"], 2)
+            # Frontier Lead was ONLY invoked once (never called again during fixup!)
+            self.assertEqual(state.token_usage["lead"]["calls"], 1)
+            # Reviewer was called twice (round 1 full + round 2 incremental), NOT per-task (which would be 3+)
+            self.assertEqual(state.token_usage["reviewer"]["calls"], 2)
+            # Workers did the 3 parallel tasks + 1 targeted fixup commit
+            self.assertEqual(state.token_usage["worker"]["calls"], 4)
+            # Fixup artifact was merged into integration worktree
+            self.assertTrue((Path(state.integration_worktree) / "agent_output_review-fix-1.txt").is_file())
+
+    def test_compact_tree_and_diff_compactor_strip_noise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+            (root / "src" / "util.py").write_text("x = 2\n", encoding="utf-8")
+            (root / "package-lock.json").write_text("{}", encoding="utf-8")
+            (root / "bundle.min.js").write_text("var a=1;", encoding="utf-8")
+
+            tree = collect_compact_tree(root)
+            self.assertIn("src/: app.py, util.py", tree)
+            self.assertNotIn("package-lock.json", tree)
+            self.assertNotIn("bundle.min.js", tree)
+
+            raw_diff = (
+                "diff --git a/package-lock.json b/package-lock.json\n"
+                "index 111..222 100644\n"
+                "--- a/package-lock.json\n"
+                "+++ b/package-lock.json\n"
+                "@@ -1 +1 @@\n"
+                "-old lock blob\n"
+                "+new lock blob\n"
+                "diff --git a/src/app.py b/src/app.py\n"
+                "index 333..444 100644\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1 +1 @@\n"
+                "-print(1)\n"
+                "+print(42)\n"
+            )
+            compacted = compact_diff_for_review(raw_diff)
+            self.assertIn("package-lock.json (+1/-1) [hunks omitted: generated/lockfile]", compacted)
+            self.assertNotIn("new lock blob", compacted)
+            self.assertIn("=== src/app.py ===", compacted)
+            self.assertIn("+print(42)", compacted)
 
 
 if __name__ == "__main__":

@@ -47,10 +47,12 @@ class TeamConfig:
 
     preset: str = "lead-workers"  # "lead-workers" | "pipeline" | "tournament"
     base_ref: str = "HEAD"
-    max_parallel: int = 3
-    max_attempts: int = 4
-    escalate_after: int = 2
+    max_parallel: int = 6
+    max_attempts: int = 5
+    escalate_after: int = 3
     review_enabled: bool = True
+    review_mode: str = "auto"  # "auto" | "final" | "per_task" | "none"
+    scout_enabled: bool = True
     auto_merge_integration: bool = True
     cleanup_worktrees: bool = False
     fail_fast: bool = False
@@ -87,6 +89,7 @@ class TaskSpec:
     scope_files: list[str] = field(default_factory=list)
     acceptance_criteria: list[str] = field(default_factory=list)
     verify_cmds: list[str] = field(default_factory=list)
+    worker_role: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,6 +104,7 @@ class TaskSpec:
             scope_files=[str(f) for f in data.get("scope_files", [])],
             acceptance_criteria=[str(c) for c in data.get("acceptance_criteria", [])],
             verify_cmds=[str(v) for v in data.get("verify_cmds", [])],
+            worker_role=str(data.get("worker_role", "")),
         )
 
 
@@ -176,6 +180,7 @@ class ReviewResult:
     summary: str
     issues: list[str] = field(default_factory=list)
     suggestions: list[str] = field(default_factory=list)
+    affected_tasks: list[str] = field(default_factory=list)
     raw_output: str = ""
 
     def feedback_text(self) -> str:
@@ -198,6 +203,7 @@ class ReviewResult:
             summary=str(data.get("summary", "")),
             issues=[str(i) for i in data.get("issues", [])],
             suggestions=[str(s) for s in data.get("suggestions", [])],
+            affected_tasks=[str(t) for t in data.get("affected_tasks", [])],
             raw_output=str(data.get("raw_output", "")),
         )
 
@@ -286,8 +292,23 @@ class RunState:
     tasks: dict[str, TaskState] = field(default_factory=dict)
     winner_task_id: str = ""
     judge_rationale: str = ""
+    review_mode: str = ""
+    final_review: dict[str, Any] | None = None
+    token_usage: dict[str, dict[str, int]] = field(default_factory=dict)
     pr_url: str = ""
     error: str = ""
+
+    def record_usage(self, tier: str, usage: dict[str, Any] | None) -> None:
+        """Accumulate token counts for a logical tier (lead, scout, worker, escalator, reviewer)."""
+        bucket = self.token_usage.setdefault(
+            tier, {"input": 0, "output": 0, "thinking": 0, "calls": 0}
+        )
+        bucket["calls"] += 1
+        if not usage or not isinstance(usage, dict):
+            return
+        bucket["input"] += int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        bucket["output"] += int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        bucket["thinking"] += int(usage.get("thinking_tokens") or usage.get("reasoning_tokens") or 0)
 
     def touch(self) -> None:
         self.updated_at = utc_now_iso()
@@ -309,6 +330,9 @@ class RunState:
             "tasks": {tid: ts.to_dict() for tid, ts in self.tasks.items()},
             "winner_task_id": self.winner_task_id,
             "judge_rationale": self.judge_rationale,
+            "review_mode": self.review_mode,
+            "final_review": self.final_review,
+            "token_usage": self.token_usage,
             "pr_url": self.pr_url,
             "error": self.error,
         }
@@ -334,6 +358,9 @@ class RunState:
             },
             winner_task_id=str(data.get("winner_task_id", "")),
             judge_rationale=str(data.get("judge_rationale", "")),
+            review_mode=str(data.get("review_mode", "")),
+            final_review=data.get("final_review"),
+            token_usage=dict(data.get("token_usage", {})),
             pr_url=str(data.get("pr_url", "")),
             error=str(data.get("error", "")),
         )
