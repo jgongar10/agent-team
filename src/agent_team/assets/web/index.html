@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agent-team · Sala de control</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">agent-team</span>
+        <span class="sep">/</span>
+        <span id="repoName" class="repo-name">cargando…</span>
+      </div>
+
+      <div class="topbar-center">
+        <label class="sr-only" for="runSelect">Ejecución activa</label>
+        <select id="runSelect" class="run-select" title="Cambiar ejecución">
+          <option value="">Sesión en vivo (sin ejecución cargada)</option>
+        </select>
+        <button id="openRunModalBtn" class="btn-primary" type="button">Nueva ejecución</button>
+      </div>
+
+      <div class="topbar-right">
+        <span id="connPill" class="conn-pill">
+          <span class="dot"></span>
+          <span id="connText">Conectando</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="workbench">
+      <!-- Left sidebar: Channels & Agents -->
+      <aside class="sidebar" aria-label="Canales y agentes">
+        <div class="sidebar-group">
+          <div class="group-title">Canal del proyecto</div>
+          <button id="teamChannelBtn" class="channel-row active" data-channel="team" type="button">
+            <span class="channel-hash">#</span>
+            <span class="channel-main">
+              <span class="channel-name">equipo</span>
+              <span class="channel-sub">Todos los agentes activos</span>
+            </span>
+            <span id="teamUnread" class="unread-badge hidden">0</span>
+          </button>
+        </div>
+
+        <div class="sidebar-group">
+          <div class="group-title">Equipo base</div>
+          <div id="baseAgentsList" class="agent-list"></div>
+        </div>
+
+        <div class="sidebar-group">
+          <div class="group-title">Tareas en worktrees</div>
+          <div id="taskAgentsList" class="agent-list">
+            <div class="empty-inline">Lanza una ejecución para ver tareas paralelas aquí.</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center pane: Chat stream & composer -->
+      <section class="chat-pane" aria-label="Conversación">
+        <header class="chat-header">
+          <div>
+            <h1 id="chatTitle" class="chat-title"># equipo</h1>
+            <p id="chatSubtitle" class="chat-subtitle">Sin mención coordina el líder · usa @agente o @todos</p>
+          </div>
+          <div id="chatHeaderMeta" class="chat-header-meta"></div>
+        </header>
+
+        <div id="messageStream" class="message-stream" role="log" aria-live="polite"></div>
+
+        <footer class="composer-wrap">
+          <div id="mentionBar" class="mention-bar"></div>
+          <form id="composerForm" class="composer-form">
+            <textarea
+              id="composerInput"
+              class="composer-input"
+              rows="2"
+              placeholder="Escribe en #equipo (usa @agente para uno concreto o @todos)…"
+            ></textarea>
+            <div class="composer-actions">
+              <label id="delegationToggleWrap" class="checkbox-inline">
+                <input id="delegationToggle" type="checkbox" checked />
+                <span>Permitir delegación automática del líder</span>
+              </label>
+              <button id="sendBtn" class="btn-primary" type="submit">Enviar</button>
+            </div>
+          </form>
+        </footer>
+      </section>
+
+      <!-- Right pane: Agent Inspector (Reasoning & Tools, Context, Diff) -->
+      <aside class="inspector" aria-label="Inspector del agente">
+        <header class="inspector-header">
+          <div class="inspector-pick-row">
+            <span class="inspector-heading">Inspector</span>
+            <select id="inspectorAgentSelect" class="inspector-select" aria-label="Agente inspeccionado"></select>
+          </div>
+          <div id="inspectorMeta" class="inspector-meta"></div>
+          <nav class="inspector-tabs" role="tablist">
+            <button class="tab-btn active" data-tab="reasoning" role="tab" type="button">Razonamiento</button>
+            <button class="tab-btn" data-tab="context" role="tab" type="button">Contexto</button>
+            <button class="tab-btn" data-tab="diff" role="tab" type="button">Diff</button>
+          </nav>
+        </header>
+
+        <div id="tab-reasoning" class="inspector-body">
+          <div class="inspector-section-title">Razonamiento</div>
+          <div id="reasoningList" class="trace-list"></div>
+          <div class="inspector-section-title">Herramientas ejecutadas</div>
+          <div id="toolsList" class="trace-list"></div>
+        </div>
+
+        <div id="tab-context" class="inspector-body hidden">
+          <div id="tokenStats" class="token-grid"></div>
+          <div class="inspector-section-title">Entorno y archivos</div>
+          <div id="contextMeta" class="kv-list"></div>
+          <div class="inspector-section-title">Prompt / contexto actual</div>
+          <pre id="contextBrief" class="code-box"></pre>
+        </div>
+
+        <div id="tab-diff" class="inspector-body hidden">
+          <div class="diff-toolbar">
+            <span id="diffBranchLabel" class="mono-muted"></span>
+            <button id="refreshDiffBtn" class="btn-ghost" type="button">Recargar diff</button>
+          </div>
+          <pre id="diffViewer" class="diff-viewer"></pre>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Modal: Start new orchestrated run -->
+  <div id="runModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="runModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="runModalTitle">Lanzar ejecución del equipo</h2>
+        <button id="closeRunModalBtn" class="btn-icon" type="button" aria-label="Cerrar">×</button>
+      </div>
+      <form id="startRunForm" class="modal-form">
+        <label class="field-label" for="runGoalInput">Objetivo de ingeniería</label>
+        <textarea
+          id="runGoalInput"
+          class="field-textarea"
+          rows="3"
+          required
+          placeholder="Ej. Añade validación de tokens JWT en el módulo de auth con tests unitarios"
+        ></textarea>
+
+        <div class="field-row">
+          <div>
+            <label class="field-label" for="runPresetSelect">Topología</label>
+            <select id="runPresetSelect" class="field-select">
+              <option value="lead-workers">lead-workers (Líder + trabajadores paralelos)</option>
+              <option value="pipeline">pipeline (Spec -> Código -> Tests -> Review)</option>
+              <option value="tournament">tournament (Best-of-N + Juez)</option>
+            </select>
+          </div>
+          <label class="checkbox-inline modal-check">
+            <input id="runDryRunCheck" type="checkbox" />
+            <span>Modo simulación (--dry-run, sin gastar tokens)</span>
+          </label>
+        </div>
+
+        <div id="runModalError" class="form-error hidden"></div>
+
+        <div class="modal-foot">
+          <button id="cancelRunModalBtn" class="btn-ghost" type="button">Cancelar</button>
+          <button class="btn-primary" type="submit">Iniciar ejecución</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

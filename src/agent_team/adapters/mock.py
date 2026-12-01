@@ -1,4 +1,4 @@
-"""Deterministic mock adapter for offline testing, demos, and CI verification."""
+"""Deterministic mock adapter for offline testing, demos, live UI preview, and CI."""
 
 from __future__ import annotations
 
@@ -10,13 +10,69 @@ from agent_team.adapters.base import AgentAdapter, AgentRequest, AgentResponse
 
 
 class MockAdapter(AgentAdapter):
-    """Simulates every role cleanly without calling external LLMs."""
+    """Simulates every role and live streaming events cleanly without calling external LLMs."""
+
+    def _emit(self, request: AgentRequest, event: dict[str, Any]) -> None:
+        if request.on_event is not None:
+            request.on_event(event)
 
     def invoke(self, request: AgentRequest) -> AgentResponse:
         started = time.monotonic()
         script: dict[str, Any] = self.spec.mock_script
+        session_id = request.session_id or f"mock-sess-{self.spec.name}-{request.task_id or request.role}"
+
+        # Interactive chat role (1-on-1 or #equipo)
+        if request.role == "chat":
+            reasoning = (
+                f"Analizando mensaje en {request.workdir.name} como {self.spec.name}. "
+                "Revisando contexto reciente del proyecto y estado de la rama actual."
+            )
+            self._emit(request, {"type": "session", "session_id": session_id})
+            self._emit(request, {"type": "reasoning_delta", "delta": reasoning})
+            tool_entry = {
+                "name": "inspect_workspace",
+                "state": "DONE",
+                "parameters": {"workdir": str(request.workdir)},
+                "output": "Workspace checked cleanly.",
+            }
+            self._emit(request, {"type": "tool", "tool": tool_entry})
+
+            custom_reply = script.get("chat_reply")
+            if custom_reply:
+                reply = str(custom_reply)
+            else:
+                last_line = ""
+                for line in reversed(request.prompt.splitlines()):
+                    if line.strip():
+                        last_line = line.strip()
+                        break
+                reply = (
+                    f"[{self.spec.name}] Recibido. He revisado el contexto en `{request.workdir.name}` "
+                    f"sobre: \"{last_line[:140]}\". Listo para continuar."
+                )
+
+            self._emit(request, {"type": "text_delta", "delta": reply})
+            usage = {"input_tokens": max(32, len(request.prompt) // 4), "output_tokens": max(16, len(reply) // 4), "thinking_tokens": 24}
+            self._emit(request, {"type": "usage", "usage": usage})
+            return AgentResponse(
+                ok=True,
+                output=reply,
+                duration_seconds=round(time.monotonic() - started, 3),
+                summary=reply[:160],
+                session_id=session_id,
+                reasoning=reasoning,
+                tools=[tool_entry],
+                usage=usage,
+            )
 
         if request.role == "lead":
+            self._emit(
+                request,
+                {
+                    "type": "reasoning_delta",
+                    "delta": "Descomponiendo el objetivo en tareas independientes para maximizar paralelismo sin conflictos de merge.",
+                },
+            )
             tasks = script.get("tasks") or [
                 {
                     "id": "core-module",
@@ -47,11 +103,18 @@ class MockAdapter(AgentAdapter):
                 "plan_summary": script.get("plan_summary", "Mock parallel + integration DAG plan."),
                 "tasks": tasks,
             }
+            out = json.dumps(payload, indent=2)
+            self._emit(request, {"type": "text_delta", "delta": payload["plan_summary"]})
+            usage = {"input_tokens": 420, "output_tokens": 180, "thinking_tokens": 64}
+            self._emit(request, {"type": "usage", "usage": usage})
             return AgentResponse(
                 ok=True,
-                output=json.dumps(payload, indent=2),
+                output=out,
                 duration_seconds=round(time.monotonic() - started, 3),
                 summary=payload["plan_summary"],
+                session_id=session_id,
+                reasoning="Descomponiendo el objetivo en tareas independientes para maximizar paralelismo.",
+                usage=usage,
             )
 
         if request.role == "spec":
@@ -71,6 +134,7 @@ class MockAdapter(AgentAdapter):
                 output=json.dumps(payload, indent=2),
                 duration_seconds=round(time.monotonic() - started, 3),
                 summary="Generated mock technical specification",
+                session_id=session_id,
             )
 
         if request.role == "reviewer":
@@ -89,17 +153,20 @@ class MockAdapter(AgentAdapter):
                     "issues": [],
                     "suggestions": [],
                 }
+            self._emit(request, {"type": "reasoning_delta", "delta": "Verificando diff contra criterios de aceptación y seguridad."})
+            self._emit(request, {"type": "text_delta", "delta": payload["summary"]})
             return AgentResponse(
                 ok=True,
                 output=json.dumps(payload, indent=2),
                 duration_seconds=round(time.monotonic() - started, 3),
                 summary=payload["summary"],
+                session_id=session_id,
+                reasoning="Verificando diff contra criterios de aceptación y seguridad.",
             )
 
         if request.role == "judge":
             winner = script.get("winner_task_id")
             if not winner:
-                # Pick first candidate mentioned in prompt
                 for line in request.prompt.splitlines():
                     if line.startswith("## Candidate `"):
                         winner = line.split("`")[1]
@@ -116,13 +183,20 @@ class MockAdapter(AgentAdapter):
                 output=json.dumps(payload, indent=2),
                 duration_seconds=round(time.monotonic() - started, 3),
                 summary=payload["rationale"],
+                session_id=session_id,
             )
 
         # Worker / Escalator / Candidate code-editing roles
         if request.allow_file_edits:
+            self._emit(
+                request,
+                {
+                    "type": "reasoning_delta",
+                    "delta": f"Ejecutando tarea '{request.task_id}' (intento {request.attempt}) dentro del worktree aislado.",
+                },
+            )
             fail_attempts = set(script.get("fail_attempts", []))
             if request.attempt in fail_attempts:
-                # Write a broken marker or fail explicitly if requested
                 broken_files: dict[str, str] = script.get("broken_files", {})
                 for rel, content in broken_files.items():
                     target = request.workdir / rel
@@ -136,12 +210,14 @@ class MockAdapter(AgentAdapter):
                         exit_code=1,
                         duration_seconds=round(time.monotonic() - started, 3),
                         summary=f"Simulated error on attempt {request.attempt}",
+                        session_id=session_id,
                     )
                 return AgentResponse(
                     ok=True,
                     output=f"Mock attempt {request.attempt} wrote intentionally incomplete output.",
                     duration_seconds=round(time.monotonic() - started, 3),
                     summary=f"Mock attempt {request.attempt} completed (expected to fail verify)",
+                    session_id=session_id,
                 )
 
             files_by_task: dict[str, dict[str, str]] = script.get("files_by_task", {})
@@ -155,16 +231,33 @@ class MockAdapter(AgentAdapter):
                     )
                 }
 
+            tools_used: list[dict[str, Any]] = []
             for rel, content in files_to_write.items():
                 target = request.workdir / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
+                t_info = {
+                    "name": "write_file",
+                    "state": "DONE",
+                    "parameters": {"path": rel},
+                    "output": f"Wrote {len(content)} bytes",
+                }
+                tools_used.append(t_info)
+                self._emit(request, {"type": "tool", "tool": t_info})
 
+            out_msg = f"Mock agent '{self.spec.name}' ({request.role}) updated {sorted(files_to_write)}."
+            self._emit(request, {"type": "text_delta", "delta": out_msg})
+            usage = {"input_tokens": 310, "output_tokens": 95, "thinking_tokens": 42}
+            self._emit(request, {"type": "usage", "usage": usage})
             return AgentResponse(
                 ok=True,
-                output=f"Mock agent '{self.spec.name}' ({request.role}) updated {sorted(files_to_write)}.",
+                output=out_msg,
                 duration_seconds=round(time.monotonic() - started, 3),
                 summary=f"Updated {', '.join(sorted(files_to_write))}",
+                session_id=session_id,
+                reasoning=f"Ejecutando tarea '{request.task_id}' (intento {request.attempt}) dentro del worktree aislado.",
+                tools=tools_used,
+                usage=usage,
             )
 
         return AgentResponse(
@@ -172,4 +265,5 @@ class MockAdapter(AgentAdapter):
             output=f"Mock response for role '{request.role}'",
             duration_seconds=round(time.monotonic() - started, 3),
             summary="Mock OK",
+            session_id=session_id,
         )

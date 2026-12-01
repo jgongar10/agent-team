@@ -5,9 +5,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agent_team.models import AgentSpec
+
+EventCallback = Callable[[dict[str, Any]], None]
 
 
 class AdapterError(RuntimeError):
@@ -25,6 +27,9 @@ class AgentRequest:
     task_id: str = ""
     attempt: int = 1
     allow_file_edits: bool = False
+    session_id: str | None = None
+    messages: list[dict[str, str]] | None = None
+    on_event: EventCallback | None = None
 
 
 @dataclass
@@ -38,6 +43,10 @@ class AgentResponse:
     duration_seconds: float = 0.0
     summary: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    session_id: str = ""
+    reasoning: str = ""
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 class AgentAdapter(ABC):

@@ -7,7 +7,7 @@ import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from agent_team import git_ops
 from agent_team.adapters import AgentRequest, create_adapter
@@ -32,6 +32,7 @@ from agent_team.state import RunStore
 from agent_team.verifier import run_verification
 
 LogCallback = Callable[[str], None]
+OrchestratorEventCallback = Callable[[str, dict[str, Any]], None]
 
 
 class DAGError(ValueError):
@@ -92,6 +93,7 @@ class TaskExecutor:
         state: RunState,
         git_lock: threading.Lock,
         log: LogCallback,
+        on_event: OrchestratorEventCallback | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.config = config
@@ -99,6 +101,11 @@ class TaskExecutor:
         self.state = state
         self.git_lock = git_lock
         self.log = log
+        self.on_event = on_event
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self.on_event is not None:
+            self.on_event(event_type, payload)
 
     def _resolve_agent_for_attempt(
         self,
@@ -137,6 +144,20 @@ class TaskExecutor:
             task_state.worktree_path = str(worktree_path)
             task_state.status = "running"
             self.store.save_state(self.state)
+
+        task_aid = f"task:{task_id}"
+        self._emit(
+            "task_registered",
+            {
+                "task_id": task_id,
+                "branch": branch,
+                "worktree": str(worktree_path),
+                "brief": task_spec.description,
+                "scope_files": task_spec.scope_files,
+                "status": "working",
+                "detail": f"Iniciando en {branch}",
+            },
+        )
 
         verify_cmds = _dedupe_preserve_order(self.config.verify_cmds + task_spec.verify_cmds)
         review_enabled = (
@@ -183,6 +204,24 @@ class TaskExecutor:
 
             prompt_key = f"{task_id}-attempt-{attempt}-{role}"
             prompt_file = self.store.write_prompt(self.state.run_id, prompt_key, brief)
+            self._emit(
+                "agent_status",
+                {
+                    "agent_id": task_aid,
+                    "spec_name": agent_spec.name,
+                    "status": "working",
+                    "detail": f"{role} ({agent_spec.name}) · intento {attempt}/{self.config.max_attempts}",
+                    "brief": brief,
+                },
+            )
+            if role == "escalator" and attempt == self.config.escalate_after + 1:
+                self._emit(
+                    "team_note",
+                    {
+                        "sender_id": task_aid,
+                        "content": f"Escalando `{task_id}` a `{agent_spec.name}` tras {self.config.escalate_after} intento(s) fallido(s).",
+                    },
+                )
             req = AgentRequest(
                 role=role,
                 prompt=brief,
@@ -191,6 +230,11 @@ class TaskExecutor:
                 task_id=task_id,
                 attempt=attempt,
                 allow_file_edits=True,
+                on_event=(
+                    (lambda ev: self._emit("agent_stream", {"agent_id": task_aid, "event": ev}))
+                    if self.on_event is not None
+                    else None
+                ),
             )
             resp = adapter.invoke(req)
             output_file = self.store.write_output(
@@ -224,6 +268,14 @@ class TaskExecutor:
                 continue
 
             # Objective verification harness
+            self._emit(
+                "agent_status",
+                {
+                    "agent_id": task_aid,
+                    "status": "verifying",
+                    "detail": f"Ejecutando verificación ({len(verify_cmds)} cmd)...",
+                },
+            )
             verify_res = run_verification(
                 worktree_path,
                 verify_cmds,
@@ -277,6 +329,23 @@ class TaskExecutor:
                 )
                 rev_key = f"{task_id}-attempt-{attempt}-reviewer"
                 rev_prompt_file = self.store.write_prompt(self.state.run_id, rev_key, review_brief)
+                self._emit(
+                    "agent_status",
+                    {
+                        "agent_id": task_aid,
+                        "status": "reviewing",
+                        "detail": f"En revisión por {reviewer_spec.name}...",
+                    },
+                )
+                self._emit(
+                    "agent_status",
+                    {
+                        "agent_id": "reviewer",
+                        "status": "reviewing",
+                        "detail": f"Revisando `{task_id}` (intento {attempt})...",
+                        "brief": review_brief,
+                    },
+                )
                 rev_resp = reviewer_adapter.invoke(
                     AgentRequest(
                         role="reviewer",
@@ -286,8 +355,14 @@ class TaskExecutor:
                         task_id=task_id,
                         attempt=attempt,
                         allow_file_edits=False,
+                        on_event=(
+                            (lambda ev: self._emit("agent_stream", {"agent_id": "reviewer", "event": ev}))
+                            if self.on_event is not None
+                            else None
+                        ),
                     )
                 )
+                self._emit("agent_status", {"agent_id": "reviewer", "status": "idle", "detail": "Listo"})
                 self.store.write_output(
                     self.state.run_id,
                     rev_key,
@@ -399,11 +474,44 @@ class TaskExecutor:
             task_state.status = "completed"
             task_state.last_error = ""
             self.store.save_state(self.state)
+            self._emit(
+                "agent_status",
+                {
+                    "agent_id": task_aid,
+                    "status": "completed",
+                    "detail": f"Completada ({commit_sha[:8]})",
+                },
+            )
+            self._emit(
+                "team_note",
+                {
+                    "sender_id": task_aid,
+                    "content": f"Tarea `{task_id}` completada en intento {attempt} (`{commit_sha[:8]}`): {resp.summary}",
+                    "reasoning": resp.reasoning,
+                    "tools": resp.tools,
+                    "usage": resp.usage,
+                },
+            )
             self.log(f"[{task_id}] Completed on attempt {attempt} ({commit_sha[:8]}).")
             return task_state
 
         task_state.status = "failed"
         self.store.save_state(self.state)
+        self._emit(
+            "agent_status",
+            {
+                "agent_id": task_aid,
+                "status": "failed",
+                "detail": task_state.last_error[:120] or "Falló tras agotar intentos",
+            },
+        )
+        self._emit(
+            "team_note",
+            {
+                "sender_id": task_aid,
+                "content": f"Tarea `{task_id}` falló tras {self.config.max_attempts} intento(s): {task_state.last_error[:240]}",
+            },
+        )
         self.log(f"[{task_id}] Exhausted {self.config.max_attempts} attempt(s) -> FAILED.")
         return task_state
 

@@ -39,6 +39,7 @@ where = ["src"]
 agent_team = [
   "assets/roles/*.md",
   "assets/templates/*",
+  "assets/web/*",
 ]
 
 [tool.pytest.ini_options]

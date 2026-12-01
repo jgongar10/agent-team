@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP adapter for OpenAI-compatible and Anthropic APIs."""
+"""Zero-dependency HTTP adapter with multi-turn chat, SSE streaming, and reasoning extraction."""
 
 from __future__ import annotations
 
@@ -76,10 +76,36 @@ class HTTPAdapter(AgentAdapter):
             )
         return key
 
-    def _build_http_request(self, prompt: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+    def _build_messages_payload(self, request: AgentRequest) -> tuple[str | None, list[dict[str, str]]]:
+        """Return (system_text, chat_messages) supporting single prompt or multi-turn history."""
+        if not request.messages:
+            return None, [{"role": "user", "content": request.prompt}]
+
+        system_parts: list[str] = []
+        msgs: list[dict[str, str]] = []
+        for item in request.messages:
+            role = str(item.get("role", "user"))
+            content = str(item.get("content", ""))
+            if not content:
+                continue
+            if role == "system":
+                system_parts.append(content)
+            else:
+                msgs.append({"role": role if role in ("user", "assistant") else "user", "content": content})
+        if not msgs:
+            msgs.append({"role": "user", "content": request.prompt})
+        return ("\n\n".join(system_parts) if system_parts else None), msgs
+
+    def _build_http_request(
+        self,
+        request: AgentRequest,
+        *,
+        stream: bool = False,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
         api_base = (self.spec.api_base or "").rstrip("/")
         api_key = self._resolve_api_key()
         headers = {"Content-Type": "application/json", **self.spec.extra_headers}
+        system_text, chat_msgs = self._build_messages_payload(request)
 
         if self.spec.api_style == "anthropic":
             url = f"{api_base}/messages"
@@ -89,44 +115,59 @@ class HTTPAdapter(AgentAdapter):
             body: dict[str, Any] = {
                 "model": self.spec.model,
                 "max_tokens": self.spec.max_tokens,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": chat_msgs,
             }
+            if system_text:
+                body["system"] = system_text
             if self.spec.temperature is not None:
                 body["temperature"] = self.spec.temperature
+            if stream:
+                body["stream"] = True
             return url, headers, body
 
-        # Default: OpenAI Chat Completions compatible (OpenAI, OpenRouter, Ollama, Gemini, vLLM)
+        # OpenAI Chat Completions compatible (OpenAI, OpenRouter, Ollama, Gemini, vLLM)
         url = f"{api_base}/chat/completions"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        full_msgs = ([{"role": "system", "content": system_text}] if system_text else []) + chat_msgs
         body = {
             "model": self.spec.model,
             "max_tokens": self.spec.max_tokens,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": full_msgs,
         }
         if self.spec.temperature is not None:
             body["temperature"] = self.spec.temperature
+        if stream:
+            body["stream"] = True
         return url, headers, body
 
-    def _extract_response_text(self, raw_json: dict[str, Any]) -> str:
+    def _extract_response_parts(self, raw_json: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+        """Extract (text, reasoning, usage) from a non-streaming JSON payload."""
+        usage = raw_json.get("usage") if isinstance(raw_json.get("usage"), dict) else {}
+
         if self.spec.api_style == "anthropic":
             blocks = raw_json.get("content", [])
-            texts = [
-                str(block.get("text", ""))
-                for block in blocks
-                if isinstance(block, dict) and block.get("type") == "text"
-            ]
-            return "\n".join(texts).strip()
+            texts: list[str] = []
+            reasonings: list[str] = []
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text":
+                    texts.append(str(block.get("text", "")))
+                elif block.get("type") == "thinking":
+                    reasonings.append(str(block.get("thinking") or block.get("text") or ""))
+            return "\n".join(texts).strip(), "\n".join(reasonings).strip(), usage
 
         choices = raw_json.get("choices", [])
         if not choices or not isinstance(choices[0], dict):
             raise AdapterError(f"Unexpected OpenAI-compatible payload: {raw_json!r}")
         message = choices[0].get("message", {})
         content = message.get("content", "")
+        reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
         if isinstance(content, list):
             parts = [str(p.get("text", "")) for p in content if isinstance(p, dict)]
-            return "\n".join(parts).strip()
-        return str(content).strip()
+            return "\n".join(parts).strip(), reasoning, usage
+        return str(content).strip(), reasoning, usage
 
     def _post_with_retries(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
         encoded = json.dumps(body).encode("utf-8")
@@ -155,12 +196,108 @@ class HTTPAdapter(AgentAdapter):
         assert last_error is not None
         raise last_error
 
+    def _post_streaming(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        emit: Any,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Stream SSE chunks from OpenAI-compatible or Anthropic endpoints using stdlib."""
+        encoded = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        usage: dict[str, Any] = {}
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.spec.timeout_seconds) as resp:
+                ctype = resp.headers.get("Content-Type", "")
+                if "application/json" in ctype:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                    text, reasoning, usage = self._extract_response_parts(raw)
+                    if reasoning:
+                        emit({"type": "reasoning_delta", "delta": reasoning})
+                    if text:
+                        emit({"type": "text_delta", "delta": text})
+                    if usage:
+                        emit({"type": "usage", "usage": usage})
+                    return text, reasoning, usage
+
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+
+                    if self.spec.api_style == "anthropic":
+                        ctype_ev = chunk.get("type")
+                        if ctype_ev == "content_block_delta":
+                            delta = chunk.get("delta", {})
+                            if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                                d = str(delta["thinking"])
+                                reasoning_parts.append(d)
+                                emit({"type": "reasoning_delta", "delta": d})
+                            elif delta.get("type") == "text_delta" and delta.get("text"):
+                                d = str(delta["text"])
+                                text_parts.append(d)
+                                emit({"type": "text_delta", "delta": d})
+                        elif ctype_ev in ("message_start", "message_delta"):
+                            u = chunk.get("usage") or (chunk.get("message") or {}).get("usage")
+                            if isinstance(u, dict) and u:
+                                usage.update(u)
+                                emit({"type": "usage", "usage": usage})
+                    else:
+                        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                            usage = chunk["usage"]
+                            emit({"type": "usage", "usage": usage})
+                        choices = chunk.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            delta = choices[0].get("delta") or {}
+                            r_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                            if r_delta:
+                                r_str = str(r_delta)
+                                reasoning_parts.append(r_str)
+                                emit({"type": "reasoning_delta", "delta": r_str})
+                            t_delta = delta.get("content")
+                            if t_delta:
+                                t_str = str(t_delta)
+                                text_parts.append(t_str)
+                                emit({"type": "text_delta", "delta": t_str})
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            raise AdapterError(f"HTTP {exc.code} from {url}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise AdapterError(f"Network error calling {url}: {exc}") from exc
+
+        return "".join(text_parts).strip(), "".join(reasoning_parts).strip(), usage
+
     def invoke(self, request: AgentRequest) -> AgentResponse:
         started = time.monotonic()
         try:
-            url, headers, body = self._build_http_request(request.prompt)
-            raw_json = self._post_with_retries(url, headers, body)
-            text = self._extract_response_text(raw_json)
+            use_stream = bool(request.on_event is not None and not request.allow_file_edits)
+            url, headers, body = self._build_http_request(request, stream=use_stream)
+            if use_stream:
+                text, reasoning, usage = self._post_streaming(url, headers, body, request.on_event)
+            else:
+                raw_json = self._post_with_retries(url, headers, body)
+                text, reasoning, usage = self._extract_response_parts(raw_json)
+                if request.on_event is not None:
+                    if reasoning:
+                        request.on_event({"type": "reasoning_delta", "delta": reasoning})
+                    if text:
+                        request.on_event({"type": "text_delta", "delta": text})
+                    if usage:
+                        request.on_event({"type": "usage", "usage": usage})
+
             summary = text.splitlines()[0][:200] if text else "Empty HTTP response"
             meta: dict[str, Any] = {"model": self.spec.model, "url": url}
 
@@ -178,6 +315,8 @@ class HTTPAdapter(AgentAdapter):
                 duration_seconds=elapsed,
                 summary=summary,
                 metadata=meta,
+                reasoning=reasoning,
+                usage=usage,
             )
         except (AdapterError, OutputParseError, json.JSONDecodeError) as exc:
             elapsed = round(time.monotonic() - started, 3)

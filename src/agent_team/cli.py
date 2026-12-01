@@ -16,11 +16,13 @@ from agent_team.config import (
     find_config_path,
     load_config,
 )
+from agent_team.chat_hub import ChatHub
 from agent_team.models import RunState
 from agent_team.presets import Orchestrator
 from agent_team.scaffold import init_project, run_doctor
 from agent_team.setup_wizard import run_setup_wizard
 from agent_team.state import RunStore
+from agent_team.web_server import serve_web_ui
 
 
 def _print_run_summary(state: RunState) -> None:
@@ -187,6 +189,20 @@ def _cmd_presets(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    repo_root = git_ops.resolve_repo_root(Path(args.repo).expanduser().resolve())
+    cfg = _load_or_mock_config(repo_root, args)
+    hub = ChatHub(repo_root=repo_root, config=cfg, dry_run=args.dry_run)
+    if args.run_id:
+        hub.select_run(args.run_id)
+    return serve_web_ui(
+        hub,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-team",
@@ -264,6 +280,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pre = sub.add_parser("presets", help="List built-in orchestration, CLI, and HTTP presets")
     p_pre.set_defaults(func=_cmd_presets)
+
+    p_ui = sub.add_parser(
+        "ui",
+        aliases=["web", "dashboard"],
+        help="Launch local Web UI with live agent status, reasoning, context, diffs, 1-on-1 and #equipo chat",
+    )
+    p_ui.add_argument("--repo", default=".", help="Target git repository (default: current directory)")
+    p_ui.add_argument("--config", help="Path to team.toml")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_ui.add_argument("--run-id", help="Pre-select an existing run ID")
+    p_ui.add_argument("--dry-run", action="store_true", help="Run UI with built-in mock agents (zero tokens)")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open the browser")
+    p_ui.set_defaults(func=_cmd_ui)
 
     return parser
 

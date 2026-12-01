@@ -24,6 +24,7 @@ from agent_team.scheduler import DAGError, DAGScheduler, TaskExecutor, validate_
 from agent_team.state import RunStore, generate_run_id
 
 LogCallback = Callable[[str], None]
+OrchestratorEventCallback = Callable[[str, dict[str, Any]], None]
 
 
 class OrchestrationError(RuntimeError):
@@ -39,12 +40,18 @@ class Orchestrator:
         repo_root: Path,
         config: TeamConfig,
         log: LogCallback | None = None,
+        on_event: OrchestratorEventCallback | None = None,
     ) -> None:
         self.repo_root = git_ops.resolve_repo_root(repo_root)
         self.config = config
         self.store = RunStore(self.repo_root / config.runs_root)
         self.log: LogCallback = log or (lambda msg: print(msg, flush=True))
+        self.on_event = on_event
         self.git_lock = threading.Lock()
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self.on_event is not None:
+            self.on_event(event_type, payload)
 
     def _init_run_state(self, goal: str, preset: str) -> RunState:
         run_id = generate_run_id()
@@ -83,6 +90,16 @@ class Orchestrator:
         self.log(
             f"[run:{run_id}] Initialized preset '{preset}' on base {base_sha[:8]} "
             f"-> integration branch '{integration_branch}'"
+        )
+        self._emit(
+            "run_initialized",
+            {
+                "run_id": run_id,
+                "preset": preset,
+                "goal": goal,
+                "base_sha": base_sha,
+                "integration_branch": integration_branch,
+            },
         )
         return state
 
@@ -205,6 +222,15 @@ class Orchestrator:
         if should_cleanup:
             self.cleanup(state.run_id, delete_branches=False)
 
+        self._emit(
+            "run_finished",
+            {
+                "run_id": state.run_id,
+                "status": state.status,
+                "integration_branch": state.integration_branch,
+                "error": state.error,
+            },
+        )
         return state
 
     def _run_lead_workers(self, state: RunState) -> bool:
@@ -219,6 +245,15 @@ class Orchestrator:
 
             prompt_file = self.store.write_prompt(state.run_id, "lead-plan", brief)
             self.log(f"[run:{state.run_id}] Planning task DAG with lead agent '{lead_spec.name}'...")
+            self._emit(
+                "agent_status",
+                {
+                    "agent_id": "lead",
+                    "status": "thinking",
+                    "detail": f"Planificando DAG con {lead_spec.name}...",
+                    "brief": brief,
+                },
+            )
             resp = lead_adapter.invoke(
                 AgentRequest(
                     role="lead",
@@ -226,8 +261,14 @@ class Orchestrator:
                     prompt_file=prompt_file,
                     workdir=Path(state.integration_worktree),
                     allow_file_edits=False,
+                    on_event=(
+                        (lambda ev: self._emit("agent_stream", {"agent_id": "lead", "event": ev}))
+                        if self.on_event is not None
+                        else None
+                    ),
                 )
             )
+            self._emit("agent_status", {"agent_id": "lead", "status": "idle", "detail": "Plan generado"})
             self.store.write_output(
                 state.run_id,
                 "lead-plan",
@@ -253,6 +294,28 @@ class Orchestrator:
             )
             for task in tasks:
                 state.tasks[task.id] = TaskState(spec=task)
+                self._emit(
+                    "task_registered",
+                    {
+                        "task_id": task.id,
+                        "brief": task.description,
+                        "scope_files": task.scope_files,
+                        "status": "idle",
+                        "detail": f"Pendiente ({task.title})",
+                    },
+                )
+            self._emit(
+                "team_note",
+                {
+                    "sender_id": "lead",
+                    "content": (
+                        f"Plan diseñado ({len(tasks)} tareas): {plan_summary}\n"
+                        + "\n".join(f"- `{t.id}`: {t.title}" for t in tasks)
+                    ),
+                    "reasoning": resp.reasoning,
+                    "usage": resp.usage,
+                },
+            )
             self.log(
                 f"[run:{state.run_id}] Planned {len(tasks)} task(s): {', '.join(topo_order)}"
             )
@@ -267,6 +330,7 @@ class Orchestrator:
             state=state,
             git_lock=self.git_lock,
             log=self.log,
+            on_event=self.on_event,
         )
         scheduler = DAGScheduler(
             executor=executor,
@@ -333,6 +397,7 @@ class Orchestrator:
             state=state,
             git_lock=self.git_lock,
             log=self.log,
+            on_event=self.on_event,
         )
         ts = state.tasks["implement"]
         if ts.status == "completed":
@@ -388,6 +453,7 @@ class Orchestrator:
             state=state,
             git_lock=self.git_lock,
             log=self.log,
+            on_event=self.on_event,
         )
 
         agent_by_tid = {
