@@ -14,6 +14,9 @@ venv/
 # Agent Team runtime artifacts
 .agent-team/runs/
 .agent-team/worktrees/
+.agent-team/chat-prompts/
+.agent-team/ui-events.jsonl
+.agent-team/workspace-chat.json
 
 # Editors / OS
 .DS_Store
