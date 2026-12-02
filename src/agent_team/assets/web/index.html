@@ -3,30 +3,29 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>agent-team · Equipo</title>
+  <title>agent-team</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="topbar-left">
-        <button id="toggleSidebarBtn" class="btn-icon" type="button" aria-label="Alternar barra lateral" title="Alternar barra lateral">☰</button>
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span class="brand-name">agent-team</span>
-        <span class="sep">/</span>
+        <button id="toggleSidebarBtn" class="btn-icon" type="button" aria-label="Alternar barra lateral" title="Barra lateral">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+        </button>
         <button id="projectPickerBtn" class="repo-picker" type="button" title="Cambiar proyecto">
-          <span id="repoName" class="repo-name">cargando…</span>
-          <span class="repo-picker-caret" aria-hidden="true">▾</span>
+          <span id="repoName" class="repo-name">…</span>
+          <svg class="repo-picker-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
         </button>
       </div>
 
       <div class="topbar-right">
-        <button id="accountsBtn" class="accounts-pill-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="Modelos, cuentas y sesiones (OpenBot-style)">
+        <button id="accountsBtn" class="accounts-pill-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="Cuentas y modelos">
           <span id="accountsBtnDot" class="dot"></span>
-          <span id="accountsBtnText">Cuentas y modelos</span>
-          <span class="pill-caret" aria-hidden="true">▾</span>
+          <span id="accountsBtnText">Cuentas</span>
+          <svg class="pill-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
         </button>
-        <span id="connPill" class="conn-pill">
+        <span id="connPill" class="conn-pill" title="Estado de conexión">
           <span class="dot"></span>
           <span id="connText">Conectando</span>
         </span>
@@ -34,19 +33,19 @@
     </header>
 
     <main class="workbench">
-      <!-- Left sidebar: Channels & Team -->
-      <aside id="sidebar" class="sidebar" aria-label="Canales y agentes">
+      <!-- Left sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Canales y equipo">
         <div class="sidebar-search">
-          <input id="agentSearchInput" class="search-input" type="search" placeholder="Filtrar agentes o tareas…" aria-label="Filtrar agentes o tareas" />
+          <input id="agentSearchInput" class="search-input" type="search" placeholder="Buscar…" aria-label="Filtrar agentes" />
         </div>
 
         <div class="sidebar-group">
-          <div class="group-title">Canal del proyecto</div>
           <button id="teamChannelBtn" class="channel-row active" data-channel="team" type="button">
-            <span class="channel-hash">#</span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="6" y1="2.5" x2="4.5" y2="13.5"/><line x1="11.5" y1="2.5" x2="10" y2="13.5"/><line x1="2.5" y1="6" x2="13.5" y2="6"/><line x1="2" y1="10.5" x2="13" y2="10.5"/></svg>
+            </span>
             <span class="channel-main">
               <span class="channel-name">equipo</span>
-              <span class="channel-sub">Pide cambios: worktrees automáticos</span>
             </span>
             <span id="teamUnread" class="unread-badge hidden">0</span>
           </button>
@@ -56,12 +55,12 @@
           <div class="group-title">Equipo fijo</div>
           <div id="baseAgentsList" class="agent-list"></div>
           <button id="workerTemplateBtn" class="channel-row" data-channel="worker_template" type="button">
-            <span class="agent-avatar-wrap" aria-hidden="true">
-              <span class="agent-avatar role-worker">PW</span>
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2.5" y1="4.5" x2="13.5" y2="4.5"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><line x1="2.5" y1="11.5" x2="13.5" y2="11.5"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="7" cy="11.5" r="1.4" fill="currentColor"/></svg>
             </span>
             <span class="channel-main">
               <span class="channel-name">Plantilla workers</span>
-              <span id="workerTemplateSub" class="channel-sub">Configurar modelo y esfuerzo</span>
+              <span id="workerTemplateSub" class="channel-sub"></span>
             </span>
           </button>
         </div>
@@ -75,125 +74,107 @@
         </div>
       </aside>
 
-      <!-- Main pane: Chat stream / Unified OpenBot model bar / Worker template -->
+      <!-- Main pane -->
       <section class="chat-pane" aria-label="Conversación">
         <header class="chat-header">
-          <div class="chat-header-title">
+          <div class="chat-header-left">
             <h1 id="chatTitle" class="chat-title"># equipo</h1>
-            <p id="chatSubtitle" class="chat-subtitle">Pide lo que quieras construir o cambiar y el equipo trabajará en worktrees paralelos · usa @agente o @todos</p>
+            <!-- Unified OpenBot model & account trigger inline inside the single clean header -->
+            <div id="memberConfigBar" class="member-config-bar hidden" aria-label="Modelo, cuenta y esfuerzo">
+              <button id="memberModelPickerBtn" class="model-trigger-pill" type="button" aria-haspopup="dialog" aria-expanded="false">
+                <span id="memberTriggerIcon" class="model-trigger-icon" aria-hidden="true"></span>
+                <span id="memberTriggerModel" class="model-trigger-model">Modelo</span>
+                <span id="memberTriggerEffort" class="model-trigger-effort hidden"></span>
+                <svg class="model-trigger-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
+              </button>
+
+              <select id="memberRevPolicySelect" class="pill-select hidden" aria-label="Modo de revisión" title="Revisión">
+                <option value="auto">Rev: auto</option>
+                <option value="final">Rev: final</option>
+                <option value="per_task">Rev: tarea</option>
+                <option value="none">Rev: off</option>
+              </select>
+
+              <select id="memberSaveScope" class="pill-select" aria-label="Guardar en" title="Dónde guardar">
+                <option value="global">Global</option>
+                <option value="project">Proyecto</option>
+                <option value="memory">Sesión</option>
+              </select>
+            </div>
           </div>
+
           <div class="chat-header-tools">
-            <input id="chatSearchInput" class="search-input chat-search" type="search" placeholder="Buscar mensajes…" aria-label="Buscar mensajes en el canal" />
-            <button id="agentDiffBtn" class="btn-ghost btn-compact hidden" type="button">Ver diff</button>
-            <div id="chatHeaderMeta" class="chat-header-meta"></div>
+            <input id="chatSearchInput" class="search-input chat-search" type="search" placeholder="Buscar…" aria-label="Buscar mensajes" />
+            <button id="agentDiffBtn" class="btn-ghost btn-compact hidden" type="button">Diff</button>
           </div>
         </header>
 
-        <!-- Unified per-role OpenBot model & account bar (Líder, Revisor, Plantilla workers y task:*) -->
-        <div id="memberConfigBar" class="member-config-bar hidden" aria-label="Modelo, cuenta y esfuerzo del integrante">
-          <div class="member-config-row">
-            <button id="memberModelPickerBtn" class="model-trigger-pill" type="button" aria-haspopup="dialog" aria-expanded="false">
-              <span id="memberTriggerIcon" class="model-trigger-icon" aria-hidden="true"></span>
-              <span class="model-trigger-main">
-                <span id="memberTriggerModel" class="model-trigger-model">Seleccionar modelo</span>
-                <span id="memberTriggerMeta" class="model-trigger-meta"></span>
-              </span>
-              <span id="memberTriggerEffort" class="model-trigger-effort hidden"></span>
-              <span class="model-trigger-caret" aria-hidden="true">▾</span>
-            </button>
-
-            <select id="memberRevPolicySelect" class="field-select field-select-inline hidden" aria-label="Modo de revisión" title="Cuándo revisar diffs">
-              <option value="auto">Revisión: auto</option>
-              <option value="final">Revisión: final (1 vez)</option>
-              <option value="per_task">Revisión: por tarea</option>
-              <option value="none">Revisión: desactivada</option>
-            </select>
-
-            <select id="memberSaveScope" class="field-select field-select-scope" aria-label="Dónde guardar" title="Dónde guardar cambios de modelo">
-              <option value="global">Guardar: Global</option>
-              <option value="project">Guardar: Proyecto</option>
-              <option value="memory">Solo sesión</option>
-            </select>
-          </div>
-        </div>
-
-        <!-- Dedicated pane for configuring dynamic Worker policies (model picker is in the bar above, identical to Lead & Reviewer) -->
-        <section id="workerTemplatePane" class="template-pane hidden" aria-label="Plantilla de workers dinámicos">
-          <form id="workerTemplateForm" class="template-policies-card template-policies-single">
-            <div class="tier-head">
-              <div>
-                <h2 class="template-title">Plantilla de Workers Dinámicos</h2>
-                <p class="tier-sub">Elige arriba el modelo, la cuenta y el esfuerzo igual que en el Líder o el Revisor. Cuando pidas trabajo en <strong>#equipo</strong>, cada worker que cree el líder aparecerá en <strong>Workers dinámicos</strong> heredando esta configuración.</p>
-              </div>
+        <!-- Minimal Worker Template policies surface -->
+        <section id="workerTemplatePane" class="template-pane hidden" aria-label="Plantilla de workers">
+          <form id="workerTemplateForm" class="template-settings">
+            <div class="setting-row">
+              <label class="setting-label" for="wtMaxParallel">Máximo en paralelo</label>
+              <input id="wtMaxParallel" class="setting-num" type="number" min="1" max="32" value="6" />
             </div>
-
-            <div class="policies-stack">
-              <label class="tier-field">
-                <span>Máximo workers en paralelo</span>
-                <input id="wtMaxParallel" class="field-input" type="number" min="1" max="32" value="6" />
-              </label>
-              <label class="tier-field">
-                <span>Escalar al Revisor / Escalador tras fallos</span>
-                <input id="wtEscalateAfter" class="field-input" type="number" min="0" max="20" value="3" />
-              </label>
+            <div class="setting-row">
+              <label class="setting-label" for="wtEscalateAfter">Escalar tras fallos</label>
+              <input id="wtEscalateAfter" class="setting-num" type="number" min="0" max="20" value="3" />
             </div>
-
-            <label class="checkbox-inline">
-              <input id="wtScoutEnabled" type="checkbox" checked />
-              <span>Permitir scout barato de solo lectura (el líder ahorra tokens sin leer archivos grandes)</span>
+            <label class="setting-row setting-row-check">
+              <span class="setting-label">Scout de solo lectura</span>
+              <input id="wtScoutEnabled" class="setting-check" type="checkbox" checked />
             </label>
-
             <div id="wtError" class="form-error hidden"></div>
-
-            <div class="modal-foot">
-              <button id="wtSaveBtn" class="btn-primary" type="submit">Guardar políticas</button>
+            <div class="setting-foot">
+              <button id="wtSaveBtn" class="btn-primary" type="submit">Guardar</button>
             </div>
           </form>
         </section>
 
         <div id="streamContainer" class="stream-container">
           <div id="messageStream" class="message-stream" role="log" aria-live="polite"></div>
-          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" aria-label="Ir al final">↓ Nuevos mensajes</button>
+          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" aria-label="Ir al final">↓</button>
         </div>
 
         <footer id="composerWrap" class="composer-wrap">
-          <div id="mentionPopover" class="mention-popover hidden" role="listbox" aria-label="Sugerencias de mención"></div>
-          <div id="mentionBar" class="mention-bar"></div>
-          <form id="composerForm" class="composer-form">
-            <textarea
-              id="composerInput"
-              class="composer-input"
-              rows="2"
-              placeholder="Pide algo al equipo (si requiere código se crean worktrees automáticamente) · usa @agente o @todos…"
-            ></textarea>
-            <div class="composer-actions">
-              <span id="composerHint" class="composer-hint">Enter enviar · Shift+Enter nueva línea · @ mencionar</span>
-              <label id="delegationToggleWrap" class="checkbox-inline">
-                <input id="delegationToggle" type="checkbox" checked />
-                <span>Delegación automática</span>
-              </label>
-              <button id="sendBtn" class="btn-primary" type="submit">Enviar</button>
-            </div>
-          </form>
+          <div class="composer-inner">
+            <div id="mentionPopover" class="mention-popover hidden" role="listbox" aria-label="Menciones"></div>
+            <form id="composerForm" class="composer-form">
+              <textarea
+                id="composerInput"
+                class="composer-input"
+                rows="1"
+                placeholder="Escribe al equipo…"
+              ></textarea>
+              <div class="composer-actions">
+                <label id="delegationToggleWrap" class="checkbox-inline" title="Delegación automática">
+                  <input id="delegationToggle" type="checkbox" checked />
+                  <span>Auto</span>
+                </label>
+                <button id="sendBtn" class="send-btn" type="submit" aria-label="Enviar" title="Enviar">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4 7.5 8 3.5 12 7.5"/></svg>
+                </button>
+              </div>
+            </form>
+          </div>
         </footer>
       </section>
     </main>
   </div>
 
   <!-- Floating OpenBot-style Model & Account Picker Popover -->
-  <div id="modelAccountPopover" class="ob-popover hidden" role="dialog" aria-label="Selector de cuentas y modelos">
+  <div id="modelAccountPopover" class="ob-popover hidden" role="dialog" aria-label="Cuentas y modelos">
     <div id="popoverTargetBar" class="ob-target-bar hidden">
-      <span class="ob-target-label">Aplicar a</span>
       <div class="ob-target-tabs" role="tablist">
         <button class="ob-target-tab active" data-target="lead" type="button">Líder</button>
-        <button class="ob-target-tab" data-target="worker_template" type="button">Workers</button>
         <button class="ob-target-tab" data-target="reviewer" type="button">Revisor</button>
+        <button class="ob-target-tab" data-target="worker_template" type="button">Workers</button>
       </div>
     </div>
     <div id="openbotPopoverMount"></div>
   </div>
 
-  <!-- Modal: On-demand Diff viewer -->
+  <!-- Modal: Diff viewer -->
   <div id="diffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="diffModalTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-head">
@@ -202,9 +183,11 @@
           <div id="diffModalSub" class="mono-muted"></div>
         </div>
         <div class="modal-head-actions">
-          <button id="copyDiffBtn" class="btn-ghost btn-compact" type="button">Copiar diff</button>
+          <button id="copyDiffBtn" class="btn-ghost btn-compact" type="button">Copiar</button>
           <button id="refreshDiffBtn" class="btn-ghost btn-compact" type="button">Recargar</button>
-          <button id="closeDiffModalBtn" class="btn-icon" type="button" aria-label="Cerrar">×</button>
+          <button id="closeDiffModalBtn" class="btn-icon" type="button" aria-label="Cerrar">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+          </button>
         </div>
       </div>
       <div class="diff-modal-body">
@@ -217,34 +200,36 @@
   <div id="projectModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-head">
-        <h2 id="projectModalTitle">Cambiar proyecto</h2>
-        <button id="closeProjectModalBtn" class="btn-icon" type="button" aria-label="Cerrar">×</button>
+        <h2 id="projectModalTitle">Proyectos</h2>
+        <button id="closeProjectModalBtn" class="btn-icon" type="button" aria-label="Cerrar">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+        </button>
       </div>
       <div class="project-modal-body">
         <section class="project-section">
-          <div class="section-label">Proyecto activo</div>
+          <div class="section-label">Activo</div>
           <div id="activeProjectRow" class="project-active"></div>
         </section>
 
         <section class="project-section">
-          <div class="section-label">Proyectos recientes</div>
+          <div class="section-label">Recientes</div>
           <div id="recentProjectsList" class="project-list"></div>
         </section>
 
         <section class="project-section">
-          <div class="section-label">Repos hermanos</div>
+          <div class="section-label">Repositorios</div>
           <div id="siblingProjectsList" class="project-list"></div>
         </section>
 
         <section class="project-section">
-          <div class="section-label">Explorador de carpetas</div>
+          <div class="section-label">Carpetas</div>
           <div class="browse-toolbar">
-            <button id="browseUpBtn" class="btn-ghost btn-compact" type="button">↑ Subir</button>
+            <button id="browseUpBtn" class="btn-ghost btn-compact" type="button">↑</button>
             <span id="browsePathLabel" class="mono-muted"></span>
           </div>
           <div id="browseList" class="browse-list"></div>
           <form id="manualPathForm" class="manual-path-row">
-            <label class="sr-only" for="manualPathInput">Ruta manual</label>
+            <label class="sr-only" for="manualPathInput">Ruta</label>
             <input
               id="manualPathInput"
               class="field-input"
@@ -256,7 +241,7 @@
           </form>
           <div class="modal-foot">
             <button id="cancelProjectModalBtn" class="btn-ghost" type="button">Cancelar</button>
-            <button id="useBrowsePathBtn" class="btn-primary" type="button" disabled>Usar esta carpeta</button>
+            <button id="useBrowsePathBtn" class="btn-primary" type="button" disabled>Abrir</button>
           </div>
         </section>
 

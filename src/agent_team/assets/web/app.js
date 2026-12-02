@@ -44,15 +44,12 @@
     workerTemplateSub: document.getElementById("workerTemplateSub"),
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
-    chatSubtitle: document.getElementById("chatSubtitle"),
     chatSearchInput: document.getElementById("chatSearchInput"),
     agentDiffBtn: document.getElementById("agentDiffBtn"),
-    chatHeaderMeta: document.getElementById("chatHeaderMeta"),
     memberConfigBar: document.getElementById("memberConfigBar"),
     memberModelPickerBtn: document.getElementById("memberModelPickerBtn"),
     memberTriggerIcon: document.getElementById("memberTriggerIcon"),
     memberTriggerModel: document.getElementById("memberTriggerModel"),
-    memberTriggerMeta: document.getElementById("memberTriggerMeta"),
     memberTriggerEffort: document.getElementById("memberTriggerEffort"),
     memberRevPolicySelect: document.getElementById("memberRevPolicySelect"),
     memberSaveScope: document.getElementById("memberSaveScope"),
@@ -68,7 +65,6 @@
     scrollToBottomBtn: document.getElementById("scrollToBottomBtn"),
     composerWrap: document.getElementById("composerWrap"),
     mentionPopover: document.getElementById("mentionPopover"),
-    mentionBar: document.getElementById("mentionBar"),
     composerForm: document.getElementById("composerForm"),
     composerInput: document.getElementById("composerInput"),
     delegationToggleWrap: document.getElementById("delegationToggleWrap"),
@@ -327,23 +323,49 @@
   }
 
   // ---------------------------------------------------------------- Sidebar
+  const ROLE_NAV_ICONS = {
+    lead: '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><polygon points="8 2 13.5 8 8 14 2.5 8 8 2"/></svg>',
+    reviewer: '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l5 2v3.6c0 3.2-2.1 5.4-5 6.4-2.9-1-5-3.2-5-6.4V4.2l5-2z"/><polyline points="5.8 8.2 7.3 9.7 10.4 6.6"/></svg>',
+    escalator: '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l5 2v3.6c0 3.2-2.1 5.4-5 6.4-2.9-1-5-3.2-5-6.4V4.2l5-2z"/></svg>',
+    task: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 5.5 7.5 8 4.5 10.5"/><line x1="9" y1="10.5" x2="12" y2="10.5"/></svg>',
+  };
+
+  function cleanAgentTitle(ag) {
+    if (!ag) return "";
+    if (ag.agent_id === "lead") return "Líder";
+    if (ag.agent_id === "reviewer") return "Revisor";
+    const raw = String(ag.label || ag.agent_id || "");
+    if (isTaskAgent(ag)) return raw.replace(/^worker\s*·\s*/i, "").trim() || raw;
+    return raw;
+  }
+
   function renderAgentRow(ag) {
     const channel = `agent:${ag.agent_id}`;
     const active = state.activeChannel === channel;
     const unread = state.unreadByChannel[channel] || 0;
     const status = ag.status || "idle";
-    const slug = roleSlug(ag.role);
-    const sub = ag.status_detail || statusLabel(status);
-    const effortTag = ag.reasoning_effort ? ` (${ag.reasoning_effort})` : "";
+    const isTask = isTaskAgent(ag);
+    const modelShort = cleanModelDisplayName(ag.model);
+    const eff = effortFromSpec(ag.model, ag.reasoning_effort);
+    const effTag = eff ? ` · ${EFFORT_LABELS[eff] || eff}` : "";
+    let subLine = `${modelShort}${effTag}`;
+    if (isTask) {
+      const liveText = status === "idle" ? modelShort : (ag.status_detail && ag.status_detail !== "Listo" ? ag.status_detail : statusLabel(status));
+      subLine = status === "completed" ? `hecho · ${modelShort}` : liveText;
+    } else if (status !== "idle") {
+      subLine = ag.status_detail && ag.status_detail !== "Listo" ? ag.status_detail : statusLabel(status);
+    }
+
+    const iconHtml = isTask
+      ? `<span class="nav-icon" aria-hidden="true"><span class="status-dot ${esc(status)}"></span></span>`
+      : `<span class="nav-icon nav-icon-role" aria-hidden="true">${ROLE_NAV_ICONS[roleSlug(ag.role)] || ROLE_NAV_ICONS.task}<span class="status-dot ${esc(status)}"></span></span>`;
+
     return `
       <button class="channel-row ${active ? "active" : ""}" data-channel="${esc(channel)}" type="button">
-        <span class="agent-avatar-wrap" aria-hidden="true">
-          <span class="agent-avatar role-${esc(slug)}">${esc(agentInitials(ag))}</span>
-          <span class="status-dot ${esc(status)}"></span>
-        </span>
+        ${iconHtml}
         <span class="channel-main">
-          <span class="channel-name">${esc(ag.label || ag.agent_id)}</span>
-          <span class="channel-sub">${esc(sub)} · ${esc(ag.model || "")}${esc(effortTag)}</span>
+          <span class="channel-name">${esc(cleanAgentTitle(ag))}</span>
+          <span class="channel-sub">${esc(subLine)}</span>
         </span>
         <span class="unread-badge ${unread > 0 ? "" : "hidden"}">${esc(formatUnread(unread))}</span>
       </button>
@@ -360,13 +382,13 @@
       els.teamUnread.classList.add("hidden");
     }
 
-    // Worker template pinned inside Equipo fijo (same fixed-team level as Líder & Revisor)
     if (els.workerTemplateBtn) {
       els.workerTemplateBtn.classList.toggle("active", state.activeChannel === "worker_template");
       const wt = state.workerTemplate;
       if (wt && els.workerTemplateSub) {
-        const modelLabel = wt.model || wt.preset || wt.adapter || "(default)";
-        const effortTag = wt.reasoning_effort ? ` (${wt.reasoning_effort})` : "";
+        const modelLabel = cleanModelDisplayName(wt.model || wt.preset || wt.adapter || "");
+        const eff = effortFromSpec(wt.model, wt.reasoning_effort);
+        const effortTag = eff ? ` · ${EFFORT_LABELS[eff] || eff}` : "";
         els.workerTemplateSub.textContent = `${modelLabel}${effortTag} · ×${wt.max_parallel || 6}`;
       }
     }
@@ -389,7 +411,7 @@
 
     if (els.taskAgentsCount) {
       if (totalTasks > 0) {
-        els.taskAgentsCount.textContent = activeTasks > 0 ? `${activeTasks}/${totalTasks} activos` : String(totalTasks);
+        els.taskAgentsCount.textContent = activeTasks > 0 ? `${activeTasks}/${totalTasks}` : String(totalTasks);
         els.taskAgentsCount.classList.toggle("active", activeTasks > 0);
         els.taskAgentsCount.classList.remove("hidden");
       } else {
@@ -399,7 +421,7 @@
 
     const mount = (list, container, emptyText) => {
       if (!list.length) {
-        container.innerHTML = `<div class="empty-inline">${esc(query ? `Sin resultados para «${query}».` : emptyText)}</div>`;
+        container.innerHTML = `<div class="empty-inline">${esc(query ? "Sin resultados." : emptyText)}</div>`;
         return;
       }
       container.innerHTML = list.map(renderAgentRow).join("");
@@ -408,31 +430,12 @@
       });
     };
 
-    mount(base, els.baseAgentsList, "Sin agentes fijos.");
-    mount(tasks, els.taskAgentsList, "Cuando pidas trabajo en #equipo, los workers creados por el líder aparecerán aquí.");
+    mount(base, els.baseAgentsList, "Sin agentes.");
+    mount(tasks, els.taskAgentsList, "Sin workers activos.");
   }
 
   function renderMentionBar() {
-    if (state.activeChannel !== "team") {
-      els.mentionBar.classList.add("hidden");
-      els.delegationToggleWrap.classList.add("hidden");
-      return;
-    }
-    els.mentionBar.classList.remove("hidden");
-    els.delegationToggleWrap.classList.remove("hidden");
-    const chips = ["todos", ...Object.keys(state.agents)];
-    els.mentionBar.innerHTML = chips
-      .map((id) => `<button class="mention-btn" data-mention="@${esc(id)}" type="button">@${esc(id)}</button>`)
-      .join("");
-    els.mentionBar.querySelectorAll(".mention-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const token = `${btn.dataset.mention} `;
-        els.composerInput.value = (els.composerInput.value ? `${els.composerInput.value} ` : "") + token;
-        hideMentionPopover();
-        autoGrowComposer();
-        els.composerInput.focus();
-      });
-    });
+    els.delegationToggleWrap.classList.toggle("hidden", state.activeChannel !== "team");
   }
 
   // ---------------------------------------------------------------- Messages
@@ -478,7 +481,7 @@
     if (msg.reasoning) {
       extra += `
         <details class="msg-details">
-          <summary>Ver razonamiento (${esc(msg.reasoning.length)} caracteres)</summary>
+          <summary>Razonamiento</summary>
           <div class="msg-details-content">${esc(msg.reasoning)}</div>
         </details>`;
     }
@@ -488,18 +491,27 @@
         .join("\n---\n");
       extra += `
         <details class="msg-details">
-          <summary>Ver herramientas (${msg.tools.length})</summary>
+          <summary>Herramientas (${msg.tools.length})</summary>
           <div class="msg-details-content">${esc(toolText)}</div>
         </details>`;
     }
+    if (roleCls === "system") {
+      return `
+        <article class="msg-row system">
+          <div class="msg-body">${renderMarkdown(msg.content)}</div>
+        </article>`;
+    }
     return `
       <article class="msg-row ${roleCls}">
-        <div class="msg-meta">
-          <span class="msg-sender">${esc(msg.sender_label)}</span>
-          ${msg.sender_id && msg.sender_id !== "user" ? `<span class="msg-handle">@${esc(msg.sender_id)}</span>` : ""}
-          <span class="msg-time">${esc(formatTime(msg.timestamp))}</span>
-          ${tokSummary ? `<span class="msg-tokens">${esc(tokSummary)}</span>` : ""}
-        </div>
+        ${
+          roleCls === "user"
+            ? ""
+            : `<div class="msg-meta">
+                <span class="msg-sender">${esc(msg.sender_label)}</span>
+                <span class="msg-time">${esc(formatTime(msg.timestamp))}</span>
+                ${tokSummary ? `<span class="msg-tokens">${esc(tokSummary)}</span>` : ""}
+              </div>`
+        }
         <div class="msg-body">${renderMarkdown(msg.content)}</div>
         ${extra}
       </article>
@@ -520,16 +532,8 @@
     els.memberConfigBar.classList.toggle("hidden", isTeam);
 
     if (isTemplate) {
-      const wt = state.workerTemplate;
-      const wtEff = wt && wt.reasoning_effort ? ` · esfuerzo ${wt.reasoning_effort}` : "";
       els.chatTitle.textContent = "Plantilla workers";
-      els.chatSubtitle.textContent = wt
-        ? `${wt.preset || wt.adapter || "worker"} · ${wt.model || "(default)"}${wtEff} · se aplica a cada worker dinámico que cree el líder`
-        : "Modelo, cuenta y esfuerzo que heredará cada worker dinámico";
       els.agentDiffBtn.classList.add("hidden");
-      els.chatHeaderMeta.innerHTML = wt
-        ? `<span class="meta-pill">hasta ${esc(wt.max_parallel || 6)} en paralelo</span>`
-        : "";
       return;
     }
 
@@ -538,28 +542,20 @@
     const prevTop = streamEl.scrollTop;
 
     let allMsgs = [];
-    let baseMeta = "";
+    let emptyHeading = "# equipo";
 
     if (isTeam) {
       els.chatTitle.textContent = "# equipo";
-      els.chatSubtitle.textContent =
-        "Pide cambios aquí y el equipo creará worktrees en paralelo automáticamente · usa @agente o @todos";
-      els.composerInput.placeholder =
-        "Pide lo que quieras construir o cambiar (worktrees automáticos) · usa @agente o @todos…";
+      els.composerInput.placeholder = "Escribe al equipo…";
       els.agentDiffBtn.classList.add("hidden");
-      baseMeta = `<span class="meta-pill">${Object.keys(state.agents).length} agentes</span>`;
       allMsgs = state.teamMessages;
     } else {
       const aid = state.activeChannel.slice("agent:".length);
       const ag = state.agents[aid];
-      const eff = ag && ag.reasoning_effort ? ` · esfuerzo ${ag.reasoning_effort}` : "";
-      els.chatTitle.textContent = ag ? `@${ag.agent_id} · ${ag.label}` : aid;
-      els.chatSubtitle.textContent = ag
-        ? `${ag.preset} · ${ag.model}${eff} · rama ${ag.branch || "HEAD"}`
-        : "";
-      els.composerInput.placeholder = `Escribe directamente a @${aid} en su propio contexto y worktree…`;
+      emptyHeading = ag ? cleanAgentTitle(ag) : aid;
+      els.chatTitle.textContent = emptyHeading;
+      els.composerInput.placeholder = `Mensaje a ${emptyHeading}…`;
       els.agentDiffBtn.classList.toggle("hidden", !ag);
-      baseMeta = ag ? `<span class="meta-pill">${esc(statusLabel(ag.status))}</span>` : "";
       allMsgs = ag ? ag.direct_messages || [] : [];
     }
 
@@ -567,10 +563,6 @@
     const msgs = query
       ? allMsgs.filter((m) => `${m.content || ""}\n${m.sender_label || ""}\n${m.sender_id || ""}`.toLowerCase().includes(query))
       : allMsgs;
-
-    els.chatHeaderMeta.innerHTML = query
-      ? `${baseMeta}<span class="meta-pill">${msgs.length}/${allMsgs.length}</span>`
-      : baseMeta;
 
     const parts = msgs.map(renderMessageRow);
 
@@ -581,11 +573,10 @@
       parts.push(`
         <article class="msg-row agent">
           <div class="msg-meta">
-            <span class="msg-sender">${esc(ag ? ag.label : aid)}</span>
-            <span class="msg-handle">@${esc(aid)}</span>
+            <span class="msg-sender">${esc(ag ? cleanAgentTitle(ag) : aid)}</span>
             <span class="msg-time">escribiendo…</span>
           </div>
-          <div class="msg-body streaming-card">${renderMarkdown(live.text || "Pensando…")}</div>
+          <div class="msg-body streaming-card">${renderMarkdown(live.text || "…")}</div>
         </article>
       `);
     });
@@ -593,12 +584,8 @@
     if (!parts.length) {
       parts.push(`
         <div class="empty-state">
-          <h3>${isTeam ? "Equipo listo para trabajar" : "Chat directo 1 a 1"}</h3>
-          <p>${
-            isTeam
-              ? "Pide cualquier cambio, feature o arreglo en este chat y el líder dividirá el trabajo en worktrees paralelos automáticamente. También puedes conversar normal o mencionar @agente / @todos."
-              : "Conversación directa y persistente con este agente dentro de su rama y worktree."
-          }</p>
+          <h3>${esc(emptyHeading)}</h3>
+          <p>${isTeam ? "Describe qué quieres construir o cambiar." : "Chat directo."}</p>
         </div>
       `);
     }
@@ -788,7 +775,7 @@
     const input = els.composerInput;
     if (!input) return;
     input.style.height = "auto";
-    input.style.height = `${Math.max(54, Math.min(input.scrollHeight + 2, COMPOSER_MAX_HEIGHT))}px`;
+    input.style.height = `${Math.max(24, Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT))}px`;
   }
 
   // ---------------------------------------------------------------- SSE
@@ -801,11 +788,11 @@
     state.eventSource = es;
     es.onopen = () => {
       els.connPill.className = "conn-pill connected";
-      els.connText.textContent = "Conectado";
+      els.connText.textContent = "En línea";
     };
     es.onerror = () => {
       els.connPill.className = "conn-pill error";
-      els.connText.textContent = "Reconectando…";
+      els.connText.textContent = "Reconectando";
     };
 
     const handle = (type, fn) => {
@@ -1138,7 +1125,7 @@
 
   function cleanModelDisplayName(modelId) {
     const raw = String(modelId || "").trim();
-    if (!raw || raw === "(default CLI)") return "Modelo por defecto";
+    if (!raw || raw === "(default CLI)") return "Auto";
     for (const entry of Object.values(modelsState.discovered)) {
       const grouped = entry && entry.grouped_models;
       if (!Array.isArray(grouped)) continue;
@@ -1148,7 +1135,8 @@
         }
       }
     }
-    return raw;
+    if (raw.includes("/")) return raw.split("/", 2)[1] || raw;
+    return raw.replace(/-(low|medium|high|xhigh|max)$/i, "");
   }
 
   function effortFromSpec(modelId, effortVal) {
@@ -1193,16 +1181,12 @@
     const accs = modelsState.accounts || [];
     if (!accs.length) return;
     const authed = accs.filter((a) => a.authenticated && a.provider !== "mock");
-    const agy = accs.find((a) => a.provider === "antigravity" && a.is_default);
     if (authed.length > 0) {
       els.accountsBtn.className = "accounts-pill-btn connected";
-      els.accountsBtnText.textContent = `Cuentas (${authed.length})`;
-    } else if (agy && !agy.installed) {
-      els.accountsBtn.className = "accounts-pill-btn warn";
-      els.accountsBtnText.textContent = "Cuentas · Configurar";
+      els.accountsBtnText.textContent = "Cuentas";
     } else {
       els.accountsBtn.className = "accounts-pill-btn warn";
-      els.accountsBtnText.textContent = "Cuentas · Iniciar sesión";
+      els.accountsBtnText.textContent = "Sin sesión";
     }
   }
 
@@ -1333,8 +1317,12 @@
                 <div class="ob-subtitle"></div>
               </div>
               <div class="ob-head-actions">
-                <button class="ob-icon-btn ob-btn-refresh" type="button" title="Comprobar cuenta y recargar modelos">↻</button>
-                <button class="ob-icon-btn ob-btn-auth" type="button" title="Gestionar sesión y cuota">⚙</button>
+                <button class="ob-icon-btn ob-btn-refresh" type="button" title="Actualizar modelos y estado">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.3-3.4L13 6"/><polyline points="13 2.5 13 6 9.5 6"/></svg>
+                </button>
+                <button class="ob-icon-btn ob-btn-auth" type="button" title="Sesión y cuota">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5.5" r="2.5"/><path d="M3.2 13.2a4.8 4.8 0 0 1 9.6 0"/></svg>
+                </button>
               </div>
             </div>
             <div class="ob-auth-slot"></div>
@@ -2256,7 +2244,6 @@
     const iconKey = (acc && (acc.icon || acc.provider)) || spec.preset || fallbackPreset;
     els.memberTriggerIcon.innerHTML = iconForProvider(iconKey);
     els.memberTriggerModel.textContent = cleanModelDisplayName(spec.model || fallbackModel);
-    els.memberTriggerMeta.textContent = acc ? acc.title : (fallbackPreset || "");
 
     const eff = effortFromSpec(spec.model || fallbackModel, spec.reasoning_effort || fallbackEff);
     if (eff) {
