@@ -1296,7 +1296,7 @@
       selectedAccountId: "",
       searchQuery: "",
       addMode: false,
-      addProvider: "codex",
+      addProvider: "opencode",
       authExpandedFor: {}, // account_id -> bool
       notices: {}, // account_id -> string
       loadingAccountId: "",
@@ -1453,6 +1453,16 @@
             <button class="btn-ghost btn-compact" data-auth-action="agy_key" type="button">API Key</button>
             ${acc.auth_mode === "gemini_api_key" ? '<button class="btn-ghost btn-compact" data-auth-action="agy_oauth_mode" type="button">OAuth</button>' : ""}
           </div>`;
+      } else if (acc.provider === "opencode") {
+        const loginLabel = acc.authenticated ? "Conectar proveedor" : "Iniciar sesión en OpenCode";
+        const loginCls = acc.authenticated ? "btn-ghost btn-compact" : "btn-primary btn-compact";
+        controlsHtml = `
+          <div class="ob-auth-actions">
+            <button class="${loginCls}" data-auth-action="opencode_login" type="button" ${acc.installed ? "" : "disabled"}>${esc(loginLabel)}</button>
+            ${acc.authenticated ? '<button class="btn-ghost btn-compact" data-auth-action="opencode_switch" type="button">Cambiar cuenta</button>' : ""}
+            <button class="btn-ghost btn-compact" data-auth-action="check" type="button">↻ Comprobar</button>
+            ${acc.can_delete ? '<button class="btn-ghost btn-compact btn-danger" data-auth-action="delete" type="button">Eliminar</button>' : ""}
+          </div>`;
       } else if (acc.login_kind === "cli_oauth") {
         const loginLabel = acc.authenticated ? "Cambiar cuenta" : `Iniciar sesión en ${acc.provider_label}`;
         const loginCls = acc.authenticated ? "btn-ghost btn-compact" : "btn-primary btn-compact";
@@ -1501,6 +1511,14 @@
           }
           if (action === "oauth") {
             await triggerAccountLogin(acc, { mode: "oauth", switch_account: Boolean(acc.authenticated) });
+            return;
+          }
+          if (action === "opencode_login") {
+            await triggerAccountLogin(acc, { mode: "oauth", switch_account: false });
+            return;
+          }
+          if (action === "opencode_switch") {
+            await triggerAccountLogin(acc, { mode: "switch", switch_account: true });
             return;
           }
           if (action === "agy_key") {

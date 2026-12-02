@@ -832,11 +832,16 @@ def serve_web_ui(
     print(f"agent-team UI activa en {url}  (repo: {hub.repo_root})", flush=True)
     print("Pulsa Ctrl+C para detener el servidor.", flush=True)
 
-    # Pre-warm account probes in background so the OpenBot picker opens instantaneously.
-    threading.Thread(
-        target=lambda: server.get_accounts_payload(refresh=False),
-        daemon=True,
-    ).start()
+    # Pre-warm agy & opencode accounts + live model catalogs in background so the UI opens instantaneously.
+    def _prewarm_ui() -> None:
+        try:
+            server.get_accounts_payload(refresh=False)
+            server.discover_models_payload("cli", "antigravity", account_id="default:antigravity")
+            server.discover_models_payload("cli", "opencode", account_id="default:opencode")
+        except Exception:
+            pass
+
+    threading.Thread(target=_prewarm_ui, daemon=True).start()
 
     if open_browser:
         try:

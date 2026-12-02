@@ -47,6 +47,99 @@ class AccountsAndGroupingTests(unittest.TestCase):
         self.assertEqual(codex_grouped[0]["default_id"], "gpt-5.2-codex")
         self.assertEqual(codex_grouped[0]["label"], "GPT-5.2 Codex")
 
+        # OpenCode models show clean slug + provider subtitle, native free models first
+        oc_grouped = group_models_for_picker(
+            [
+                ModelOption("google/gemini-4-neon", ""),
+                ModelOption("ollama/qwen3.5:9b", ""),
+                ModelOption("opencode/claude-sonnet-5-5", ""),
+                ModelOption("opencode/deepseek-v4.1-flash-free", ""),
+            ],
+            preset="opencode",
+        )
+        self.assertEqual(
+            [g["default_id"] for g in oc_grouped],
+            [
+                "opencode/deepseek-v4.1-flash-free",
+                "opencode/claude-sonnet-5-5",
+                "google/gemini-4-neon",
+                "ollama/qwen3.5:9b",
+            ],
+        )
+        self.assertEqual(oc_grouped[0]["label"], "deepseek-v4.1-flash-free")
+        self.assertEqual(oc_grouped[0]["sub"], "opencode")
+
+    def test_focus_ui_rail_only_lists_agy_and_opencode_with_standalone_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            probe_cmds: list[list[str]] = []
+
+            def _runner(argv: list[str], _env: dict[str, str] | None, _t: float) -> tuple[int, str, str]:
+                probe_cmds.append(list(argv))
+                if "opencode" in argv[0]:
+                    return 0, "OpenCode  Personal  stored\n", ""
+                return 0, "", ""
+
+            store = AccountStore(
+                accounts_file=base / "accounts.json",
+                profiles_dir=base / "profiles",
+                runner=_runner,
+                which_fn=lambda name: f"/usr/bin/{name}" if name in ("agy", "opencode") else None,
+                agy_status_fn=lambda: {
+                    "installed": True,
+                    "binary": "/usr/bin/agy",
+                    "authenticated": True,
+                    "auth_mode": "oauth",
+                    "quota": [],
+                    "models_count": 8,
+                    "terminal_available": True,
+                    "terminal": "ghostty",
+                    "detail": "OK",
+                },
+                terminal_detector=lambda: ("ghostty", ["ghostty", "-e"]),
+                popen_fn=lambda _argv, **_kw: object(),
+            )
+
+            view = store.list_accounts_with_status()
+            self.assertEqual([a["provider"] for a in view["accounts"]], ["antigravity", "opencode"])
+            self.assertEqual([p["provider"] for p in view["providers"]], ["antigravity", "opencode"])
+
+            # Switching account on default opencode launches `opencode auth switch`
+            sw = store.launch_login("default:opencode", {"mode": "switch"})
+            self.assertTrue(sw["launched"])
+            self.assertIn("auth switch", sw["command"])
+
+            # Extra opencode account uses `--standalone` in probes, login, and CLIAdapter execution
+            added_oc = store.add_account({"provider": "opencode", "label": "Cuenta 2"})
+            oc2_id = added_oc["account"]["id"]
+            self.assertTrue(any("--standalone" in cmd for cmd in probe_cmds))
+            oc2_login = store.launch_login(oc2_id, {"mode": "oauth"})
+            self.assertIn("--standalone auth login", oc2_login["command"])
+
+            overlay = store.runtime_overlay(oc2_id)
+            spec = build_agent_spec(
+                "oc2_worker",
+                {
+                    "adapter": "cli",
+                    "preset": "opencode",
+                    "account_id": oc2_id,
+                    "model": "opencode/deepseek-v4.1-flash-free",
+                    "reasoning_effort": "low",
+                    "env": overlay["env"],
+                },
+            )
+            req = AgentRequest(
+                role="worker",
+                prompt="edit",
+                prompt_file=base / "p.md",
+                workdir=base,
+                allow_file_edits=True,
+            )
+            cmd = CLIAdapter(spec)._render_command(req, streaming=True)
+            self.assertIn("--standalone", cmd)
+            self.assertIn("--auto", cmd)
+            self.assertIn("opencode/deepseek-v4.1-flash-free#low", cmd)
+
     def test_multi_account_crud_numbering_isolation_and_no_secret_leak(self) -> None:
         old_env_or = os.environ.get("OPENROUTER_API_KEY_2")
         old_env_gem = os.environ.get("GEMINI_API_KEY_2")

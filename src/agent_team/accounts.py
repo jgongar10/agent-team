@@ -33,37 +33,23 @@ RunnerWithEnvFn = Callable[[list[str], dict[str, str] | None, float], tuple[int,
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
+FOCUS_UI_PROVIDERS: tuple[str, ...] = ("antigravity", "opencode")
+
 PROVIDER_CATALOG: list[dict[str, Any]] = [
     {
-        "provider": "claude",
+        "provider": "antigravity",
         "adapter": "cli",
-        "preset": "claude",
-        "label": "Claude",
-        "subtitle": "Claude Code CLI",
-        "binary": "claude",
-        "accent": "claude",
-        "icon": "claude",
+        "preset": "antigravity",
+        "label": "Antigravity (agy)",
+        "subtitle": "Antigravity CLI (agy)",
+        "binary": "agy",
+        "accent": "gemini",
+        "icon": "gemini",
         "default_in_rail": True,
-        "login_kind": "cli_oauth",
-        "supports_multi_oauth": True,
+        "login_kind": "agy",
+        "supports_multi_oauth": False,
         "api_base": "",
-        "api_key_env": "",
-        "api_style": "anthropic",
-    },
-    {
-        "provider": "codex",
-        "adapter": "cli",
-        "preset": "codex",
-        "label": "Codex",
-        "subtitle": "OpenAI Codex CLI",
-        "binary": "codex",
-        "accent": "codex",
-        "icon": "codex",
-        "default_in_rail": True,
-        "login_kind": "cli_oauth",
-        "supports_multi_oauth": True,
-        "api_base": "",
-        "api_key_env": "",
+        "api_key_env": "GEMINI_API_KEY",
         "api_style": "openai",
     },
     {
@@ -83,19 +69,35 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "api_style": "openai",
     },
     {
-        "provider": "antigravity",
+        "provider": "claude",
         "adapter": "cli",
-        "preset": "antigravity",
-        "label": "Antigravity",
-        "subtitle": "Antigravity CLI (agy)",
-        "binary": "agy",
-        "accent": "gemini",
-        "icon": "gemini",
-        "default_in_rail": True,
-        "login_kind": "agy",
-        "supports_multi_oauth": False,
+        "preset": "claude",
+        "label": "Claude",
+        "subtitle": "Claude Code CLI",
+        "binary": "claude",
+        "accent": "claude",
+        "icon": "claude",
+        "default_in_rail": False,
+        "login_kind": "cli_oauth",
+        "supports_multi_oauth": True,
         "api_base": "",
-        "api_key_env": "GEMINI_API_KEY",
+        "api_key_env": "",
+        "api_style": "anthropic",
+    },
+    {
+        "provider": "codex",
+        "adapter": "cli",
+        "preset": "codex",
+        "label": "Codex",
+        "subtitle": "OpenAI Codex CLI",
+        "binary": "codex",
+        "accent": "codex",
+        "icon": "codex",
+        "default_in_rail": False,
+        "login_kind": "cli_oauth",
+        "supports_multi_oauth": True,
+        "api_base": "",
+        "api_key_env": "",
         "api_style": "openai",
     },
     {
@@ -107,7 +109,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "binary": "ollama",
         "accent": "ollama",
         "icon": "ollama",
-        "default_in_rail": True,
+        "default_in_rail": False,
         "login_kind": "local",
         "supports_multi_oauth": False,
         "api_base": "http://127.0.0.1:11434/v1",
@@ -123,7 +125,7 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "binary": "",
         "accent": "openrouter",
         "icon": "openrouter",
-        "default_in_rail": True,
+        "default_in_rail": False,
         "login_kind": "api_key",
         "supports_multi_oauth": False,
         "api_base": "https://openrouter.ai/api/v1",
@@ -432,14 +434,10 @@ class AccountStore:
         for pdef in PROVIDER_CATALOG:
             prov = pdef["provider"]
             prov_extras = extras_by_provider.get(prov, [])
-            env_set = bool(pdef["api_key_env"] and os.environ.get(pdef["api_key_env"], "").strip())
-            bin_found = bool(pdef["binary"] and self._which(pdef["binary"])) if prov == "aider" else False
             show_default = (
                 pdef["default_in_rail"]
                 or bool(prov_extras)
                 or prov in active_set
-                or (pdef["adapter"] == "http" and env_set)
-                or bin_found
             )
             if not show_default:
                 continue
@@ -619,7 +617,10 @@ class AccountStore:
                 subtitle = "Instala `opencode` CLI"
                 detail = "No se encontró el binario `opencode` en PATH."
             else:
-                rc, out, _err = self._runner([bin_path, "auth", "list"], extra_env or None, 5.0)
+                oc_argv = [bin_path, "auth", "list"]
+                if extra_env.get("XDG_CONFIG_HOME"):
+                    oc_argv.insert(1, "--standalone")
+                rc, out, _err = self._runner(oc_argv, extra_env or None, 5.0)
                 lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                 authenticated = rc == 0 and len(lines) > 0
                 if authenticated:
@@ -630,10 +631,10 @@ class AccountStore:
                             providers_seen.append(tok)
                     status_label = "Conectada"
                     subtitle = acc.subtitle or (" · ".join(providers_seen[:3]) + f" ({len(lines)})")
-                    detail = f"{len(lines)} credencial(es) detectadas en OpenCode."
+                    detail = f"{len(lines)} credencial(es) activas en OpenCode."
                 else:
                     status_label = "Sin sesión"
-                    subtitle = acc.subtitle or "Conecta un proveedor en OpenCode"
+                    subtitle = acc.subtitle or "Conecta una cuenta en OpenCode"
                     detail = "Pulsa «Iniciar sesión» para abrir `opencode auth login`."
         elif acc.provider == "ollama":
             base_url = overlay["api_base"]
@@ -726,7 +727,7 @@ class AccountStore:
                     "api_base": p["api_base"],
                 }
                 for p in PROVIDER_CATALOG
-                if p["provider"] != "mock"
+                if p["provider"] in FOCUS_UI_PROVIDERS
             ],
         }
 
@@ -891,7 +892,11 @@ class AccountStore:
                     else f"{shlex.quote(bin_path)} login"
                 )
             else:  # opencode
-                cli_cmd = f"{shlex.quote(bin_path)} auth login"
+                standalone_flag = " --standalone" if overlay["env"].get("XDG_CONFIG_HOME") else ""
+                if mode == "switch" or (switch and acc.is_default):
+                    cli_cmd = f"{shlex.quote(bin_path)}{standalone_flag} auth switch"
+                else:
+                    cli_cmd = f"{shlex.quote(bin_path)}{standalone_flag} auth login"
 
             full_cmd = f"env {env_exports} {cli_cmd}" if env_exports else cli_cmd
             term_info = self._terminal_detector()

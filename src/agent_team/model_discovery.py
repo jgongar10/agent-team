@@ -227,8 +227,11 @@ def discover_models(
             if live:
                 return live, "agy models"
         elif preset == "opencode":
+            oc_cmd = ["opencode", "models"]
+            if extra_env and extra_env.get("XDG_CONFIG_HOME"):
+                oc_cmd = ["opencode", "--standalone", "models"]
             live = parse_opencode_models_output(
-                _run_quick_cmd(["opencode", "models"], timeout=8.0, extra_env=extra_env)
+                _run_quick_cmd(oc_cmd, timeout=8.0, extra_env=extra_env)
             )
             if live:
                 return live, "opencode models"
@@ -270,7 +273,9 @@ def group_models_for_picker(
     preset: str | None = None,
 ) -> list[dict[str, Any]]:
     """Collapse effort-suffixed model variants (e.g. `agy`) into clean picker rows."""
-    collapse_efforts = (preset or "").strip().lower() == "antigravity"
+    preset_norm = (preset or "").strip().lower()
+    collapse_efforts = preset_norm == "antigravity"
+    is_opencode = preset_norm == "opencode"
     groups: list[dict[str, Any]] = []
     by_key: dict[str, dict[str, Any]] = {}
 
@@ -292,6 +297,19 @@ def group_models_for_picker(
                 by_key[base] = entry
                 groups.append(entry)
             entry["variants"][effort] = item.id
+        elif is_opencode and "/" in item.id:
+            provider_prefix, model_slug = item.id.split("/", 1)
+            display_label = item.label.strip() if item.label and item.label != item.id else model_slug
+            groups.append(
+                {
+                    "key": item.id,
+                    "label": display_label,
+                    "sub": provider_prefix,
+                    "default_id": item.id,
+                    "variants": {},
+                    "efforts": [],
+                }
+            )
         else:
             display_label = item.label.strip() if item.label and item.label != item.id else item.id
             groups.append(
@@ -314,6 +332,17 @@ def group_models_for_picker(
                     entry["default_id"] = variants[pref]
                     break
             entry.setdefault("sub", "")
+
+    if is_opencode:
+        # Put native opencode/* models first (free models at top), then google, ollama, and others
+        def _oc_sort_key(entry: dict[str, Any]) -> tuple[int, int, str]:
+            sub = str(entry.get("sub", "")).lower()
+            lbl = str(entry.get("label", "")).lower()
+            prov_rank = 0 if sub == "opencode" else (1 if sub == "google" else (2 if sub == "ollama" else 3))
+            free_rank = 0 if (sub == "opencode" and "free" in lbl) else 1
+            return (prov_rank, free_rank, lbl)
+
+        groups.sort(key=_oc_sort_key)
 
     return groups
 

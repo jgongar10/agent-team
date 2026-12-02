@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -169,13 +170,16 @@ def get_agy_status(
         )
         return base
 
-    # Probe live session via official read-only `agy usage` and `agy models`
-    rc_usage, out_usage, err_usage = run([agy_bin, "usage"], 8.0)
-    quota = parse_agy_usage_output(out_usage) if rc_usage == 0 else []
-
+    # Probe live session via official read-only `agy usage` and `agy models` in parallel
     from agent_team.model_discovery import parse_agy_models_output
 
-    rc_models, out_models, err_models = run([agy_bin, "models"], 8.0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_usage = pool.submit(run, [agy_bin, "usage"], 8.0)
+        fut_models = pool.submit(run, [agy_bin, "models"], 8.0)
+        rc_usage, out_usage, err_usage = fut_usage.result()
+        rc_models, out_models, err_models = fut_models.result()
+
+    quota = parse_agy_usage_output(out_usage) if rc_usage == 0 else []
     models = parse_agy_models_output(out_models) if rc_models == 0 else []
 
     base["quota"] = quota

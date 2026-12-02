@@ -215,15 +215,20 @@ class CLIAdapter(AgentAdapter):
             if request.session_id and "--conversation" not in rendered:
                 rendered[1:1] = ["--conversation", request.session_id]
         elif self.spec.preset == "opencode":
+            if self.spec.env.get("XDG_CONFIG_HOME") and "--standalone" not in rendered:
+                rendered[1:1] = ["--standalone"]
+            run_insert_idx = rendered.index("run") + 1 if "run" in rendered else 1
+            if request.allow_file_edits and "--auto" not in rendered:
+                rendered[run_insert_idx:run_insert_idx] = ["--auto"]
             if effort and "-m" in rendered:
                 idx = rendered.index("-m")
                 if idx + 1 < len(rendered) and "#" not in rendered[idx + 1]:
                     rendered[idx + 1] = f"{rendered[idx + 1]}#{effort}"
             if streaming:
                 if "--format" not in rendered:
-                    rendered[2:2] = ["--format", "json", "--thinking"]
+                    rendered[run_insert_idx:run_insert_idx] = ["--format", "json", "--thinking"]
             if request.session_id and "--session" not in rendered:
-                rendered[2:2] = ["--session", request.session_id]
+                rendered[run_insert_idx:run_insert_idx] = ["--session", request.session_id]
         elif self.spec.preset == "claude":
             if effort and "--effort" not in rendered:
                 mapped = "max" if effort == "xhigh" else effort
