@@ -492,7 +492,7 @@ class WebAndChatHubTests(unittest.TestCase):
             "openbotPopoverMount",
             "workerTemplateBtn",
             "workerTemplatePane",
-            "workerTemplatePickerMount",
+            "taskAgentsCount",
             "wtSaveBtn",
             "memberConfigBar",
             "memberModelPickerBtn",
@@ -503,6 +503,14 @@ class WebAndChatHubTests(unittest.TestCase):
         for control in required_controls:
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
+
+        # Plantilla workers sits inside "Equipo fijo" (before "Workers dinámicos"), and reviewer has no hiding mode select.
+        self.assertNotIn("memberRevModeSelect", html_ids)
+        self.assertLess(
+            html.index('id="workerTemplateBtn"'),
+            html.index('id="taskGroup"'),
+            "Plantilla workers should live inside Equipo fijo above Workers dinámicos",
+        )
 
         # 4. Stylesheet is dark-only and defines OpenBot-style two-column panel & 2-column workbench.
         self.assertNotIn(':root[data-theme="light"]', css)

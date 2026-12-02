@@ -55,22 +55,27 @@
         <div class="sidebar-group">
           <div class="group-title">Equipo fijo</div>
           <div id="baseAgentsList" class="agent-list"></div>
-        </div>
-
-        <div id="taskGroup" class="sidebar-group">
-          <div class="group-title">Workers dinámicos</div>
-          <button id="workerTemplateBtn" class="channel-row template-row" data-channel="worker_template" type="button">
-            <span class="agent-avatar role-worker" aria-hidden="true">⚙</span>
+          <button id="workerTemplateBtn" class="channel-row" data-channel="worker_template" type="button">
+            <span class="agent-avatar-wrap" aria-hidden="true">
+              <span class="agent-avatar role-worker">PW</span>
+            </span>
             <span class="channel-main">
               <span class="channel-name">Plantilla workers</span>
               <span id="workerTemplateSub" class="channel-sub">Configurar modelo y esfuerzo</span>
             </span>
           </button>
+        </div>
+
+        <div id="taskGroup" class="sidebar-group">
+          <div class="group-title group-title-row">
+            <span>Workers dinámicos</span>
+            <span id="taskAgentsCount" class="group-count hidden">0</span>
+          </div>
           <div id="taskAgentsList" class="agent-list"></div>
         </div>
       </aside>
 
-      <!-- Main pane: Chat stream / Member inline trigger / Worker template -->
+      <!-- Main pane: Chat stream / Unified OpenBot model bar / Worker template -->
       <section class="chat-pane" aria-label="Conversación">
         <header class="chat-header">
           <div class="chat-header-title">
@@ -84,15 +89,9 @@
           </div>
         </header>
 
-        <!-- Compact per-member model & account bar (opens OpenBot popover on click) -->
+        <!-- Unified per-role OpenBot model & account bar (Líder, Revisor, Plantilla workers y task:*) -->
         <div id="memberConfigBar" class="member-config-bar hidden" aria-label="Modelo, cuenta y esfuerzo del integrante">
           <div class="member-config-row">
-            <select id="memberRevModeSelect" class="field-select field-select-inline hidden" aria-label="Modo del revisor" title="Origen del modelo del revisor">
-              <option value="custom">Modelo propio</option>
-              <option value="same_worker">Igual a workers</option>
-              <option value="same_lead">Igual al líder</option>
-            </select>
-
             <button id="memberModelPickerBtn" class="model-trigger-pill" type="button" aria-haspopup="dialog" aria-expanded="false">
               <span id="memberTriggerIcon" class="model-trigger-icon" aria-hidden="true"></span>
               <span class="model-trigger-main">
@@ -118,61 +117,38 @@
           </div>
         </div>
 
-        <!-- Dedicated pane for configuring dynamic Workers BEFORE sending any task -->
+        <!-- Dedicated pane for configuring dynamic Worker policies (model picker is in the bar above, identical to Lead & Reviewer) -->
         <section id="workerTemplatePane" class="template-pane hidden" aria-label="Plantilla de workers dinámicos">
-          <div class="template-layout">
-            <div class="template-picker-col">
-              <div id="workerTemplatePickerMount" class="ob-embedded-host"></div>
-              <div id="wtSameAsLeadBanner" class="wt-inherited-card hidden">
-                <p>Los workers dinámicos están configurados para usar el <strong>mismo modelo, cuenta y esfuerzo que el líder</strong>.</p>
-                <p class="mono-muted">Desmarca «Usar mismo modelo que el líder» si quieres elegir un modelo barato propio para los workers.</p>
+          <form id="workerTemplateForm" class="template-policies-card template-policies-single">
+            <div class="tier-head">
+              <div>
+                <h2 class="template-title">Plantilla de Workers Dinámicos</h2>
+                <p class="tier-sub">Elige arriba el modelo, la cuenta y el esfuerzo igual que en el Líder o el Revisor. Cuando pidas trabajo en <strong>#equipo</strong>, cada worker que cree el líder aparecerá en <strong>Workers dinámicos</strong> heredando esta configuración.</p>
               </div>
             </div>
 
-            <form id="workerTemplateForm" class="template-policies-card">
-              <div class="tier-head">
-                <div>
-                  <h2 class="template-title">Políticas de Workers Dinámicos</h2>
-                  <p class="tier-sub">Cada worker que cree el líder (y el scout de solo lectura) heredará automáticamente el modelo elegido a la izquierda.</p>
-                </div>
-              </div>
-
-              <label class="checkbox-inline">
-                <input id="wtSameAsLead" type="checkbox" />
-                <span>Usar mismo modelo que el líder</span>
+            <div class="policies-stack">
+              <label class="tier-field">
+                <span>Máximo workers en paralelo</span>
+                <input id="wtMaxParallel" class="field-input" type="number" min="1" max="32" value="6" />
               </label>
-
-              <div class="policies-stack">
-                <label class="tier-field">
-                  <span>Máximo workers en paralelo</span>
-                  <input id="wtMaxParallel" class="field-input" type="number" min="1" max="32" value="6" />
-                </label>
-                <label class="tier-field">
-                  <span>Escalar al intermedio tras fallos</span>
-                  <input id="wtEscalateAfter" class="field-input" type="number" min="0" max="20" value="3" />
-                </label>
-                <label class="tier-field">
-                  <span>Dónde guardar</span>
-                  <select id="wtSaveScope" class="field-select">
-                    <option value="global">Perfil global (~/.config/agent-team/team.toml)</option>
-                    <option value="project">Este proyecto (.agent-team/team.toml)</option>
-                    <option value="memory">Solo esta sesión (sin escribir disco)</option>
-                  </select>
-                </label>
-              </div>
-
-              <label class="checkbox-inline">
-                <input id="wtScoutEnabled" type="checkbox" checked />
-                <span>Permitir scout barato de solo lectura (el líder ahorra tokens sin leer archivos grandes)</span>
+              <label class="tier-field">
+                <span>Escalar al Revisor / Escalador tras fallos</span>
+                <input id="wtEscalateAfter" class="field-input" type="number" min="0" max="20" value="3" />
               </label>
+            </div>
 
-              <div id="wtError" class="form-error hidden"></div>
+            <label class="checkbox-inline">
+              <input id="wtScoutEnabled" type="checkbox" checked />
+              <span>Permitir scout barato de solo lectura (el líder ahorra tokens sin leer archivos grandes)</span>
+            </label>
 
-              <div class="modal-foot">
-                <button id="wtSaveBtn" class="btn-primary" type="submit">Guardar políticas</button>
-              </div>
-            </form>
-          </div>
+            <div id="wtError" class="form-error hidden"></div>
+
+            <div class="modal-foot">
+              <button id="wtSaveBtn" class="btn-primary" type="submit">Guardar políticas</button>
+            </div>
+          </form>
         </section>
 
         <div id="streamContainer" class="stream-container">

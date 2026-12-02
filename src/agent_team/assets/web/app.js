@@ -39,6 +39,7 @@
     agentSearchInput: document.getElementById("agentSearchInput"),
     baseAgentsList: document.getElementById("baseAgentsList"),
     taskGroup: document.getElementById("taskGroup"),
+    taskAgentsCount: document.getElementById("taskAgentsCount"),
     workerTemplateBtn: document.getElementById("workerTemplateBtn"),
     workerTemplateSub: document.getElementById("workerTemplateSub"),
     taskAgentsList: document.getElementById("taskAgentsList"),
@@ -48,7 +49,6 @@
     agentDiffBtn: document.getElementById("agentDiffBtn"),
     chatHeaderMeta: document.getElementById("chatHeaderMeta"),
     memberConfigBar: document.getElementById("memberConfigBar"),
-    memberRevModeSelect: document.getElementById("memberRevModeSelect"),
     memberModelPickerBtn: document.getElementById("memberModelPickerBtn"),
     memberTriggerIcon: document.getElementById("memberTriggerIcon"),
     memberTriggerModel: document.getElementById("memberTriggerModel"),
@@ -57,13 +57,9 @@
     memberRevPolicySelect: document.getElementById("memberRevPolicySelect"),
     memberSaveScope: document.getElementById("memberSaveScope"),
     workerTemplatePane: document.getElementById("workerTemplatePane"),
-    workerTemplatePickerMount: document.getElementById("workerTemplatePickerMount"),
-    wtSameAsLeadBanner: document.getElementById("wtSameAsLeadBanner"),
     workerTemplateForm: document.getElementById("workerTemplateForm"),
-    wtSameAsLead: document.getElementById("wtSameAsLead"),
     wtMaxParallel: document.getElementById("wtMaxParallel"),
     wtEscalateAfter: document.getElementById("wtEscalateAfter"),
-    wtSaveScope: document.getElementById("wtSaveScope"),
     wtScoutEnabled: document.getElementById("wtScoutEnabled"),
     wtError: document.getElementById("wtError"),
     wtSaveBtn: document.getElementById("wtSaveBtn"),
@@ -364,14 +360,12 @@
       els.teamUnread.classList.add("hidden");
     }
 
-    // Worker template pinned row (always visible under Workers dinámicos!)
+    // Worker template pinned inside Equipo fijo (same fixed-team level as Líder & Revisor)
     if (els.workerTemplateBtn) {
       els.workerTemplateBtn.classList.toggle("active", state.activeChannel === "worker_template");
       const wt = state.workerTemplate;
       if (wt && els.workerTemplateSub) {
-        const modelLabel = wt.same_as_lead
-          ? "igual al líder"
-          : (wt.model || wt.preset || wt.adapter || "(default)");
+        const modelLabel = wt.model || wt.preset || wt.adapter || "(default)";
         const effortTag = wt.reasoning_effort ? ` (${wt.reasoning_effort})` : "";
         els.workerTemplateSub.textContent = `${modelLabel}${effortTag} · ×${wt.max_parallel || 6}`;
       }
@@ -380,11 +374,28 @@
     const query = state.agentQuery.trim().toLowerCase();
     const base = [];
     const tasks = [];
+    let totalTasks = 0;
+    let activeTasks = 0;
+    const activeStatuses = new Set(["thinking", "working", "running_tool", "verifying", "reviewing"]);
     Object.values(state.agents).forEach((ag) => {
+      if (isTaskAgent(ag)) {
+        totalTasks += 1;
+        if (activeStatuses.has(ag.status)) activeTasks += 1;
+      }
       if (!agentMatches(ag, query)) return;
       if (isTaskAgent(ag)) tasks.push(ag);
       else base.push(ag);
     });
+
+    if (els.taskAgentsCount) {
+      if (totalTasks > 0) {
+        els.taskAgentsCount.textContent = activeTasks > 0 ? `${activeTasks}/${totalTasks} activos` : String(totalTasks);
+        els.taskAgentsCount.classList.toggle("active", activeTasks > 0);
+        els.taskAgentsCount.classList.remove("hidden");
+      } else {
+        els.taskAgentsCount.classList.add("hidden");
+      }
+    }
 
     const mount = (list, container, emptyText) => {
       if (!list.length) {
@@ -398,7 +409,7 @@
     };
 
     mount(base, els.baseAgentsList, "Sin agentes fijos.");
-    mount(tasks, els.taskAgentsList, "El líder creará los workers aquí al pedir una tarea.");
+    mount(tasks, els.taskAgentsList, "Cuando pidas trabajo en #equipo, los workers creados por el líder aparecerán aquí.");
   }
 
   function renderMentionBar() {
@@ -506,13 +517,16 @@
     els.streamContainer.classList.toggle("hidden", isTemplate);
     els.composerWrap.classList.toggle("hidden", isTemplate);
     els.chatSearchInput.classList.toggle("hidden", isTemplate);
-    els.memberConfigBar.classList.toggle("hidden", isTeam || isTemplate);
+    els.memberConfigBar.classList.toggle("hidden", isTeam);
 
     if (isTemplate) {
-      els.chatTitle.textContent = "⚙ Plantilla de workers dinámicos";
-      els.chatSubtitle.textContent = "Modelo, esfuerzo y paralelismo por defecto que heredará cada worker que cree el líder";
-      els.agentDiffBtn.classList.add("hidden");
       const wt = state.workerTemplate;
+      const wtEff = wt && wt.reasoning_effort ? ` · esfuerzo ${wt.reasoning_effort}` : "";
+      els.chatTitle.textContent = "Plantilla workers";
+      els.chatSubtitle.textContent = wt
+        ? `${wt.preset || wt.adapter || "worker"} · ${wt.model || "(default)"}${wtEff} · se aplica a cada worker dinámico que cree el líder`
+        : "Modelo, cuenta y esfuerzo que heredará cada worker dinámico";
+      els.agentDiffBtn.classList.add("hidden");
       els.chatHeaderMeta.innerHTML = wt
         ? `<span class="meta-pill">hasta ${esc(wt.max_parallel || 6)} en paralelo</span>`
         : "";
@@ -662,6 +676,7 @@
     renderSidebar();
     renderMentionBar();
     renderMessages();
+    renderMemberTriggerPill();
     hydrateActiveConfigSurface(false);
   }
 
@@ -2083,9 +2098,7 @@
     const isTask = targetId.startsWith("task:");
     const scope = isTask
       ? "memory"
-      : isWt
-        ? (els.wtSaveScope.value || (modelsState.configView && modelsState.configView.config_scope) || "global")
-        : (els.memberSaveScope.value || (modelsState.configView && modelsState.configView.config_scope) || "global");
+      : (els.memberSaveScope.value || (modelsState.configView && modelsState.configView.config_scope) || "global");
 
     const payload = {
       account_id: selection.account_id || "",
@@ -2113,7 +2126,7 @@
       if (data.state) applyState(data.state);
       renderMemberTriggerPill();
       syncAllPickers();
-      const targetName = targetId === "worker_template" ? "Workers" : `@${targetId}`;
+      const targetName = targetId === "worker_template" ? "Plantilla workers" : `@${targetId}`;
       const prettyModel = cleanModelDisplayName(selection.model);
       const eff = selection.reasoning_effort ? ` (${EFFORT_LABELS[selection.reasoning_effort] || selection.reasoning_effort})` : "";
       toast(`${targetName} → ${prettyModel}${eff}`, "success");
@@ -2122,7 +2135,7 @@
     }
   }
 
-  // Popover state & instances
+  // Popover state & single unified OpenBot picker instance
   const popoverState = {
     open: false,
     anchorEl: null,
@@ -2135,14 +2148,8 @@
     onApply: (sel) => applyModelSelection(popoverState.targetId, sel),
   });
 
-  const wtEmbeddedPicker = createOpenBotPicker(els.workerTemplatePickerMount, {
-    getTargetSpec: () => getSpecForTarget("worker_template"),
-    onApply: (sel) => applyModelSelection("worker_template", sel),
-  });
-
   function syncAllPickers() {
     if (popoverState.open) popoverPicker.render();
-    if (state.activeChannel === "worker_template") wtEmbeddedPicker.render();
     renderMemberTriggerPill();
   }
 
@@ -2210,51 +2217,54 @@
     els.memberModelPickerBtn.setAttribute("aria-expanded", "false");
   }
 
+  function activeConfigTargetId() {
+    if (state.activeChannel === "worker_template") return "worker_template";
+    if (state.activeChannel.startsWith("agent:")) return state.activeChannel.slice("agent:".length);
+    return "";
+  }
+
   function renderMemberTriggerPill() {
-    if (!state.activeChannel.startsWith("agent:")) return;
-    const aid = state.activeChannel.slice("agent:".length);
-    const ag = state.agents[aid];
-    if (!ag) return;
+    const targetId = activeConfigTargetId();
+    if (!targetId) return;
 
     const cfg = modelsState.configView;
-    const isReviewer = aid === "reviewer";
-    const isTask = isTaskAgent(ag);
-    const spec = getSpecForTarget(aid);
+    const isTemplate = targetId === "worker_template";
+    const isReviewer = targetId === "reviewer";
+    const ag = !isTemplate ? state.agents[targetId] : null;
+    if (!isTemplate && !ag) return;
+    const isTask = Boolean(ag && isTaskAgent(ag));
+
+    const spec = getSpecForTarget(targetId);
     const acc = findAccountBySpec(spec);
 
-    els.memberRevModeSelect.classList.toggle("hidden", !isReviewer);
+    // Identical OpenBot model pill across Líder, Revisor / Escalador, Plantilla workers & task:*
+    els.memberModelPickerBtn.classList.remove("hidden");
     els.memberRevPolicySelect.classList.toggle("hidden", !isReviewer);
     els.memberSaveScope.classList.toggle("hidden", isTask);
 
     if (isReviewer && cfg) {
-      els.memberRevModeSelect.value = (cfg.tiers && cfg.tiers.reviewer && cfg.tiers.reviewer.mode) || "custom";
       els.memberRevPolicySelect.value = (cfg.policies && cfg.policies.review_mode) || "auto";
     }
     if (!isTask && cfg && !els.memberSaveScope.dataset.userChanged) {
       els.memberSaveScope.value = cfg.config_scope || "global";
     }
 
-    const hidePicker = isReviewer && els.memberRevModeSelect.value !== "custom";
-    els.memberModelPickerBtn.classList.toggle("hidden", hidePicker);
+    const fallbackPreset = isTemplate ? (state.workerTemplate?.preset || state.workerTemplate?.adapter) : (ag.preset || ag.adapter);
+    const fallbackModel = isTemplate ? (state.workerTemplate?.model || "") : (ag.model || "");
+    const fallbackEff = isTemplate ? (state.workerTemplate?.reasoning_effort || "") : (ag.reasoning_effort || "");
 
-    const iconKey = (acc && (acc.icon || acc.provider)) || spec.preset || ag.preset || ag.adapter;
+    const iconKey = (acc && (acc.icon || acc.provider)) || spec.preset || fallbackPreset;
     els.memberTriggerIcon.innerHTML = iconForProvider(iconKey);
-    els.memberTriggerModel.textContent = cleanModelDisplayName(spec.model || ag.model);
-    els.memberTriggerMeta.textContent = acc ? acc.title : (ag.preset || ag.adapter || "");
+    els.memberTriggerModel.textContent = cleanModelDisplayName(spec.model || fallbackModel);
+    els.memberTriggerMeta.textContent = acc ? acc.title : (fallbackPreset || "");
 
-    const eff = effortFromSpec(spec.model || ag.model, spec.reasoning_effort || ag.reasoning_effort);
+    const eff = effortFromSpec(spec.model || fallbackModel, spec.reasoning_effort || fallbackEff);
     if (eff) {
       els.memberTriggerEffort.textContent = EFFORT_LABELS[eff] || eff;
       els.memberTriggerEffort.classList.remove("hidden");
     } else {
       els.memberTriggerEffort.classList.add("hidden");
     }
-  }
-
-  function syncWtVisibility() {
-    const inherited = Boolean(els.wtSameAsLead.checked);
-    els.workerTemplatePickerMount.classList.toggle("hidden", inherited);
-    els.wtSameAsLeadBanner.classList.toggle("hidden", !inherited);
   }
 
   async function hydrateActiveConfigSurface(force = false) {
@@ -2271,34 +2281,22 @@
       [cfg] = await Promise.all([ensureModelsConfig(force), ensureAccounts(false)]);
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
-      if (channel === "worker_template") {
-        wtEmbeddedPicker.showError(msg, () => {
-          modelsState.loadedChannel = "";
-          hydrateActiveConfigSurface(true);
-        });
-      }
       toast(`No se pudo cargar configuración de modelos: ${msg}`, "error");
       return;
     }
 
+    const targetId = activeConfigTargetId();
     if (channel === "worker_template") {
       els.wtError.classList.add("hidden");
-      const wt = (cfg.tiers && cfg.tiers.worker) || {};
       const pol = cfg.policies || {};
-      els.wtSameAsLead.checked = Boolean(wt.same_as_lead);
       els.wtMaxParallel.value = String(pol.max_parallel ?? 6);
       els.wtEscalateAfter.value = String(pol.escalate_after ?? 3);
       els.wtScoutEnabled.checked = pol.scout_enabled !== false;
-      els.wtSaveScope.value = cfg.config_scope || "global";
-      syncWtVisibility();
-      wtEmbeddedPicker.syncToSpec(force);
-      return;
     }
 
-    if (channel.startsWith("agent:")) {
-      renderMemberTriggerPill();
-      const aid = channel.slice("agent:".length);
-      const acc = findAccountBySpec(getSpecForTarget(aid));
+    renderMemberTriggerPill();
+    if (targetId) {
+      const acc = findAccountBySpec(getSpecForTarget(targetId));
       if (acc) {
         discoverForAccount(acc, false)
           .then(() => renderMemberTriggerPill())
@@ -2309,22 +2307,20 @@
 
   async function applyReviewerInlinePolicy() {
     if (state.activeChannel !== "agent:reviewer") return;
-    renderMemberTriggerPill();
-    const mode = els.memberRevModeSelect.value;
     const review_mode = els.memberRevPolicySelect.value;
     const save_scope = els.memberSaveScope.value || "global";
     try {
       const res = await fetch("/api/agents/reviewer/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, review_mode, save_scope }),
+        body: JSON.stringify({ review_mode, save_scope }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       modelsState.configView = data.config || null;
       if (data.state) applyState(data.state);
       renderMemberTriggerPill();
-      toast("Configuración de @reviewer actualizada", "success");
+      toast("Política de @reviewer actualizada", "success");
     } catch (err) {
       toast(`No se pudo actualizar @reviewer: ${err.message || err}`, "error");
     }
@@ -2336,11 +2332,10 @@
     els.wtSaveBtn.disabled = true;
     try {
       const payload = {
-        same_as_lead: Boolean(els.wtSameAsLead.checked),
         max_parallel: Number(els.wtMaxParallel.value) || 6,
         escalate_after: Number(els.wtEscalateAfter.value) || 0,
         scout_enabled: Boolean(els.wtScoutEnabled.checked),
-        save_scope: els.wtSaveScope.value,
+        save_scope: els.memberSaveScope.value || "global",
       };
       const res = await fetch("/api/agents/worker_template/config", {
         method: "POST",
@@ -2371,9 +2366,9 @@
   on(els.workerTemplateBtn, "click", () => selectChannel("worker_template"));
 
   on(els.memberModelPickerBtn, "click", () => {
-    if (!state.activeChannel.startsWith("agent:")) return;
-    const aid = state.activeChannel.slice("agent:".length);
-    openModelPopover(els.memberModelPickerBtn, aid, false);
+    const targetId = activeConfigTargetId();
+    if (!targetId) return;
+    openModelPopover(els.memberModelPickerBtn, targetId, false);
   });
 
   on(els.accountsBtn, "click", () => {
@@ -2394,15 +2389,9 @@
     });
   });
 
-  on(els.memberRevModeSelect, "change", applyReviewerInlinePolicy);
   on(els.memberRevPolicySelect, "change", applyReviewerInlinePolicy);
   on(els.memberSaveScope, "change", () => { els.memberSaveScope.dataset.userChanged = "1"; });
-
   on(els.workerTemplateForm, "submit", submitWorkerTemplatePolicies);
-  on(els.wtSameAsLead, "change", () => {
-    syncWtVisibility();
-    els.workerTemplateForm.requestSubmit();
-  });
 
   on(document, "mousedown", (ev) => {
     if (!popoverState.open) return;
