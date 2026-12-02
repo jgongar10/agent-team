@@ -242,7 +242,7 @@ body { overflow: hidden; }
   grid-template-columns: var(--sidebar-col) minmax(0, 1fr);
 }
 .workbench > * { min-width: 0; }
-.workbench.sidebar-collapsed { --sidebar-col: 0px; }
+.workbench.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
 .workbench.sidebar-collapsed .sidebar { display: none; }
 
 /* Sidebar */

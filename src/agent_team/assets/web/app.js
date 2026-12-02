@@ -205,8 +205,10 @@
 
   function toggleSidebarPane() {
     if (!els.workbench) return;
+    closeModelPopover();
     if (window.innerWidth > 760) {
-      els.workbench.classList.toggle("sidebar-collapsed");
+      const collapsed = els.workbench.classList.toggle("sidebar-collapsed");
+      if (els.toggleSidebarBtn) els.toggleSidebarBtn.setAttribute("aria-pressed", collapsed ? "true" : "false");
       closeDrawers();
       return;
     }

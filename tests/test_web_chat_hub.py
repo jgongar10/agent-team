@@ -515,6 +515,11 @@ class WebAndChatHubTests(unittest.TestCase):
         # 4. Stylesheet is dark-only and defines OpenBot-style two-column panel & 2-column workbench.
         self.assertNotIn(':root[data-theme="light"]', css)
         self.assertNotIn(".changes-bar", css)
+        self.assertIn(
+            ".workbench.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }",
+            css,
+            "collapsing the sidebar must collapse the grid to 1 full-width column so chat-pane never shrinks to 0px",
+        )
         required_css_tokens = [
             "color-scheme: dark;",
             ".drawer-open",
