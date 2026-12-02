@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent_team import agy_auth, git_ops
+from agent_team.accounts import AccountStore
 from agent_team.chat_hub import ChatHub
 from agent_team.config import HTTP_PRESETS, build_mock_config, find_config_path, load_config
-from agent_team.model_discovery import ModelOption, discover_models
+from agent_team.model_discovery import ModelOption, discover_models, group_models_for_picker
 from agent_team.models import utc_now_iso
 
 RECENT_PROJECTS_LIMIT = 12
@@ -102,6 +103,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         agy_status_fn: Callable[[], dict[str, Any]] | None = None,
         agy_login_fn: Callable[..., dict[str, Any]] | None = None,
         agy_api_key_fn: Callable[..., dict[str, Any]] | None = None,
+        account_store: AccountStore | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.hub = hub
@@ -116,33 +118,98 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._agy_status_fn = agy_status_fn or agy_auth.get_agy_status
         self._agy_login_fn = agy_login_fn or agy_auth.launch_agy_login
         self._agy_api_key_fn = agy_api_key_fn or agy_auth.configure_agy_gemini_api_key
-        self._models_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        if account_store is not None:
+            self.account_store = account_store
+        elif any(fn is not None for fn in (agy_status_fn, agy_login_fn, agy_api_key_fn)):
+            self.account_store = AccountStore(
+                accounts_file=hub.account_store.accounts_file,
+                profiles_dir=hub.account_store.profiles_dir,
+                agy_status_fn=self._agy_status_fn,
+                agy_login_fn=self._agy_login_fn,
+                agy_api_key_fn=self._agy_api_key_fn,
+            )
+        else:
+            self.account_store = hub.account_store
+        hub.account_store = self.account_store
+        self._models_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
         self._agy_status_cache: tuple[float, dict[str, Any]] | None = None
+        self._accounts_cache: tuple[float, dict[str, Any]] | None = None
         super().__init__(server_address, _RequestHandler)
+
+    def _active_hub_providers(self) -> set[str]:
+        active: set[str] = set()
+        if self.hub.dry_run:
+            active.add("mock")
+        for spec in self.hub.config.agents.values():
+            if spec.adapter == "mock":
+                active.add("mock")
+            elif spec.preset:
+                active.add(spec.preset)
+        return active
+
+    def get_accounts_payload(self, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not refresh and self._accounts_cache and (now - self._accounts_cache[0]) < 20.0:
+            return self._accounts_cache[1]
+        payload = self.account_store.list_accounts_with_status(
+            include_providers=self._active_hub_providers()
+        )
+        self._accounts_cache = (now, payload)
+        if refresh:
+            self._agy_status_cache = None
+        return payload
+
+    def handle_add_account(self, body: dict[str, Any]) -> dict[str, Any]:
+        res = self.account_store.add_account(body)
+        self._accounts_cache = None
+        self._models_cache.clear()
+        res["accounts_view"] = self.get_accounts_payload(refresh=True)
+        return res
+
+    def handle_delete_account(self, account_id: str) -> dict[str, Any]:
+        res = self.account_store.delete_account(account_id)
+        self._accounts_cache = None
+        self._models_cache.clear()
+        res["accounts_view"] = self.get_accounts_payload(refresh=True)
+        return res
+
+    def handle_account_login(self, account_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        res = self.account_store.launch_login(account_id, body)
+        self._accounts_cache = None
+        self._agy_status_cache = None
+        self._models_cache.clear()
+        if not res.get("launched"):
+            res["accounts_view"] = self.get_accounts_payload(refresh=True)
+        return res
 
     def discover_models_payload(
         self,
         adapter: str,
         preset: str,
         *,
+        account_id: str = "",
         refresh: bool = False,
     ) -> dict[str, Any]:
-        adapter_norm = (adapter or "cli").strip().lower()
-        preset_norm = (preset or "").strip().lower()
-        cache_key = (adapter_norm, preset_norm)
+        acc_id = (account_id or "").strip()
+        overlay = self.account_store.runtime_overlay(acc_id) if acc_id else {}
+        adapter_norm = (adapter or str(overlay.get("adapter") or "cli")).strip().lower()
+        preset_norm = (preset or str(overlay.get("preset") or "")).strip().lower()
+        cache_key = (adapter_norm, preset_norm, acc_id)
         now = time.monotonic()
         if not refresh:
             cached = self._models_cache.get(cache_key)
             if cached and (now - cached[0]) < 60.0:
                 return cached[1]
 
-        api_base = None
-        api_key_env = None
+        api_base = str(overlay.get("api_base") or "") or None
+        api_key_env = str(overlay.get("api_key_env") or "") or None
         api_style = "openai"
+        extra_env = dict(overlay.get("env", {})) if isinstance(overlay.get("env"), dict) else None
         if adapter_norm == "http" and preset_norm in HTTP_PRESETS:
             pdef = HTTP_PRESETS[preset_norm]
-            api_base = str(pdef["api_base"])
-            api_key_env = str(pdef["api_key_env"]) if pdef["api_key_env"] else None
+            api_base = api_base or str(pdef["api_base"])
+            if not api_key_env and pdef["api_key_env"]:
+                api_key_env = str(pdef["api_key_env"])
             api_style = str(pdef["api_style"])
 
         options, source = self._discover_models_fn(
@@ -151,12 +218,15 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             api_base=api_base,
             api_key_env=api_key_env,
             api_style=api_style,
+            extra_env=extra_env,
         )
         payload = {
             "adapter": adapter_norm,
             "preset": preset_norm,
+            "account_id": acc_id,
             "source": source,
             "models": [{"id": m.id, "label": m.label} for m in options],
+            "grouped_models": group_models_for_picker(options, preset=preset_norm),
         }
         self._models_cache[cache_key] = (now, payload)
         return payload
@@ -168,13 +238,19 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         payload = self._agy_status_fn()
         self._agy_status_cache = (now, payload)
         if refresh:
-            self._models_cache.pop(("cli", "antigravity"), None)
+            self._accounts_cache = None
+            for k in list(self._models_cache):
+                if k[0] == "cli" and k[1] == "antigravity":
+                    self._models_cache.pop(k, None)
         return payload
 
     def handle_agy_login(self, body: dict[str, Any]) -> dict[str, Any]:
         mode = str(body.get("mode", "oauth")).strip().lower()
         self._agy_status_cache = None
-        self._models_cache.pop(("cli", "antigravity"), None)
+        self._accounts_cache = None
+        for k in list(self._models_cache):
+            if k[0] == "cli" and k[1] == "antigravity":
+                self._models_cache.pop(k, None)
         if mode == "oauth":
             return self._agy_login_fn(switch_account=bool(body.get("switch_account", False)))
         if mode == "gemini_api_key":
@@ -203,7 +279,13 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         else:
             cfg_path = find_config_path(repo_root)
             config = load_config(cfg_path)
-        return ChatHub(repo_root=repo_root, config=config, dry_run=template.dry_run, config_path=cfg_path)
+        return ChatHub(
+            repo_root=repo_root,
+            config=config,
+            dry_run=template.dry_run,
+            config_path=cfg_path,
+            account_store=self.account_store,
+        )
 
     def list_projects(self) -> dict[str, Any]:
         """Return the active project, recent projects, and sibling git repos."""
@@ -417,11 +499,20 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/models/discover":
             qs = urllib.parse.parse_qs(parsed.query)
-            adapter = qs.get("adapter", ["cli"])[0]
+            adapter = qs.get("adapter", [""])[0]
             preset = qs.get("preset", [""])[0]
+            account_id = qs.get("account_id", [""])[0]
             refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-            payload = self.server.discover_models_payload(adapter, preset, refresh=refresh)
+            payload = self.server.discover_models_payload(
+                adapter, preset, account_id=account_id, refresh=refresh
+            )
             self._send_json(200, payload)
+            return
+
+        if path == "/api/accounts":
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(200, self.server.get_accounts_payload(refresh=refresh))
             return
 
         if path == "/api/agy/status":
@@ -570,6 +661,25 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 result = self.server.handle_agy_login(body)
                 self._send_json(200, result)
                 return
+
+            if path == "/api/accounts":
+                result = self.server.handle_add_account(body)
+                self._send_json(201, result)
+                return
+
+            if path.startswith("/api/accounts/") and path.endswith("/login"):
+                encoded_id = path[len("/api/accounts/") : -len("/login")]
+                account_id = urllib.parse.unquote(encoded_id)
+                result = self.server.handle_account_login(account_id, body)
+                self._send_json(200, result)
+                return
+
+            if path.startswith("/api/accounts/") and path.endswith("/delete"):
+                encoded_id = path[len("/api/accounts/") : -len("/delete")]
+                account_id = urllib.parse.unquote(encoded_id)
+                result = self.server.handle_delete_account(account_id)
+                self._send_json(200, result)
+                return
         except git_ops.MergeConflictError as exc:
             self._send_json(
                 409, {"error": str(exc), "conflicted_files": exc.conflicted_files}
@@ -595,6 +705,23 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
 
+        self._send_json(404, {"error": f"Not found: {path}"})
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/accounts/"):
+            account_id = urllib.parse.unquote(path[len("/api/accounts/") :]).strip()
+            try:
+                result = self.server.handle_delete_account(account_id)
+            except KeyError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, result)
+            return
         self._send_json(404, {"error": f"Not found: {path}"})
 
     def _write_project_changed(self, repo_root: Path) -> None:
@@ -675,6 +802,7 @@ def create_web_server(
     agy_status_fn: Callable[[], dict[str, Any]] | None = None,
     agy_login_fn: Callable[..., dict[str, Any]] | None = None,
     agy_api_key_fn: Callable[..., dict[str, Any]] | None = None,
+    account_store: AccountStore | None = None,
 ) -> AgentTeamHTTPServer:
     """Create a bound AgentTeamHTTPServer ready to serve."""
     return AgentTeamHTTPServer(
@@ -686,6 +814,7 @@ def create_web_server(
         agy_status_fn=agy_status_fn,
         agy_login_fn=agy_login_fn,
         agy_api_key_fn=agy_api_key_fn,
+        account_store=account_store,
     )
 
 

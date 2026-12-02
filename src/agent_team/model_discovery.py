@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from typing import Any
 
 from agent_team.config import HTTP_PRESETS
+
+_EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<effort>low|medium|high|xhigh|max)$", re.IGNORECASE)
+_EFFORT_LABEL_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
+_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+_EFFORT_DEFAULT_PREF = ("high", "medium", "xhigh", "max", "low")
 
 
 @dataclass(frozen=True)
@@ -144,15 +151,23 @@ def parse_ollama_list_output(output: str) -> list[ModelOption]:
     return models
 
 
-def _run_quick_cmd(argv: list[str], timeout: float = 8.0) -> str:
+def _run_quick_cmd(
+    argv: list[str],
+    timeout: float = 8.0,
+    extra_env: dict[str, str] | None = None,
+) -> str:
     if not shutil.which(argv[0]):
         return ""
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             argv,
             text=True,
             capture_output=True,
             timeout=timeout,
+            env=env,
             check=False,
         )
         if proc.returncode != 0:
@@ -201,15 +216,20 @@ def discover_models(
     api_key_env: str | None = None,
     api_style: str = "openai",
     allow_network: bool = True,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[list[ModelOption], str]:
     """Return (models, source_label) discovered live or from curated fallbacks."""
     if adapter == "cli":
         if preset == "antigravity":
-            live = parse_agy_models_output(_run_quick_cmd(["agy", "models"], timeout=8.0))
+            live = parse_agy_models_output(
+                _run_quick_cmd(["agy", "models"], timeout=8.0, extra_env=extra_env)
+            )
             if live:
                 return live, "agy models"
         elif preset == "opencode":
-            live = parse_opencode_models_output(_run_quick_cmd(["opencode", "models"], timeout=8.0))
+            live = parse_opencode_models_output(
+                _run_quick_cmd(["opencode", "models"], timeout=8.0, extra_env=extra_env)
+            )
             if live:
                 return live, "opencode models"
 
@@ -218,7 +238,9 @@ def discover_models(
 
     if adapter == "http":
         if preset == "ollama":
-            live = parse_ollama_list_output(_run_quick_cmd(["ollama", "list"], timeout=5.0))
+            live = parse_ollama_list_output(
+                _run_quick_cmd(["ollama", "list"], timeout=5.0, extra_env=extra_env)
+            )
             if live:
                 return live, "ollama list"
             if allow_network and api_base:
@@ -240,6 +262,60 @@ def discover_models(
         return curated, "sugeridos"
 
     return [], ""
+
+
+def group_models_for_picker(
+    models: list[ModelOption],
+    *,
+    preset: str | None = None,
+) -> list[dict[str, Any]]:
+    """Collapse effort-suffixed model variants (e.g. `agy`) into clean picker rows."""
+    collapse_efforts = (preset or "").strip().lower() == "antigravity"
+    groups: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+
+    for item in models:
+        match = _EFFORT_SUFFIX_RE.match(item.id) if collapse_efforts else None
+        if match:
+            base = match.group("base")
+            effort = match.group("effort").lower()
+            clean_label = _EFFORT_LABEL_RE.sub("", item.label or "").strip() or base
+            entry = by_key.get(base)
+            if entry is None:
+                entry = {
+                    "key": base,
+                    "label": clean_label,
+                    "default_id": item.id,
+                    "variants": {},
+                    "efforts": [],
+                }
+                by_key[base] = entry
+                groups.append(entry)
+            entry["variants"][effort] = item.id
+        else:
+            display_label = item.label.strip() if item.label and item.label != item.id else item.id
+            groups.append(
+                {
+                    "key": item.id,
+                    "label": display_label,
+                    "sub": item.id if display_label != item.id else "",
+                    "default_id": item.id,
+                    "variants": {},
+                    "efforts": [],
+                }
+            )
+
+    for entry in groups:
+        variants = entry["variants"]
+        if variants:
+            entry["efforts"] = [e for e in _EFFORT_ORDER if e in variants]
+            for pref in _EFFORT_DEFAULT_PREF:
+                if pref in variants:
+                    entry["default_id"] = variants[pref]
+                    break
+            entry.setdefault("sub", "")
+
+    return groups
 
 
 def filter_models(models: list[ModelOption], query: str) -> list[ModelOption]:

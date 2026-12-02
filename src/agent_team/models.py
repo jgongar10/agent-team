@@ -19,6 +19,7 @@ class AgentSpec:
     name: str
     adapter: str = "cli"  # "cli" | "http" | "mock"
     preset: str | None = None
+    account_id: str | None = None
     command: list[str] = field(default_factory=list)
     input_mode: str = "stdin"  # "stdin" | "arg" | "file"
     shell: bool = False

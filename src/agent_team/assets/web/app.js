@@ -49,28 +49,18 @@
     chatHeaderMeta: document.getElementById("chatHeaderMeta"),
     memberConfigBar: document.getElementById("memberConfigBar"),
     memberRevModeSelect: document.getElementById("memberRevModeSelect"),
-    memberModelControls: document.getElementById("memberModelControls"),
-    memberProviderSelect: document.getElementById("memberProviderSelect"),
-    memberRefreshModelsBtn: document.getElementById("memberRefreshModelsBtn"),
-    memberModelFilter: document.getElementById("memberModelFilter"),
-    memberModelSelect: document.getElementById("memberModelSelect"),
-    memberModelManual: document.getElementById("memberModelManual"),
-    memberEffortSelect: document.getElementById("memberEffortSelect"),
+    memberModelPickerBtn: document.getElementById("memberModelPickerBtn"),
+    memberTriggerIcon: document.getElementById("memberTriggerIcon"),
+    memberTriggerModel: document.getElementById("memberTriggerModel"),
+    memberTriggerMeta: document.getElementById("memberTriggerMeta"),
+    memberTriggerEffort: document.getElementById("memberTriggerEffort"),
     memberRevPolicySelect: document.getElementById("memberRevPolicySelect"),
     memberSaveScope: document.getElementById("memberSaveScope"),
-    memberSaveBtn: document.getElementById("memberSaveBtn"),
-    memberConfigHint: document.getElementById("memberConfigHint"),
     workerTemplatePane: document.getElementById("workerTemplatePane"),
+    workerTemplatePickerMount: document.getElementById("workerTemplatePickerMount"),
+    wtSameAsLeadBanner: document.getElementById("wtSameAsLeadBanner"),
     workerTemplateForm: document.getElementById("workerTemplateForm"),
     wtSameAsLead: document.getElementById("wtSameAsLead"),
-    wtFieldsWrap: document.getElementById("wtFieldsWrap"),
-    wtProviderSelect: document.getElementById("wtProviderSelect"),
-    wtRefreshModelsBtn: document.getElementById("wtRefreshModelsBtn"),
-    wtEffortSelect: document.getElementById("wtEffortSelect"),
-    wtModelFilter: document.getElementById("wtModelFilter"),
-    wtModelSelect: document.getElementById("wtModelSelect"),
-    wtModelsSource: document.getElementById("wtModelsSource"),
-    wtModelManual: document.getElementById("wtModelManual"),
     wtMaxParallel: document.getElementById("wtMaxParallel"),
     wtEscalateAfter: document.getElementById("wtEscalateAfter"),
     wtSaveScope: document.getElementById("wtSaveScope"),
@@ -87,21 +77,12 @@
     composerInput: document.getElementById("composerInput"),
     delegationToggleWrap: document.getElementById("delegationToggleWrap"),
     delegationToggle: document.getElementById("delegationToggle"),
-    agyModalBtn: document.getElementById("agyModalBtn"),
-    agyBtnDot: document.getElementById("agyBtnDot"),
-    agyBtnText: document.getElementById("agyBtnText"),
-    agyModal: document.getElementById("agyModal"),
-    closeAgyModalBtn: document.getElementById("closeAgyModalBtn"),
-    agyStatusBadge: document.getElementById("agyStatusBadge"),
-    agyStatusDetail: document.getElementById("agyStatusDetail"),
-    agyLoginBtn: document.getElementById("agyLoginBtn"),
-    agyRefreshBtn: document.getElementById("agyRefreshBtn"),
-    agyQuotaList: document.getElementById("agyQuotaList"),
-    agyLoginNotice: document.getElementById("agyLoginNotice"),
-    agyApiKeyInput: document.getElementById("agyApiKeyInput"),
-    agyApiKeySaveBtn: document.getElementById("agyApiKeySaveBtn"),
-    agyApiKeyClearBtn: document.getElementById("agyApiKeyClearBtn"),
-    agyModalError: document.getElementById("agyModalError"),
+    accountsBtn: document.getElementById("accountsBtn"),
+    accountsBtnDot: document.getElementById("accountsBtnDot"),
+    accountsBtnText: document.getElementById("accountsBtnText"),
+    modelAccountPopover: document.getElementById("modelAccountPopover"),
+    popoverTargetBar: document.getElementById("popoverTargetBar"),
+    openbotPopoverMount: document.getElementById("openbotPopoverMount"),
     diffModal: document.getElementById("diffModal"),
     diffModalTitle: document.getElementById("diffModalTitle"),
     diffModalSub: document.getElementById("diffModalSub"),
@@ -673,6 +654,7 @@
 
   // ---------------------------------------------------------------- Channels & State
   function selectChannel(channel) {
+    closeModelPopover();
     state.activeChannel = channel;
     state.forceScroll = true;
     state.unreadByChannel[channel] = 0;
@@ -1099,27 +1081,86 @@
   on(els.useBrowsePathBtn, "click", () => { if (projectView.browsePath) selectProject(projectView.browsePath); });
   on(els.manualPathForm, "submit", (ev) => { ev.preventDefault(); const p = els.manualPathInput.value.trim(); if (p) browseTo(p); });
 
-  // ---------------------------------------------------------------- Per-Member Model/Effort, Worker Template & agy Auth
-  const modelsState = {
-    configView: null,
-    providers: [],
-    discovered: {}, // "cli:antigravity" -> { source, models: [{id, label}] }
-    loadedChannel: "",
-    agyStatus: null,
-    agyPollTimer: null,
-    agyPollRemaining: 0,
+  // ---------------------------------------------------------------- OpenBot-style Models & Accounts Panel
+  const PROVIDER_ICONS = {
+    claude:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="12" y1="3" x2="12" y2="21"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/><line x1="18.4" y1="5.6" x2="5.6" y2="18.4"/><line x1="7.5" y1="3.8" x2="16.5" y2="20.2"/><line x1="20.2" y1="7.5" x2="3.8" y2="16.5"/></svg>',
+    codex:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1"/><path d="M12 3.2a4.3 4.3 0 0 1 4.1 3l2.9 1.7a4.3 4.3 0 0 1 1.4 5.8l-1.5 2.6a4.3 4.3 0 0 1-5.8 1.5l-1.1-.6"/><path d="M12 20.8a4.3 4.3 0 0 1-4.1-3L5 16.1a4.3 4.3 0 0 1-1.4-5.8l1.5-2.6a4.3 4.3 0 0 1 5.8-1.5l1.1.6"/><path d="M9.3 8.9l5.4-3.1M14.7 15.1l-5.4 3.1M9.3 15.1V8.9M14.7 8.9v6.2"/></svg>',
+    opencode:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="5" y="4" width="14" height="16" rx="2"/><rect x="9.2" y="8.5" width="5.6" height="6.8" rx="0.8" fill="currentColor" stroke="none"/></svg>',
+    gemini:
+      '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2c.5 4.8 4.4 8.7 9.2 9.2-4.8.5-8.7 4.4-9.2 9.2-.5-4.8-4.4-8.7-9.2-9.2 4.8-.5 8.7-4.4 9.2-9.2z"/></svg>',
+    ollama:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3L12 3z"/><path d="M12 12l7.5-4.7M12 12v9M12 12L4.5 7.3"/></svg>',
+    openrouter:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.2" fill="currentColor"/><circle cx="17.5" cy="6.5" r="2.2" fill="currentColor"/><circle cx="17.5" cy="17.5" r="2.2" fill="currentColor"/><path d="M8.2 11.1L15.3 7.4M8.2 12.9l7.1 3.7"/></svg>',
+    aider:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 8 10 12 5 16"/><line x1="12" y1="16" x2="19" y2="16"/></svg>',
+    mock:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="7"/><path d="M9.5 12h5M12 9.5v5"/></svg>',
   };
 
-  function providerKeyOf(spec) {
-    if (!spec) return "mock:mock";
-    if (spec.adapter === "mock") return "mock:mock";
-    return `${spec.adapter || "cli"}:${spec.preset || ""}`;
+  const EFFORT_LABELS = {
+    "": "Auto",
+    low: "Bajo",
+    medium: "Medio",
+    high: "Alto",
+    xhigh: "Extra alto",
+    max: "Máximo",
+  };
+  const ALL_EFFORTS = ["", "low", "medium", "high", "xhigh", "max"];
+  const CHEVRON_UD_SVG =
+    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 6 8 3 11 6"/><polyline points="5 10 8 13 11 10"/></svg>';
+
+  function iconForProvider(iconOrPreset) {
+    const k = String(iconOrPreset || "").toLowerCase();
+    if (k === "antigravity" || k === "gemini") return PROVIDER_ICONS.gemini;
+    if (k === "anthropic" || k === "claude") return PROVIDER_ICONS.claude;
+    if (k === "openai" || k === "codex") return PROVIDER_ICONS.codex;
+    return PROVIDER_ICONS[k] || PROVIDER_ICONS.mock;
   }
 
-  function splitProviderKey(key) {
-    const idx = String(key || "").indexOf(":");
-    if (idx < 0) return { adapter: "mock", preset: "" };
-    return { adapter: key.slice(0, idx), preset: key.slice(idx + 1) };
+  function cleanModelDisplayName(modelId) {
+    const raw = String(modelId || "").trim();
+    if (!raw || raw === "(default CLI)") return "Modelo por defecto";
+    for (const entry of Object.values(modelsState.discovered)) {
+      const grouped = entry && entry.grouped_models;
+      if (!Array.isArray(grouped)) continue;
+      for (const g of grouped) {
+        if (g.key === raw || g.default_id === raw || Object.values(g.variants || {}).includes(raw)) {
+          return g.label || raw;
+        }
+      }
+    }
+    return raw;
+  }
+
+  function effortFromSpec(modelId, effortVal) {
+    const eff = String(effortVal || "").trim().toLowerCase();
+    if (eff) return eff;
+    const m = String(modelId || "").match(/-(low|medium|high|xhigh|max)$/i);
+    return m ? m[1].toLowerCase() : "";
+  }
+
+  const modelsState = {
+    configView: null,
+    accounts: [],
+    providersCatalog: [],
+    discovered: {}, // account_id -> { adapter, preset, source, models, grouped_models }
+    loadedChannel: "",
+    loginPollTimer: null,
+    loginPollRemaining: 0,
+    loginPollAccountId: "",
+  };
+
+  function stopAccountLoginPoll() {
+    if (modelsState.loginPollTimer) {
+      window.clearInterval(modelsState.loginPollTimer);
+      modelsState.loginPollTimer = null;
+    }
+    modelsState.loginPollRemaining = 0;
+    modelsState.loginPollAccountId = "";
   }
 
   async function ensureModelsConfig(force = false) {
@@ -1128,132 +1169,1031 @@
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     modelsState.configView = data;
-    modelsState.providers = data.providers || [];
     return data;
   }
 
-  function populateProviderSelect(selectEl, selectedKey) {
-    const ready = modelsState.providers.filter((p) => p.available);
-    const other = modelsState.providers.filter((p) => !p.available);
-    const ordered = [...ready, ...other];
-    const hasSelected = ordered.some((p) => p.key === selectedKey);
-    const opts = ordered.map((p) => {
-      const mark = p.available ? "✓" : "○";
-      return `<option value="${esc(p.key)}">${mark} ${esc(p.label)} · ${esc(p.hint)}</option>`;
-    });
-    if (selectedKey && !hasSelected) {
-      opts.unshift(`<option value="${esc(selectedKey)}">${esc(selectedKey)} (actual)</option>`);
+  function updateTopbarAccountsBadge() {
+    if (!els.accountsBtn) return;
+    const accs = modelsState.accounts || [];
+    if (!accs.length) return;
+    const authed = accs.filter((a) => a.authenticated && a.provider !== "mock");
+    const agy = accs.find((a) => a.provider === "antigravity" && a.is_default);
+    if (authed.length > 0) {
+      els.accountsBtn.className = "accounts-pill-btn connected";
+      els.accountsBtnText.textContent = `Cuentas (${authed.length})`;
+    } else if (agy && !agy.installed) {
+      els.accountsBtn.className = "accounts-pill-btn warn";
+      els.accountsBtnText.textContent = "Cuentas · Configurar";
+    } else {
+      els.accountsBtn.className = "accounts-pill-btn warn";
+      els.accountsBtnText.textContent = "Cuentas · Iniciar sesión";
     }
-    selectEl.innerHTML = opts.join("");
-    if (selectedKey) selectEl.value = selectedKey;
   }
 
-  function renderModelSelectOptions(refs, desiredModel) {
-    const key = refs.provider.value;
-    const { adapter } = splitProviderKey(key);
-    const current = desiredModel !== undefined ? String(desiredModel || "") : String(refs.select.value || "");
+  async function ensureAccounts(force = false) {
+    if (!force && modelsState.accounts.length) return modelsState.accounts;
+    const res = await fetch(`/api/accounts?refresh=${force ? "1" : "0"}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    modelsState.accounts = data.accounts || [];
+    modelsState.providersCatalog = data.providers || [];
+    updateTopbarAccountsBadge();
+    return modelsState.accounts;
+  }
 
-    if (adapter === "mock") {
-      refs.select.innerHTML = '<option value="">(simulador local sin modelo)</option>';
-      refs.select.disabled = true;
-      refs.filter.disabled = true;
-      refs.manual.disabled = true;
-      refs.effort.disabled = true;
-      if (refs.source) refs.source.textContent = "offline";
-      return;
+  async function discoverForAccount(acc, forceRefresh = false) {
+    if (!acc) return null;
+    if (acc.adapter === "mock") {
+      const mockPayload = {
+        adapter: "mock",
+        preset: "",
+        account_id: acc.id,
+        source: "offline",
+        models: [],
+        grouped_models: [
+          { key: "", label: "Simulador local (sin tokens)", sub: "mock", default_id: "", variants: {}, efforts: [] },
+        ],
+      };
+      modelsState.discovered[acc.id] = mockPayload;
+      return mockPayload;
+    }
+    if (!forceRefresh && modelsState.discovered[acc.id]) {
+      return modelsState.discovered[acc.id];
+    }
+    const qs = new URLSearchParams({
+      adapter: acc.adapter || "cli",
+      preset: acc.preset || "",
+      account_id: acc.id || "",
+      refresh: forceRefresh ? "1" : "0",
+    });
+    const res = await fetch(`/api/models/discover?${qs.toString()}`);
+    const data = await res.json();
+    if (res.ok) {
+      modelsState.discovered[acc.id] = data;
+      return data;
+    }
+    return null;
+  }
+
+  function findAccountBySpec(spec) {
+    const accs = modelsState.accounts || [];
+    if (!accs.length) return null;
+    if (spec && spec.account_id) {
+      const exact = accs.find((a) => a.id === spec.account_id);
+      if (exact) return exact;
+    }
+    if (spec) {
+      const adapter = spec.adapter || "cli";
+      const preset = spec.preset || "";
+      const byPreset = accs.find((a) => a.adapter === adapter && a.preset === preset);
+      if (byPreset) return byPreset;
+    }
+    return accs.find((a) => a.authenticated) || accs[0];
+  }
+
+  function getSpecForTarget(targetId) {
+    const cfg = modelsState.configView;
+    if (targetId === "lead") {
+      return (cfg && cfg.tiers && cfg.tiers.lead) || state.agents.lead || {};
+    }
+    if (targetId === "reviewer") {
+      return (cfg && cfg.tiers && cfg.tiers.reviewer) || state.agents.reviewer || {};
+    }
+    if (targetId === "worker_template") {
+      return (cfg && cfg.tiers && cfg.tiers.worker) || state.workerTemplate || {};
+    }
+    const ag = state.agents[targetId];
+    if (ag) {
+      return {
+        adapter: ag.adapter,
+        preset: ag.preset === ag.adapter ? "" : ag.preset,
+        account_id: ag.account_id || "",
+        model: ag.model === "(default CLI)" ? "" : ag.model,
+        reasoning_effort: ag.reasoning_effort || "",
+      };
+    }
+    return {};
+  }
+
+  // Reusable OpenBot Two-Column Model & Account Picker Component
+  function createOpenBotPicker(mountEl, opts) {
+    const picker = {
+      selectedAccountId: "",
+      searchQuery: "",
+      addMode: false,
+      addProvider: "codex",
+      authExpandedFor: {}, // account_id -> bool
+      notices: {}, // account_id -> string
+      loadingAccountId: "",
+      dom: {},
+    };
+
+    // Build stable DOM skeleton once so typing in search NEVER loses focus
+    mountEl.innerHTML = `
+      <div class="ob-panel">
+        <div class="ob-rail">
+          <div class="ob-rail-list"></div>
+          <button class="ob-rail-add" type="button" title="Añadir cuenta o proveedor" aria-label="Añadir cuenta o proveedor">+</button>
+        </div>
+        <div class="ob-main" data-accent="neutral">
+          <div class="ob-browse-view" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+            <div class="ob-head">
+              <div class="ob-head-info">
+                <div class="ob-title">Cargando…</div>
+                <div class="ob-subtitle"></div>
+              </div>
+              <div class="ob-head-actions">
+                <button class="ob-icon-btn ob-btn-refresh" type="button" title="Comprobar cuenta y recargar modelos">↻</button>
+                <button class="ob-icon-btn ob-btn-auth" type="button" title="Gestionar sesión y cuota">⚙</button>
+              </div>
+            </div>
+            <div class="ob-auth-slot"></div>
+            <div class="ob-search-wrap">
+              <input class="ob-search" type="search" placeholder="Buscar modelos" aria-label="Buscar modelos" />
+            </div>
+            <div class="ob-model-list" role="radiogroup" aria-label="Modelos disponibles"></div>
+            <div class="ob-footer">
+              <span class="ob-footer-label">Esfuerzo</span>
+              <div class="ob-effort-wrap">
+                <select class="ob-effort-select" aria-label="Esfuerzo de razonamiento"></select>
+                <span class="ob-effort-chev" aria-hidden="true">${CHEVRON_UD_SVG}</span>
+              </div>
+            </div>
+          </div>
+          <div class="ob-add-view hidden"></div>
+        </div>
+      </div>
+    `;
+
+    picker.dom = {
+      railList: mountEl.querySelector(".ob-rail-list"),
+      railAdd: mountEl.querySelector(".ob-rail-add"),
+      main: mountEl.querySelector(".ob-main"),
+      browseView: mountEl.querySelector(".ob-browse-view"),
+      title: mountEl.querySelector(".ob-title"),
+      subtitle: mountEl.querySelector(".ob-subtitle"),
+      refreshBtn: mountEl.querySelector(".ob-btn-refresh"),
+      authToggleBtn: mountEl.querySelector(".ob-btn-auth"),
+      authSlot: mountEl.querySelector(".ob-auth-slot"),
+      searchInput: mountEl.querySelector(".ob-search"),
+      modelList: mountEl.querySelector(".ob-model-list"),
+      effortSelect: mountEl.querySelector(".ob-effort-select"),
+      addView: mountEl.querySelector(".ob-add-view"),
+    };
+
+    function currentAccount() {
+      const accs = modelsState.accounts || [];
+      return accs.find((a) => a.id === picker.selectedAccountId) || accs[0] || null;
     }
 
-    refs.select.disabled = false;
-    refs.filter.disabled = false;
-    refs.manual.disabled = false;
-    refs.effort.disabled = false;
+    function activeSpec() {
+      return (opts.getTargetSpec && opts.getTargetSpec()) || {};
+    }
 
-    const entry = modelsState.discovered[key];
-    const allModels = entry ? entry.models || [] : [];
-    const tokens = String(refs.filter.value || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const filtered = tokens.length
-      ? allModels.filter((m) => {
-          const hay = `${m.id} ${m.label || ""}`.toLowerCase();
-          return tokens.every((t) => hay.includes(t));
+    function matchSelectedGroup(acc, grouped, spec) {
+      if (!acc || !spec) return null;
+      const sameAccount =
+        spec.account_id
+          ? spec.account_id === acc.id
+          : (spec.adapter === acc.adapter && (spec.preset || "") === (acc.preset || ""));
+      if (!sameAccount) return null;
+      const curModel = String(spec.model || "").trim();
+      for (const g of grouped) {
+        if (g.default_id === curModel || g.key === curModel) return g;
+        if (g.variants && Object.values(g.variants).includes(curModel)) return g;
+      }
+      return null;
+    }
+
+    function renderRail() {
+      const accs = modelsState.accounts || [];
+      picker.dom.railList.innerHTML = accs
+        .map((acc) => {
+          const isActive = !picker.addMode && acc.id === picker.selectedAccountId;
+          const badgeNum =
+            acc.provider_count > 1
+              ? `<span class="ob-rail-num">${esc(acc.account_number)}</span>`
+              : "";
+          const warnDot = acc.needs_attention ? '<span class="ob-rail-dot" title="Requiere inicio de sesión o API Key"></span>' : "";
+          const tip = `${acc.title} — ${acc.status_label}`;
+          return `
+            <button
+              class="ob-rail-item accent-${esc(acc.accent || "neutral")} ${isActive ? "active" : ""}"
+              data-acc-id="${esc(acc.id)}"
+              type="button"
+              title="${esc(tip)}"
+              aria-label="${esc(tip)}"
+            >
+              ${iconForProvider(acc.icon || acc.provider)}
+              ${warnDot}
+              ${badgeNum}
+            </button>`;
         })
-      : allModels;
+        .join("");
 
-    const opts = [];
-    if (adapter === "cli") {
-      opts.push('<option value="">(modelo por defecto del CLI)</option>');
+      picker.dom.railAdd.classList.toggle("active", picker.addMode);
+
+      picker.dom.railList.querySelectorAll(".ob-rail-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          picker.addMode = false;
+          picker.selectedAccountId = btn.dataset.accId;
+          picker.searchQuery = "";
+          picker.dom.searchInput.value = "";
+          renderAll();
+          loadAccountModels(false);
+        });
+      });
     }
-    const ids = new Set(filtered.map((m) => m.id));
-    if (current && current !== "(default CLI)" && !ids.has(current)) {
-      opts.push(`<option value="${esc(current)}">${esc(current)} (actual)</option>`);
+
+    function renderAuthDrawer(acc) {
+      const expanded = !acc.authenticated || Boolean(picker.authExpandedFor[acc.id]);
+      picker.dom.authToggleBtn.classList.toggle("active", Boolean(picker.authExpandedFor[acc.id]));
+      if (!expanded || acc.provider === "mock") {
+        picker.dom.authSlot.innerHTML = "";
+        return;
+      }
+
+      const notice = picker.notices[acc.id] || "";
+      const quotaHtml =
+        Array.isArray(acc.quota) && acc.quota.length
+          ? `<div class="ob-quota-row">${acc.quota
+              .map((q) => {
+                const win = String(q.window || "").replace(/ Limit Remaining/i, "").trim();
+                return `<span class="ob-quota-pill">${esc(q.group)} · ${esc(win)}: <strong>${esc(q.remaining)}</strong></span>`;
+              })
+              .join("")}</div>`
+          : "";
+
+      let controlsHtml = "";
+      if (acc.provider === "antigravity" && acc.is_default) {
+        const loginLabel = acc.authenticated ? "Cambiar cuenta (/logout)" : "Iniciar sesión en agy";
+        const loginCls = acc.authenticated ? "btn-ghost btn-compact" : "btn-primary btn-compact";
+        controlsHtml = `
+          <div class="ob-auth-actions">
+            <button class="${loginCls}" data-auth-action="oauth" type="button" ${acc.installed ? "" : "disabled"}>${esc(loginLabel)}</button>
+            <button class="btn-ghost btn-compact" data-auth-action="check" type="button">↻ Comprobar</button>
+          </div>
+          <div class="ob-apikey-row">
+            <input class="ob-apikey-input" type="password" autocomplete="off" placeholder="O usa GEMINI_API_KEY (solo sesión)…" />
+            <button class="btn-ghost btn-compact" data-auth-action="agy_key" type="button">API Key</button>
+            ${acc.auth_mode === "gemini_api_key" ? '<button class="btn-ghost btn-compact" data-auth-action="agy_oauth_mode" type="button">OAuth</button>' : ""}
+          </div>`;
+      } else if (acc.login_kind === "cli_oauth") {
+        const loginLabel = acc.authenticated ? "Cambiar cuenta" : `Iniciar sesión en ${acc.provider_label}`;
+        const loginCls = acc.authenticated ? "btn-ghost btn-compact" : "btn-primary btn-compact";
+        controlsHtml = `
+          <div class="ob-auth-actions">
+            <button class="${loginCls}" data-auth-action="oauth" type="button" ${acc.installed ? "" : "disabled"}>${esc(loginLabel)}</button>
+            <button class="btn-ghost btn-compact" data-auth-action="check" type="button">↻ Comprobar</button>
+            ${acc.can_delete ? '<button class="btn-ghost btn-compact btn-danger" data-auth-action="delete" type="button">Eliminar</button>' : ""}
+          </div>`;
+      } else if (acc.login_kind === "api_key" || (acc.provider === "antigravity" && !acc.is_default)) {
+        controlsHtml = `
+          <div class="ob-apikey-row">
+            <input class="ob-apikey-input" type="password" autocomplete="off" placeholder="${esc(acc.api_key_env || "API_KEY")} (solo en memoria)…" />
+            <button class="btn-primary btn-compact" data-auth-action="api_key" type="button">Aplicar</button>
+          </div>
+          <div class="ob-auth-actions">
+            <button class="btn-ghost btn-compact" data-auth-action="check" type="button">↻ Comprobar</button>
+            ${acc.can_delete ? '<button class="btn-ghost btn-compact btn-danger" data-auth-action="delete" type="button">Eliminar</button>' : ""}
+          </div>`;
+      } else if (acc.can_delete) {
+        controlsHtml = `
+          <div class="ob-auth-actions">
+            <button class="btn-ghost btn-compact btn-danger" data-auth-action="delete" type="button">Eliminar cuenta</button>
+          </div>`;
+      }
+
+      picker.dom.authSlot.innerHTML = `
+        <div class="ob-auth-drawer ${acc.authenticated ? "" : "warn"}">
+          <div class="ob-auth-detail">${esc(acc.detail || acc.status_label)}</div>
+          ${quotaHtml}
+          ${controlsHtml}
+          ${notice ? `<div class="ob-notice">${esc(notice)}</div>` : ""}
+        </div>`;
+
+      const apiInput = picker.dom.authSlot.querySelector(".ob-apikey-input");
+      picker.dom.authSlot.querySelectorAll("[data-auth-action]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const action = btn.dataset.authAction;
+          if (action === "check") {
+            await refreshAccountsAndModels(acc.id);
+            return;
+          }
+          if (action === "delete") {
+            await deleteAccountFromPicker(acc.id);
+            return;
+          }
+          if (action === "oauth") {
+            await triggerAccountLogin(acc, { mode: "oauth", switch_account: Boolean(acc.authenticated) });
+            return;
+          }
+          if (action === "agy_key") {
+            const key = apiInput ? apiInput.value.trim() : "";
+            await triggerAccountLogin(acc, { mode: "gemini_api_key", api_key: key });
+            return;
+          }
+          if (action === "agy_oauth_mode") {
+            await triggerAccountLogin(acc, { mode: "clear_api_key_mode" });
+            return;
+          }
+          if (action === "api_key") {
+            const key = apiInput ? apiInput.value.trim() : "";
+            await triggerAccountLogin(acc, { mode: "api_key", api_key: key });
+          }
+        });
+      });
     }
-    filtered.forEach((m) => {
-      const txt = m.label && m.label !== m.id ? `${m.id} — ${m.label}` : m.id;
-      opts.push(`<option value="${esc(m.id)}">${esc(txt)}</option>`);
+
+    function renderEffortFooter(acc, selectedGroup) {
+      const spec = activeSpec();
+      const selEl = picker.dom.effortSelect;
+      if (!acc || acc.adapter === "mock") {
+        selEl.innerHTML = '<option value="">Auto</option>';
+        selEl.disabled = true;
+        return;
+      }
+      selEl.disabled = false;
+      const availableEfforts =
+        selectedGroup && Array.isArray(selectedGroup.efforts) && selectedGroup.efforts.length
+          ? selectedGroup.efforts
+          : ALL_EFFORTS;
+      const curEffort = effortFromSpec(spec.model, spec.reasoning_effort);
+      selEl.innerHTML = availableEfforts
+        .map((val) => `<option value="${esc(val)}">${esc(EFFORT_LABELS[val] || val)}</option>`)
+        .join("");
+      if (availableEfforts.includes(curEffort)) {
+        selEl.value = curEffort;
+      } else if (availableEfforts.includes("high")) {
+        selEl.value = "high";
+      } else {
+        selEl.value = availableEfforts[0] || "";
+      }
+    }
+
+    function renderModelsList(acc) {
+      const entry = modelsState.discovered[acc.id];
+      const spec = activeSpec();
+      if (!entry && picker.loadingAccountId === acc.id) {
+        picker.dom.modelList.innerHTML = '<div class="ob-empty">Cargando modelos…</div>';
+        renderEffortFooter(acc, null);
+        return;
+      }
+      const grouped = entry && Array.isArray(entry.grouped_models) ? entry.grouped_models : [];
+      const selectedGroup = matchSelectedGroup(acc, grouped, spec);
+      renderEffortFooter(acc, selectedGroup);
+
+      const query = picker.searchQuery.trim().toLowerCase();
+      const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+      const filtered = tokens.length
+        ? grouped.filter((g) => {
+            const hay = `${g.label || ""} ${g.key || ""} ${g.default_id || ""}`.toLowerCase();
+            return tokens.every((t) => hay.includes(t));
+          })
+        : grouped;
+
+      const sameAcc =
+        spec.account_id
+          ? spec.account_id === acc.id
+          : (spec.adapter === acc.adapter && (spec.preset || "") === (acc.preset || ""));
+      const currentRawModel = sameAcc ? String(spec.model || "").trim() : "";
+
+      const rows = filtered.map((g) => {
+        const isSel = Boolean(
+          selectedGroup
+            ? selectedGroup.key === g.key
+            : (sameAcc && currentRawModel && (g.default_id === currentRawModel || g.key === currentRawModel))
+        );
+        const subHtml = g.sub ? `<span class="ob-model-sub">${esc(g.sub)}</span>` : "";
+        return `
+          <button
+            class="ob-model-row ${isSel ? "selected" : ""}"
+            data-group-key="${esc(g.key)}"
+            type="button"
+            role="radio"
+            aria-checked="${isSel ? "true" : "false"}"
+          >
+            <span class="ob-radio" aria-hidden="true"></span>
+            <span class="ob-model-text">
+              <span class="ob-model-label">${esc(g.label || g.default_id)}</span>
+              ${subHtml}
+            </span>
+          </button>`;
+      });
+
+      // Keep custom model selected visible if not in discovered list
+      if (sameAcc && currentRawModel && !selectedGroup && !tokens.length) {
+        rows.unshift(`
+          <button class="ob-model-row selected" data-custom-id="${esc(currentRawModel)}" type="button" role="radio" aria-checked="true">
+            <span class="ob-radio" aria-hidden="true"></span>
+            <span class="ob-model-text">
+              <span class="ob-model-label">${esc(currentRawModel)}</span>
+              <span class="ob-model-sub">modelo actual</span>
+            </span>
+          </button>`);
+      }
+
+      // Allow selecting typed manual model ID cleanly if user typed something custom
+      const trimmedRaw = picker.searchQuery.trim();
+      if (trimmedRaw && acc.adapter !== "mock" && !filtered.some((g) => g.default_id === trimmedRaw || g.key === trimmedRaw)) {
+        rows.push(`
+          <button class="ob-model-row" data-custom-id="${esc(trimmedRaw)}" type="button" role="radio" aria-checked="false">
+            <span class="ob-radio" aria-hidden="true"></span>
+            <span class="ob-model-text">
+              <span class="ob-model-label">Usar «${esc(trimmedRaw)}»</span>
+              <span class="ob-model-sub">ID de modelo manual</span>
+            </span>
+          </button>`);
+      }
+
+      if (!rows.length) {
+        picker.dom.modelList.innerHTML = `<div class="ob-empty">${
+          query ? `Sin modelos para «${esc(picker.searchQuery)}».` : "No se encontraron modelos en esta cuenta."
+        }</div>`;
+        return;
+      }
+
+      picker.dom.modelList.innerHTML = rows.join("");
+      picker.dom.modelList.querySelectorAll(".ob-model-row").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const gKey = btn.dataset.groupKey;
+          const customId = btn.dataset.customId;
+          const chosenEffort = String(picker.dom.effortSelect.value || "").trim();
+          let resolvedModel = customId !== undefined ? customId : "";
+          let resolvedEffort = chosenEffort;
+
+          if (gKey !== undefined) {
+            const g = grouped.find((item) => item.key === gKey);
+            if (g) {
+              if (g.variants && Object.keys(g.variants).length) {
+                if (chosenEffort && g.variants[chosenEffort]) {
+                  resolvedModel = g.variants[chosenEffort];
+                  resolvedEffort = chosenEffort;
+                } else {
+                  resolvedModel = g.default_id;
+                  resolvedEffort = effortFromSpec(g.default_id, "");
+                }
+              } else {
+                resolvedModel = g.default_id;
+              }
+            }
+          }
+
+          if (opts.onApply) {
+            opts.onApply({
+              account_id: acc.id,
+              adapter: acc.adapter,
+              preset: acc.preset,
+              model: resolvedModel,
+              reasoning_effort: resolvedEffort,
+              api_base: acc.api_base || "",
+              api_key_env: acc.api_key_env || "",
+            });
+          }
+        });
+      });
+    }
+
+    function renderAddAccountView() {
+      const catalog = modelsState.providersCatalog || [];
+      const chosen = catalog.find((p) => p.provider === picker.addProvider) || catalog[0];
+      if (chosen) picker.addProvider = chosen.provider;
+
+      const tiles = catalog
+        .map(
+          (p) => `
+          <button class="ob-prov-tile ${p.provider === picker.addProvider ? "active" : ""}" data-add-prov="${esc(p.provider)}" type="button">
+            ${iconForProvider(p.icon || p.provider)}
+            <span>${esc(p.label)}</span>
+          </button>`
+        )
+        .join("");
+
+      let extraFields = "";
+      let note = "";
+      if (chosen) {
+        if (chosen.supports_multi_oauth) {
+          note = `Se creará un perfil aislado oficial para ${chosen.label} y podrás iniciar sesión con otra cuenta sin afectar la principal.`;
+          extraFields = `
+            <label class="checkbox-inline">
+              <input class="ob-add-launch" type="checkbox" checked />
+              <span>Abrir inicio de sesión oficial al crear</span>
+            </label>`;
+        } else if (chosen.provider === "antigravity") {
+          note =
+            "Tu cuenta OAuth principal de `agy` queda intacta. Las cuentas adicionales de Antigravity usan el modo oficial `agy --settings` con su propia `GEMINI_API_KEY` (solo en memoria).";
+          extraFields = `
+            <label class="tier-field">
+              <span>Variable de entorno (opcional)</span>
+              <input class="field-input ob-add-env" type="text" placeholder="GEMINI_API_KEY_2" spellcheck="false" />
+            </label>
+            <label class="tier-field">
+              <span>Gemini API Key (solo sesión, nunca se guarda en disco)</span>
+              <input class="field-input ob-add-key" type="password" autocomplete="off" placeholder="AIza…" />
+            </label>`;
+        } else if (chosen.provider === "ollama") {
+          note = "Conecta un servidor Ollama local o remoto en tu red.";
+          extraFields = `
+            <label class="tier-field">
+              <span>URL de la API</span>
+              <input class="field-input ob-add-base" type="text" value="http://127.0.0.1:11434/v1" spellcheck="false" />
+            </label>`;
+        } else if (chosen.login_kind === "api_key") {
+          note = `Añade otra cuenta de ${chosen.label}. La API Key se mantiene solo en memoria para esta sesión.`;
+          extraFields = `
+            <label class="tier-field">
+              <span>Variable de entorno (opcional)</span>
+              <input class="field-input ob-add-env" type="text" placeholder="${esc((chosen.api_key_env || "API_KEY") + "_2")}" spellcheck="false" />
+            </label>
+            <label class="tier-field">
+              <span>API Key (opcional, solo sesión)</span>
+              <input class="field-input ob-add-key" type="password" autocomplete="off" placeholder="sk-…" />
+            </label>
+            <label class="tier-field">
+              <span>URL base (opcional)</span>
+              <input class="field-input ob-add-base" type="text" placeholder="${esc(chosen.api_base || "")}" spellcheck="false" />
+            </label>`;
+        }
+      }
+
+      picker.dom.addView.innerHTML = `
+        <div class="ob-add-head">
+          <span class="ob-add-title">Añadir cuenta</span>
+          <button class="btn-ghost btn-compact ob-add-back" type="button">← Volver</button>
+        </div>
+        <div class="ob-provider-grid">${tiles}</div>
+        <form class="ob-add-fields">
+          <label class="tier-field">
+            <span>Nombre de la cuenta</span>
+            <input class="field-input ob-add-label" type="text" placeholder="Ej. Personal 2, Trabajo, Cuenta 2…" />
+          </label>
+          <label class="tier-field">
+            <span>Correo o nota (opcional)</span>
+            <input class="field-input ob-add-sub" type="text" placeholder="usuario@dominio.com" />
+          </label>
+          ${extraFields}
+          ${note ? `<div class="ob-add-note">${esc(note)}</div>` : ""}
+          <div class="form-error ob-add-err hidden"></div>
+          <div class="ob-add-actions">
+            <button class="btn-ghost btn-compact ob-add-cancel" type="button">Cancelar</button>
+            <button class="btn-primary btn-compact ob-add-submit" type="submit">Crear cuenta</button>
+          </div>
+        </form>
+      `;
+
+      picker.dom.addView.querySelectorAll("[data-add-prov]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          picker.addProvider = btn.dataset.addProv;
+          renderAddAccountView();
+        });
+      });
+
+      const closeAdd = () => {
+        picker.addMode = false;
+        renderAll();
+      };
+      picker.dom.addView.querySelector(".ob-add-back")?.addEventListener("click", closeAdd);
+      picker.dom.addView.querySelector(".ob-add-cancel")?.addEventListener("click", closeAdd);
+
+      picker.dom.addView.querySelector(".ob-add-fields")?.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const form = ev.currentTarget;
+        const errBox = form.querySelector(".ob-add-err");
+        const submitBtn = form.querySelector(".ob-add-submit");
+        errBox.classList.add("hidden");
+        submitBtn.disabled = true;
+        try {
+          const payload = {
+            provider: picker.addProvider,
+            label: form.querySelector(".ob-add-label")?.value.trim() || "",
+            subtitle: form.querySelector(".ob-add-sub")?.value.trim() || "",
+            api_key_env: form.querySelector(".ob-add-env")?.value.trim() || "",
+            api_key: form.querySelector(".ob-add-key")?.value.trim() || "",
+            api_base: form.querySelector(".ob-add-base")?.value.trim() || "",
+          };
+          const launchAfter = Boolean(form.querySelector(".ob-add-launch")?.checked);
+          const res = await fetch("/api/accounts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.accounts_view) {
+            modelsState.accounts = data.accounts_view.accounts || [];
+            modelsState.providersCatalog = data.accounts_view.providers || [];
+            updateTopbarAccountsBadge();
+          }
+          const created = data.account;
+          picker.addMode = false;
+          if (created && created.id) {
+            picker.selectedAccountId = created.id;
+          }
+          syncAllPickers();
+          toast(`Cuenta «${created ? created.title : payload.provider}» añadida`, "success");
+          if (created && launchAfter && created.login_kind === "cli_oauth") {
+            await triggerAccountLogin(created, { mode: "oauth", switch_account: false });
+          } else {
+            await loadAccountModels(true);
+          }
+        } catch (err) {
+          errBox.textContent = err.message || String(err);
+          errBox.classList.remove("hidden");
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+    }
+
+    async function triggerAccountLogin(acc, payload) {
+      try {
+        const res = await fetch(`/api/accounts/${encodeURIComponent(acc.id)}/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        picker.notices[acc.id] = data.message || "Acción completada.";
+        if (data.accounts_view) {
+          modelsState.accounts = data.accounts_view.accounts || [];
+          modelsState.providersCatalog = data.accounts_view.providers || [];
+          updateTopbarAccountsBadge();
+          delete modelsState.discovered[acc.id];
+          syncAllPickers();
+          await loadAccountModels(true);
+          toast(data.message || "Cuenta actualizada", "success");
+          return;
+        }
+        renderAll();
+        toast(data.launched ? `Abierto login de ${acc.provider_label}` : (data.message || "Revisa la terminal"), data.launched ? "info" : "warning");
+
+        if (data.launched) {
+          const wasAuthed = Boolean(acc.authenticated);
+          stopAccountLoginPoll();
+          modelsState.loginPollAccountId = acc.id;
+          modelsState.loginPollRemaining = 40;
+          modelsState.loginPollTimer = window.setInterval(async () => {
+            modelsState.loginPollRemaining -= 1;
+            if (modelsState.loginPollRemaining <= 0) {
+              stopAccountLoginPoll();
+              return;
+            }
+            try {
+              await ensureAccounts(true);
+              const fresh = modelsState.accounts.find((a) => a.id === acc.id);
+              if (fresh && fresh.authenticated && !wasAuthed) {
+                stopAccountLoginPoll();
+                picker.notices[acc.id] = `✓ Sesión iniciada en ${fresh.title}.`;
+                delete modelsState.discovered[acc.id];
+                syncAllPickers();
+                await loadAccountModels(true);
+                toast(`Sesión iniciada en ${fresh.title}`, "success");
+              } else {
+                syncAllPickers();
+              }
+            } catch (_e) {}
+          }, 3000);
+        }
+      } catch (err) {
+        picker.notices[acc.id] = `Error: ${err.message || err}`;
+        renderAll();
+        toast(`Error al iniciar sesión: ${err.message || err}`, "error");
+      }
+    }
+
+    async function deleteAccountFromPicker(accountId) {
+      try {
+        const res = await fetch(`/api/accounts/${encodeURIComponent(accountId)}/delete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (data.accounts_view) {
+          modelsState.accounts = data.accounts_view.accounts || [];
+          modelsState.providersCatalog = data.accounts_view.providers || [];
+          updateTopbarAccountsBadge();
+        }
+        delete modelsState.discovered[accountId];
+        picker.selectedAccountId = (modelsState.accounts[0] && modelsState.accounts[0].id) || "";
+        syncAllPickers();
+        toast("Cuenta eliminada", "info");
+      } catch (err) {
+        toast(`No se pudo eliminar: ${err.message || err}`, "error");
+      }
+    }
+
+    async function refreshAccountsAndModels(accountId) {
+      try {
+        await ensureAccounts(true);
+        if (accountId) delete modelsState.discovered[accountId];
+        syncAllPickers();
+        await loadAccountModels(true);
+      } catch (err) {
+        toast(`No se pudo actualizar: ${err.message || err}`, "error");
+      }
+    }
+
+    async function loadAccountModels(forceRefresh = false) {
+      const acc = currentAccount();
+      if (!acc) return;
+      if (!forceRefresh && modelsState.discovered[acc.id]) {
+        renderModelsList(acc);
+        return;
+      }
+      picker.loadingAccountId = acc.id;
+      renderModelsList(acc);
+      try {
+        await discoverForAccount(acc, forceRefresh);
+      } catch (_e) {
+      } finally {
+        if (picker.loadingAccountId === acc.id) picker.loadingAccountId = "";
+        const fresh = currentAccount();
+        if (fresh && fresh.id === acc.id) renderModelsList(fresh);
+        renderMemberTriggerPill();
+      }
+    }
+
+    function renderAll() {
+      const accs = modelsState.accounts || [];
+      if (!picker.selectedAccountId || !accs.some((a) => a.id === picker.selectedAccountId)) {
+        const matched = findAccountBySpec(activeSpec());
+        picker.selectedAccountId = matched ? matched.id : (accs[0] ? accs[0].id : "");
+      }
+      renderRail();
+
+      if (picker.addMode) {
+        picker.dom.main.dataset.accent = "neutral";
+        picker.dom.browseView.classList.add("hidden");
+        picker.dom.addView.classList.remove("hidden");
+        renderAddAccountView();
+        return;
+      }
+
+      picker.dom.addView.classList.add("hidden");
+      picker.dom.browseView.classList.remove("hidden");
+
+      const acc = currentAccount();
+      if (!acc) {
+        picker.dom.title.textContent = "Sin cuentas";
+        picker.dom.subtitle.textContent = "";
+        picker.dom.modelList.innerHTML = '<div class="ob-empty">Cargando cuentas…</div>';
+        return;
+      }
+
+      picker.dom.main.dataset.accent = acc.accent || "neutral";
+      picker.dom.title.textContent = acc.title;
+      picker.dom.subtitle.textContent = acc.subtitle || acc.status_label || "";
+      renderAuthDrawer(acc);
+      renderModelsList(acc);
+    }
+
+    // Wire static controls inside skeleton
+    on(picker.dom.railAdd, "click", () => {
+      const acc = currentAccount();
+      if (acc && acc.provider !== "mock") picker.addProvider = acc.provider;
+      picker.addMode = !picker.addMode;
+      renderAll();
     });
-    if (!filtered.length && adapter === "http" && !current) {
-      opts.push('<option value="">(escribe el ID manual)</option>');
-    }
-    refs.select.innerHTML = opts.join("");
-    if (current && current !== "(default CLI)") {
-      refs.select.value = current;
-    } else if (adapter === "http" && filtered.length) {
-      refs.select.value = filtered[0].id;
-    }
 
-    if (refs.source) {
-      refs.source.textContent = entry
-        ? (entry.source ? `${entry.source} · ${filtered.length}/${allModels.length}` : `${filtered.length} modelos`)
-        : "cargando…";
-    }
+    on(picker.dom.refreshBtn, "click", () => {
+      const acc = currentAccount();
+      if (acc) refreshAccountsAndModels(acc.id);
+    });
+
+    on(picker.dom.authToggleBtn, "click", () => {
+      const acc = currentAccount();
+      if (!acc) return;
+      picker.authExpandedFor[acc.id] = !picker.authExpandedFor[acc.id];
+      renderAuthDrawer(acc);
+    });
+
+    on(picker.dom.searchInput, "input", () => {
+      picker.searchQuery = picker.dom.searchInput.value || "";
+      const acc = currentAccount();
+      if (acc) renderModelsList(acc);
+    });
+
+    on(picker.dom.effortSelect, "change", () => {
+      const acc = currentAccount();
+      if (!acc || acc.adapter === "mock") return;
+      const newEffort = String(picker.dom.effortSelect.value || "").trim();
+      const spec = activeSpec();
+      const entry = modelsState.discovered[acc.id];
+      const grouped = entry && Array.isArray(entry.grouped_models) ? entry.grouped_models : [];
+      const selectedGroup = matchSelectedGroup(acc, grouped, spec);
+      let modelToSend = String(spec.model || "").trim();
+      if (selectedGroup && selectedGroup.variants && Object.keys(selectedGroup.variants).length) {
+        modelToSend = selectedGroup.variants[newEffort] || selectedGroup.default_id;
+      } else if (!selectedGroup) {
+        // Effort changed on a different account than currently active -> pick its first model or wait
+        const sameAcc =
+          spec.account_id
+            ? spec.account_id === acc.id
+            : (spec.adapter === acc.adapter && (spec.preset || "") === (acc.preset || ""));
+        if (!sameAcc) return;
+      }
+      if (opts.onApply) {
+        opts.onApply({
+          account_id: acc.id,
+          adapter: acc.adapter,
+          preset: acc.preset,
+          model: modelToSend,
+          reasoning_effort: newEffort,
+          api_base: acc.api_base || "",
+          api_key_env: acc.api_key_env || "",
+        });
+      }
+    });
+
+    return {
+      syncToSpec(forceDiscover = false) {
+        picker.addMode = false;
+        const matched = findAccountBySpec(activeSpec());
+        if (matched) picker.selectedAccountId = matched.id;
+        picker.searchQuery = "";
+        picker.dom.searchInput.value = "";
+        renderAll();
+        loadAccountModels(forceDiscover);
+      },
+      render() {
+        renderAll();
+      },
+    };
   }
 
-  async function loadModelsInto(refs, desiredModel, forceRefresh = false) {
-    const key = refs.provider.value;
-    const { adapter, preset } = splitProviderKey(key);
-    if (adapter === "mock") {
-      renderModelSelectOptions(refs, "");
-      return;
-    }
-    if (!forceRefresh && modelsState.discovered[key]) {
-      renderModelSelectOptions(refs, desiredModel);
-      return;
-    }
-    if (refs.source) refs.source.textContent = "cargando modelos…";
+  // Apply model/account/effort changes cleanly to any member or worker_template
+  async function applyModelSelection(targetId, selection) {
+    const isReviewer = targetId === "reviewer";
+    const isWt = targetId === "worker_template";
+    const isTask = targetId.startsWith("task:");
+    const scope = isTask
+      ? "memory"
+      : isWt
+        ? (els.wtSaveScope.value || (modelsState.configView && modelsState.configView.config_scope) || "global")
+        : (els.memberSaveScope.value || (modelsState.configView && modelsState.configView.config_scope) || "global");
+
+    const payload = {
+      account_id: selection.account_id || "",
+      adapter: selection.adapter,
+      preset: selection.preset || "",
+      model: selection.model || "",
+      reasoning_effort: selection.reasoning_effort || "",
+      ...(selection.api_base ? { api_base: selection.api_base } : {}),
+      ...(selection.api_key_env ? { api_key_env: selection.api_key_env } : {}),
+      ...(isReviewer ? { mode: "custom", review_mode: els.memberRevPolicySelect.value || "auto" } : {}),
+      ...(isWt ? { same_as_lead: false } : {}),
+      save_scope: scope,
+    };
+
     try {
-      const url = `/api/models/discover?adapter=${encodeURIComponent(adapter)}&preset=${encodeURIComponent(preset)}&refresh=${forceRefresh ? "1" : "0"}`;
-      const res = await fetch(url);
+      const res = await fetch(`/api/agents/${encodeURIComponent(targetId)}/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
       const data = await res.json();
-      if (res.ok) modelsState.discovered[key] = data;
-    } catch (_e) {}
-    renderModelSelectOptions(refs, desiredModel);
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      modelsState.configView = data.config || null;
+      modelsState.loadedChannel = "";
+      if (data.state) applyState(data.state);
+      renderMemberTriggerPill();
+      syncAllPickers();
+      const targetName = targetId === "worker_template" ? "Workers" : `@${targetId}`;
+      const prettyModel = cleanModelDisplayName(selection.model);
+      const eff = selection.reasoning_effort ? ` (${EFFORT_LABELS[selection.reasoning_effort] || selection.reasoning_effort})` : "";
+      toast(`${targetName} → ${prettyModel}${eff}`, "success");
+    } catch (err) {
+      toast(`No se pudo aplicar: ${err.message || err}`, "error");
+    }
   }
 
-  const memberRefs = {
-    provider: els.memberProviderSelect,
-    filter: els.memberModelFilter,
-    select: els.memberModelSelect,
-    manual: els.memberModelManual,
-    effort: els.memberEffortSelect,
-    source: els.memberConfigHint,
+  // Popover state & instances
+  const popoverState = {
+    open: false,
+    anchorEl: null,
+    targetId: "lead",
+    showTargetTabs: false,
   };
 
-  const wtRefs = {
-    provider: els.wtProviderSelect,
-    filter: els.wtModelFilter,
-    select: els.wtModelSelect,
-    manual: els.wtModelManual,
-    effort: els.wtEffortSelect,
-    source: els.wtModelsSource,
-  };
+  const popoverPicker = createOpenBotPicker(els.openbotPopoverMount, {
+    getTargetSpec: () => getSpecForTarget(popoverState.targetId),
+    onApply: (sel) => applyModelSelection(popoverState.targetId, sel),
+  });
 
-  function syncMemberReviewerControls() {
-    const isReviewer = state.activeChannel === "agent:reviewer";
-    const hideOwn = isReviewer && els.memberRevModeSelect.value !== "custom";
-    els.memberModelControls.classList.toggle("hidden", hideOwn);
+  const wtEmbeddedPicker = createOpenBotPicker(els.workerTemplatePickerMount, {
+    getTargetSpec: () => getSpecForTarget("worker_template"),
+    onApply: (sel) => applyModelSelection("worker_template", sel),
+  });
+
+  function syncAllPickers() {
+    if (popoverState.open) popoverPicker.render();
+    if (state.activeChannel === "worker_template") wtEmbeddedPicker.render();
+    renderMemberTriggerPill();
+  }
+
+  function positionPopover(anchorEl) {
+    if (!anchorEl || !els.modelAccountPopover) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const popW = Math.min(392, window.innerWidth - 24);
+    let left = rect.left;
+    if (left + popW > window.innerWidth - 12) {
+      left = Math.max(12, rect.right - popW);
+    }
+    const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 480));
+    els.modelAccountPopover.style.left = `${Math.round(left)}px`;
+    els.modelAccountPopover.style.top = `${Math.round(Math.max(12, top))}px`;
+  }
+
+  function syncPopoverTargetTabs() {
+    els.popoverTargetBar.classList.toggle("hidden", !popoverState.showTargetTabs);
+    els.popoverTargetBar.querySelectorAll(".ob-target-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.target === popoverState.targetId);
+    });
+  }
+
+  async function openModelPopover(anchorEl, targetId, showTargetTabs = false) {
+    // Toggle off if clicking the same open anchor
+    if (popoverState.open && popoverState.anchorEl === anchorEl) {
+      closeModelPopover();
+      return;
+    }
+    popoverState.open = true;
+    popoverState.anchorEl = anchorEl;
+    popoverState.targetId = targetId;
+    popoverState.showTargetTabs = showTargetTabs;
+
+    els.accountsBtn.setAttribute("aria-expanded", anchorEl === els.accountsBtn ? "true" : "false");
+    els.memberModelPickerBtn.setAttribute("aria-expanded", anchorEl === els.memberModelPickerBtn ? "true" : "false");
+
+    syncPopoverTargetTabs();
+    els.modelAccountPopover.classList.remove("hidden");
+    positionPopover(anchorEl);
+
+    try {
+      await Promise.all([ensureModelsConfig(false), ensureAccounts(false)]);
+      popoverPicker.syncToSpec(false);
+    } catch (err) {
+      toast(`No se pudieron cargar las cuentas: ${err.message || err}`, "error");
+    }
+  }
+
+  function closeModelPopover() {
+    if (!popoverState.open) return;
+    popoverState.open = false;
+    popoverState.anchorEl = null;
+    els.modelAccountPopover.classList.add("hidden");
+    els.accountsBtn.setAttribute("aria-expanded", "false");
+    els.memberModelPickerBtn.setAttribute("aria-expanded", "false");
+  }
+
+  function renderMemberTriggerPill() {
+    if (!state.activeChannel.startsWith("agent:")) return;
+    const aid = state.activeChannel.slice("agent:".length);
+    const ag = state.agents[aid];
+    if (!ag) return;
+
+    const cfg = modelsState.configView;
+    const isReviewer = aid === "reviewer";
+    const isTask = isTaskAgent(ag);
+    const spec = getSpecForTarget(aid);
+    const acc = findAccountBySpec(spec);
+
+    els.memberRevModeSelect.classList.toggle("hidden", !isReviewer);
+    els.memberRevPolicySelect.classList.toggle("hidden", !isReviewer);
+    els.memberSaveScope.classList.toggle("hidden", isTask);
+
+    if (isReviewer && cfg) {
+      els.memberRevModeSelect.value = (cfg.tiers && cfg.tiers.reviewer && cfg.tiers.reviewer.mode) || "custom";
+      els.memberRevPolicySelect.value = (cfg.policies && cfg.policies.review_mode) || "auto";
+    }
+    if (!isTask && cfg && !els.memberSaveScope.dataset.userChanged) {
+      els.memberSaveScope.value = cfg.config_scope || "global";
+    }
+
+    const hidePicker = isReviewer && els.memberRevModeSelect.value !== "custom";
+    els.memberModelPickerBtn.classList.toggle("hidden", hidePicker);
+
+    const iconKey = (acc && (acc.icon || acc.provider)) || spec.preset || ag.preset || ag.adapter;
+    els.memberTriggerIcon.innerHTML = iconForProvider(iconKey);
+    els.memberTriggerModel.textContent = cleanModelDisplayName(spec.model || ag.model);
+    els.memberTriggerMeta.textContent = acc ? acc.title : (ag.preset || ag.adapter || "");
+
+    const eff = effortFromSpec(spec.model || ag.model, spec.reasoning_effort || ag.reasoning_effort);
+    if (eff) {
+      els.memberTriggerEffort.textContent = EFFORT_LABELS[eff] || eff;
+      els.memberTriggerEffort.classList.remove("hidden");
+    } else {
+      els.memberTriggerEffort.classList.add("hidden");
+    }
   }
 
   function syncWtVisibility() {
-    els.wtFieldsWrap.classList.toggle("hidden", Boolean(els.wtSameAsLead.checked));
+    const inherited = Boolean(els.wtSameAsLead.checked);
+    els.workerTemplatePickerMount.classList.toggle("hidden", inherited);
+    els.wtSameAsLeadBanner.classList.toggle("hidden", !inherited);
   }
 
   async function hydrateActiveConfigSurface(force = false) {
@@ -1267,7 +2207,7 @@
 
     let cfg;
     try {
-      cfg = await ensureModelsConfig(force);
+      [cfg] = await Promise.all([ensureModelsConfig(force), ensureAccounts(false)]);
     } catch (err) {
       toast(`No se pudo cargar configuración de modelos: ${err.message || err}`, "error");
       return;
@@ -1277,126 +2217,58 @@
       els.wtError.classList.add("hidden");
       const wt = (cfg.tiers && cfg.tiers.worker) || {};
       const pol = cfg.policies || {};
-      populateProviderSelect(els.wtProviderSelect, providerKeyOf(wt));
       els.wtSameAsLead.checked = Boolean(wt.same_as_lead);
-      els.wtModelFilter.value = "";
-      els.wtModelManual.value = "";
-      els.wtEffortSelect.value = wt.reasoning_effort || "";
       els.wtMaxParallel.value = String(pol.max_parallel ?? 6);
       els.wtEscalateAfter.value = String(pol.escalate_after ?? 3);
       els.wtScoutEnabled.checked = pol.scout_enabled !== false;
       els.wtSaveScope.value = cfg.config_scope || "global";
       syncWtVisibility();
-      await loadModelsInto(wtRefs, wt.model || "");
+      wtEmbeddedPicker.syncToSpec(force);
       return;
     }
 
     if (channel.startsWith("agent:")) {
+      renderMemberTriggerPill();
       const aid = channel.slice("agent:".length);
-      const ag = state.agents[aid];
-      if (!ag) return;
-
-      const isReviewer = aid === "reviewer";
-      const isTask = isTaskAgent(ag);
-      const tierSpec =
-        aid === "lead"
-          ? cfg.tiers?.lead
-          : isReviewer
-            ? cfg.tiers?.reviewer
-            : {
-                adapter: ag.adapter,
-                preset: ag.preset === ag.adapter ? "" : ag.preset,
-                model: ag.model === "(default CLI)" ? "" : ag.model,
-                reasoning_effort: ag.reasoning_effort || "",
-              };
-
-      els.memberRevModeSelect.classList.toggle("hidden", !isReviewer);
-      els.memberRevPolicySelect.classList.toggle("hidden", !isReviewer);
-      els.memberSaveScope.classList.toggle("hidden", isTask);
-
-      if (isReviewer) {
-        els.memberRevModeSelect.value = (cfg.tiers?.reviewer?.mode) || "custom";
-        els.memberRevPolicySelect.value = cfg.policies?.review_mode || "auto";
+      const acc = findAccountBySpec(getSpecForTarget(aid));
+      if (acc) {
+        discoverForAccount(acc, false)
+          .then(() => renderMemberTriggerPill())
+          .catch(() => {});
       }
-      if (!isTask) {
-        els.memberSaveScope.value = cfg.config_scope || "global";
-      }
-
-      populateProviderSelect(els.memberProviderSelect, providerKeyOf(tierSpec));
-      els.memberModelFilter.value = "";
-      els.memberModelManual.value = "";
-      els.memberEffortSelect.value = tierSpec?.reasoning_effort || "";
-      syncMemberReviewerControls();
-      await loadModelsInto(memberRefs, tierSpec?.model || "");
     }
   }
 
-  async function submitMemberConfig(ev) {
-    ev.preventDefault();
-    if (!state.activeChannel.startsWith("agent:")) return;
-    const aid = state.activeChannel.slice("agent:".length);
-    const ag = state.agents[aid];
-    if (!ag) return;
-
-    const isReviewer = aid === "reviewer";
-    const isTask = isTaskAgent(ag);
-    const { adapter, preset } = splitProviderKey(els.memberProviderSelect.value);
-    const model = els.memberModelManual.value.trim() || els.memberModelSelect.value.trim();
-    const reasoning_effort = els.memberEffortSelect.value.trim();
-
-    const payload = isReviewer && els.memberRevModeSelect.value !== "custom"
-      ? {
-          mode: els.memberRevModeSelect.value,
-          review_mode: els.memberRevPolicySelect.value,
-          save_scope: els.memberSaveScope.value,
-        }
-      : {
-          adapter,
-          preset,
-          model,
-          reasoning_effort,
-          ...(isReviewer ? { mode: "custom", review_mode: els.memberRevPolicySelect.value } : {}),
-          ...(!isTask ? { save_scope: els.memberSaveScope.value } : { save_scope: "memory" }),
-        };
-
-    els.memberSaveBtn.disabled = true;
+  async function applyReviewerInlinePolicy() {
+    if (state.activeChannel !== "agent:reviewer") return;
+    renderMemberTriggerPill();
+    const mode = els.memberRevModeSelect.value;
+    const review_mode = els.memberRevPolicySelect.value;
+    const save_scope = els.memberSaveScope.value || "global";
     try {
-      const res = await fetch(`/api/agents/${encodeURIComponent(aid)}/config`, {
+      const res = await fetch("/api/agents/reviewer/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ mode, review_mode, save_scope }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       modelsState.configView = data.config || null;
-      modelsState.loadedChannel = "";
       if (data.state) applyState(data.state);
-      await hydrateActiveConfigSurface(false);
-      const effMsg = reasoning_effort ? ` (${reasoning_effort})` : "";
-      toast(
-        data.saved_path
-          ? `Actualizado @${aid}${effMsg} y guardado`
-          : `Actualizado @${aid}${effMsg} en esta sesión`,
-        "success"
-      );
+      renderMemberTriggerPill();
+      toast("Configuración de @reviewer actualizada", "success");
     } catch (err) {
-      toast(`No se pudo aplicar: ${err.message || err}`, "error");
-    } finally {
-      els.memberSaveBtn.disabled = false;
+      toast(`No se pudo actualizar @reviewer: ${err.message || err}`, "error");
     }
   }
 
-  async function submitWorkerTemplate(ev) {
+  async function submitWorkerTemplatePolicies(ev) {
     ev.preventDefault();
     els.wtError.classList.add("hidden");
     els.wtSaveBtn.disabled = true;
     try {
-      const { adapter, preset } = splitProviderKey(els.wtProviderSelect.value);
-      const model = els.wtModelManual.value.trim() || els.wtModelSelect.value.trim();
-      const reasoning_effort = els.wtEffortSelect.value.trim();
       const payload = {
         same_as_lead: Boolean(els.wtSameAsLead.checked),
-        ...(els.wtSameAsLead.checked ? {} : { adapter, preset, model, reasoning_effort }),
         max_parallel: Number(els.wtMaxParallel.value) || 6,
         escalate_after: Number(els.wtEscalateAfter.value) || 0,
         scout_enabled: Boolean(els.wtScoutEnabled.checked),
@@ -1416,7 +2288,7 @@
       toast(
         data.saved_path
           ? `Plantilla de workers guardada en ${data.saved_path}`
-          : "Plantilla de workers aplicada en esta sesión",
+          : "Políticas de workers aplicadas en esta sesión",
         "success"
       );
     } catch (err) {
@@ -1427,206 +2299,66 @@
     }
   }
 
-  // ---------------------------------------------------------------- agy Auth & Quota Modal
-  function showAgyError(msg) {
-    els.agyModalError.textContent = msg || "Error al operar con agy.";
-    els.agyModalError.classList.remove("hidden");
-  }
-  function hideAgyError() {
-    els.agyModalError.classList.add("hidden");
-  }
-
-  function stopAgyPoll() {
-    if (modelsState.agyPollTimer) {
-      window.clearInterval(modelsState.agyPollTimer);
-      modelsState.agyPollTimer = null;
-    }
-    modelsState.agyPollRemaining = 0;
-  }
-
-  function closeAgyModal() {
-    stopAgyPoll();
-    els.agyModal.classList.add("hidden");
-  }
-
-  function renderAgyStatus(st) {
-    modelsState.agyStatus = st;
-    if (!st) return;
-
-    if (!st.installed) {
-      els.agyModalBtn.className = "agy-pill-btn error";
-      els.agyBtnText.textContent = "agy (no instalado)";
-      els.agyStatusBadge.className = "badge badge-err";
-      els.agyStatusBadge.textContent = "No instalado";
-      els.agyLoginBtn.disabled = true;
-      els.agyLoginBtn.textContent = "Instala agy";
-    } else if (st.authenticated) {
-      els.agyModalBtn.className = "agy-pill-btn connected";
-      els.agyBtnText.textContent = "agy";
-      els.agyStatusBadge.className = "badge badge-ok";
-      els.agyStatusBadge.textContent =
-        st.auth_mode === "gemini_api_key"
-          ? "✓ Gemini API Key"
-          : st.auth_mode === "adc"
-            ? "✓ Google Cloud ADC"
-            : "✓ Sesión activa";
-      els.agyLoginBtn.disabled = false;
-      els.agyLoginBtn.className = "btn-ghost btn-compact";
-      els.agyLoginBtn.textContent = "Cambiar cuenta en agy";
-    } else {
-      els.agyModalBtn.className = "agy-pill-btn warn";
-      els.agyBtnText.textContent = "agy · Iniciar sesión";
-      els.agyStatusBadge.className = "badge badge-warn";
-      els.agyStatusBadge.textContent = "Sin sesión";
-      els.agyLoginBtn.disabled = false;
-      els.agyLoginBtn.className = "btn-primary btn-compact";
-      els.agyLoginBtn.textContent = "Iniciar sesión en agy";
-    }
-
-    els.agyStatusDetail.textContent = st.detail || "";
-
-    const quota = Array.isArray(st.quota) ? st.quota : [];
-    if (quota.length) {
-      els.agyQuotaList.innerHTML = quota
-        .map((q) => {
-          const shortWin = String(q.window || "").replace(/ Limit Remaining/i, "").trim();
-          return `<span class="agy-quota-pill">${esc(q.group)} · ${esc(shortWin)}: <strong>${esc(q.remaining)}</strong></span>`;
-        })
-        .join("");
-      els.agyQuotaList.classList.remove("hidden");
-    } else {
-      els.agyQuotaList.classList.add("hidden");
-      els.agyQuotaList.innerHTML = "";
-    }
-  }
-
-  async function refreshAgyStatus(forceRefresh = false) {
-    els.agyStatusDetail.textContent = "Comprobando sesión de agy…";
-    try {
-      const res = await fetch(`/api/agy/status?refresh=${forceRefresh ? "1" : "0"}`);
-      const data = await res.json();
-      renderAgyStatus(data);
-      if (forceRefresh && data.authenticated) {
-        delete modelsState.discovered["cli:antigravity"];
-        if (state.activeChannel === "worker_template" && els.wtProviderSelect.value === "cli:antigravity") {
-          loadModelsInto(wtRefs, els.wtModelSelect.value, true);
-        } else if (state.activeChannel.startsWith("agent:") && els.memberProviderSelect.value === "cli:antigravity") {
-          loadModelsInto(memberRefs, els.memberModelSelect.value, true);
-        }
-      }
-      return data;
-    } catch (err) {
-      els.agyStatusBadge.className = "badge badge-err";
-      els.agyStatusBadge.textContent = "Error";
-      els.agyStatusDetail.textContent = `No se pudo consultar agy: ${err}`;
-      return null;
-    }
-  }
-
-  function openAgyModal() {
-    hideAgyError();
-    els.agyLoginNotice.classList.add("hidden");
-    els.agyModal.classList.remove("hidden");
-    refreshAgyStatus(false);
-  }
-
-  async function startAgyLogin() {
-    hideAgyError();
-    const alreadyAuthed = Boolean(modelsState.agyStatus && modelsState.agyStatus.authenticated);
-    els.agyLoginBtn.disabled = true;
-    try {
-      const res = await fetch("/api/agy/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "oauth", switch_account: alreadyAuthed }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      els.agyLoginNotice.textContent = data.message || "Ventana de inicio de sesión lanzada.";
-      els.agyLoginNotice.classList.remove("hidden");
-      toast(data.launched ? "agy abierto para iniciar sesión" : "Ejecuta `agy` en una terminal", data.launched ? "info" : "warning");
-
-      if (data.launched) {
-        stopAgyPoll();
-        modelsState.agyPollRemaining = 40;
-        modelsState.agyPollTimer = window.setInterval(async () => {
-          modelsState.agyPollRemaining -= 1;
-          if (modelsState.agyPollRemaining <= 0 || els.agyModal.classList.contains("hidden")) {
-            stopAgyPoll();
-            return;
-          }
-          const st = await refreshAgyStatus(true);
-          if (st && st.authenticated && !alreadyAuthed) {
-            stopAgyPoll();
-            els.agyLoginNotice.textContent = "✓ Sesión iniciada en agy y modelos actualizados.";
-            toast("Sesión iniciada en agy", "success");
-          }
-        }, 3000);
-      }
-    } catch (err) {
-      showAgyError(err.message || String(err));
-    } finally {
-      els.agyLoginBtn.disabled = false;
-    }
-  }
-
-  async function updateAgyApiKeyMode(enable) {
-    hideAgyError();
-    try {
-      const payload = enable
-        ? { mode: "gemini_api_key", api_key: els.agyApiKeyInput.value.trim() }
-        : { mode: "clear_api_key_mode" };
-      const res = await fetch("/api/agy/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      els.agyApiKeyInput.value = "";
-      if (data.status) renderAgyStatus(data.status);
-      toast(enable ? "Modo Gemini API Key activado para agy" : "Modo Google OAuth restaurado para agy", "success");
-    } catch (err) {
-      showAgyError(err.message || String(err));
-    }
-  }
-
+  // Event wiring for OpenBot Model & Account Picker
   on(els.workerTemplateBtn, "click", () => selectChannel("worker_template"));
 
-  on(els.memberConfigBar, "submit", submitMemberConfig);
-  on(els.memberRevModeSelect, "change", syncMemberReviewerControls);
-  on(els.memberProviderSelect, "change", () => {
-    els.memberModelFilter.value = "";
-    els.memberModelManual.value = "";
-    loadModelsInto(memberRefs, "", false);
+  on(els.memberModelPickerBtn, "click", () => {
+    if (!state.activeChannel.startsWith("agent:")) return;
+    const aid = state.activeChannel.slice("agent:".length);
+    openModelPopover(els.memberModelPickerBtn, aid, false);
   });
-  on(els.memberRefreshModelsBtn, "click", () => loadModelsInto(memberRefs, els.memberModelSelect.value, true));
-  on(els.memberModelFilter, "input", () => renderModelSelectOptions(memberRefs));
 
-  on(els.workerTemplateForm, "submit", submitWorkerTemplate);
-  on(els.wtSameAsLead, "change", syncWtVisibility);
-  on(els.wtProviderSelect, "change", () => {
-    els.wtModelFilter.value = "";
-    els.wtModelManual.value = "";
-    loadModelsInto(wtRefs, "", false);
+  on(els.accountsBtn, "click", () => {
+    const defaultTarget =
+      state.activeChannel === "worker_template"
+        ? "worker_template"
+        : state.activeChannel === "agent:reviewer"
+          ? "reviewer"
+          : "lead";
+    openModelPopover(els.accountsBtn, defaultTarget, true);
   });
-  on(els.wtRefreshModelsBtn, "click", () => loadModelsInto(wtRefs, els.wtModelSelect.value, true));
-  on(els.wtModelFilter, "input", () => renderModelSelectOptions(wtRefs));
 
-  on(els.agyModalBtn, "click", openAgyModal);
-  on(els.closeAgyModalBtn, "click", closeAgyModal);
-  on(els.agyModal, "click", (ev) => { if (ev.target === els.agyModal) closeAgyModal(); });
-  on(els.agyLoginBtn, "click", startAgyLogin);
-  on(els.agyRefreshBtn, "click", () => refreshAgyStatus(true));
-  on(els.agyApiKeySaveBtn, "click", () => updateAgyApiKeyMode(true));
-  on(els.agyApiKeyClearBtn, "click", () => updateAgyApiKeyMode(false));
+  els.popoverTargetBar.querySelectorAll(".ob-target-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      popoverState.targetId = btn.dataset.target;
+      syncPopoverTargetTabs();
+      popoverPicker.syncToSpec(false);
+    });
+  });
+
+  on(els.memberRevModeSelect, "change", applyReviewerInlinePolicy);
+  on(els.memberRevPolicySelect, "change", applyReviewerInlinePolicy);
+  on(els.memberSaveScope, "change", () => { els.memberSaveScope.dataset.userChanged = "1"; });
+
+  on(els.workerTemplateForm, "submit", submitWorkerTemplatePolicies);
+  on(els.wtSameAsLead, "change", () => {
+    syncWtVisibility();
+    els.workerTemplateForm.requestSubmit();
+  });
+
+  on(document, "mousedown", (ev) => {
+    if (!popoverState.open) return;
+    const target = ev.target;
+    if (
+      els.modelAccountPopover.contains(target) ||
+      els.accountsBtn.contains(target) ||
+      els.memberModelPickerBtn.contains(target)
+    ) {
+      return;
+    }
+    closeModelPopover();
+  });
+
+  on(window, "resize", () => {
+    if (popoverState.open && popoverState.anchorEl) positionPopover(popoverState.anchorEl);
+  });
 
   on(document, "keydown", (ev) => {
     if (ev.key !== "Escape") return;
     hideMentionPopover();
     closeDrawers();
     closeDiffModal();
-    closeAgyModal();
+    closeModelPopover();
     els.projectModal.classList.add("hidden");
   });
 
@@ -1634,6 +2366,6 @@
     .catch((err) => { console.error(err); toast("No se pudo cargar el estado inicial", "error"); })
     .finally(() => {
       connectSSE();
-      refreshAgyStatus(false).catch(() => {});
+      ensureAccounts(false).catch(() => {});
     });
 })();

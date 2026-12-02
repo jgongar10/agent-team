@@ -121,6 +121,9 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
     if preset is not None:
         preset = str(preset).lower()
 
+    raw_account_id = raw.get("account_id")
+    account_id = str(raw_account_id).strip() if raw_account_id is not None and str(raw_account_id).strip() else None
+
     command = _parse_command(raw.get("command"))
     input_mode = str(raw.get("input_mode", "")).lower()
     model = str(raw["model"]) if raw.get("model") is not None else None
@@ -197,6 +200,7 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
         name=name,
         adapter=adapter,
         preset=preset,
+        account_id=account_id,
         command=command,
         input_mode=input_mode,
         shell=bool(raw.get("shell", False)),
@@ -394,6 +398,8 @@ def render_config_toml(config: TeamConfig) -> str:
         lines.extend(["", f"[agents.{safe_key}]", f"adapter = {_toml_str(agent.adapter)}"])
         if agent.preset:
             lines.append(f"preset = {_toml_str(agent.preset)}")
+        if agent.account_id:
+            lines.append(f"account_id = {_toml_str(agent.account_id)}")
         if agent.adapter == "cli" and not agent.preset and agent.command:
             lines.append(f"command = {_toml_list(agent.command)}")
             lines.append(f"input_mode = {_toml_str(agent.input_mode)}")
@@ -420,7 +426,18 @@ def render_config_toml(config: TeamConfig) -> str:
                 lines.append(f"temperature = {agent.temperature}")
             if agent.max_tokens != 4096:
                 lines.append(f"max_tokens = {agent.max_tokens}")
+        if agent.adapter == "cli" and agent.api_key_env:
+            lines.append(f"api_key_env = {_toml_str(agent.api_key_env)}")
         lines.append(f"timeout_seconds = {agent.timeout_seconds}")
+        if agent.env:
+            lines.append(f"[agents.{safe_key}.env]")
+            for env_k, env_v in sorted(agent.env.items()):
+                ek = (
+                    env_k
+                    if all(ch.isalnum() or ch in ("_", "-") for ch in env_k)
+                    else _toml_str(env_k)
+                )
+                lines.append(f"{ek} = {_toml_str(env_v)}")
 
     return "\n".join(lines) + "\n"
 

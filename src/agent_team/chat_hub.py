@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_team import git_ops
+from agent_team.accounts import AccountStore, default_account_id_for
 from agent_team.adapters import AgentRequest, create_adapter
 from agent_team.config import (
     CLI_PRESETS,
@@ -55,6 +56,7 @@ class LiveAgent:
     preset: str
     model: str
     reasoning_effort: str = ""
+    account_id: str = ""
     status: str = "idle"  # idle|thinking|working|running_tool|verifying|reviewing|completed|failed
     status_detail: str = "Listo"
     branch: str = ""
@@ -179,11 +181,13 @@ class ChatHub:
         config: TeamConfig,
         dry_run: bool = False,
         config_path: Path | None = None,
+        account_store: AccountStore | None = None,
     ) -> None:
         self.repo_root = git_ops.resolve_repo_root(repo_root)
         self.config = build_mock_config(preset=config.preset) if dry_run else config
         self.dry_run = dry_run
         self.config_path: Path | None = config_path.expanduser().resolve() if config_path else None
+        self.account_store = account_store or AccountStore()
         self.store = RunStore(self.repo_root / self.config.runs_root)
         self._lock = threading.RLock()
         self._git_op_lock = threading.Lock()
@@ -243,6 +247,7 @@ class ChatHub:
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
                 reasoning_effort=spec.reasoning_effort or "",
+                account_id=spec.account_id or default_account_id_for(spec.adapter, spec.preset),
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -264,6 +269,7 @@ class ChatHub:
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
                 reasoning_effort=spec.reasoning_effort or "",
+                account_id=spec.account_id or default_account_id_for(spec.adapter, spec.preset),
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -284,6 +290,7 @@ class ChatHub:
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
                 reasoning_effort=spec.reasoning_effort or "",
+                account_id=spec.account_id or default_account_id_for(spec.adapter, spec.preset),
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -299,6 +306,7 @@ class ChatHub:
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
                 reasoning_effort=spec.reasoning_effort or "",
+                account_id=spec.account_id or default_account_id_for(spec.adapter, spec.preset),
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -390,6 +398,7 @@ class ChatHub:
                     preset=spec.preset or spec.adapter,
                     model=spec.model or "(default CLI)",
                     reasoning_effort=spec.reasoning_effort or "",
+                    account_id=spec.account_id or default_account_id_for(spec.adapter, spec.preset),
                     branch=branch,
                     worktree=worktree or str(self.repo_root),
                     context_brief=context_brief,
@@ -408,6 +417,7 @@ class ChatHub:
                     existing.preset = spec.preset or spec.adapter
                     existing.model = spec.model or "(default CLI)"
                     existing.reasoning_effort = spec.reasoning_effort or ""
+                    existing.account_id = spec.account_id or default_account_id_for(spec.adapter, spec.preset)
                 if branch:
                     existing.branch = branch
                 if worktree:
@@ -1725,6 +1735,7 @@ class ChatHub:
                 "agent_name": agent_name,
                 "adapter": "mock",
                 "preset": "",
+                "account_id": "default:mock",
                 "model": "",
                 "reasoning_effort": "",
                 "api_base": "",
@@ -1735,6 +1746,7 @@ class ChatHub:
             "agent_name": spec.name,
             "adapter": spec.adapter,
             "preset": spec.preset or "",
+            "account_id": spec.account_id or default_account_id_for(spec.adapter, spec.preset),
             "model": spec.model or "",
             "reasoning_effort": spec.reasoning_effort or "",
             "api_base": spec.api_base or "",
@@ -1801,17 +1813,20 @@ class ChatHub:
                 "providers": self.list_available_providers(),
             }
 
-    @staticmethod
     def _build_tier_agent(
+        self,
         raw: dict[str, Any],
         *,
         suffix: str,
         existing_names: set[str],
     ) -> AgentSpec:
-        adapter = str(raw.get("adapter", "cli")).strip().lower()
-        preset = str(raw.get("preset", "")).strip().lower() or None
+        account_id = str(raw.get("account_id", "")).strip() or None
+        overlay = self.account_store.runtime_overlay(account_id) if account_id else {}
+        adapter = str(raw.get("adapter") or overlay.get("adapter") or "cli").strip().lower()
+        preset = str(raw.get("preset") or overlay.get("preset") or "").strip().lower() or None
         model = str(raw.get("model", "")).strip() or None
         reasoning_effort = str(raw.get("reasoning_effort", "")).strip().lower() or None
+        env_overlay = dict(overlay.get("env", {})) if isinstance(overlay.get("env"), dict) else {}
 
         if adapter == "mock":
             base_name = f"mock_{suffix}"
@@ -1825,10 +1840,16 @@ class ChatHub:
                 "preset": preset,
                 "timeout_seconds": int(raw.get("timeout_seconds", 600)),
             }
+            if account_id:
+                spec_raw["account_id"] = account_id
             if model:
                 spec_raw["model"] = model
             if reasoning_effort:
                 spec_raw["reasoning_effort"] = reasoning_effort
+            if env_overlay:
+                spec_raw["env"] = env_overlay
+            if overlay.get("api_key_env") and env_overlay.get("AGENT_TEAM_AGY_MODEL_PROVIDER") == "gemini":
+                spec_raw["api_key_env"] = str(overlay["api_key_env"])
         elif adapter == "http":
             base_name = f"{preset or 'http'}_{suffix}"
             spec_raw = {
@@ -1837,14 +1858,18 @@ class ChatHub:
             }
             if preset:
                 spec_raw["preset"] = preset
+            if account_id:
+                spec_raw["account_id"] = account_id
             if model:
                 spec_raw["model"] = model
             if reasoning_effort:
                 spec_raw["reasoning_effort"] = reasoning_effort
-            if raw.get("api_base"):
-                spec_raw["api_base"] = str(raw["api_base"]).strip()
-            if raw.get("api_key_env") is not None and str(raw.get("api_key_env")).strip():
-                spec_raw["api_key_env"] = str(raw["api_key_env"]).strip()
+            api_base = str(raw.get("api_base") or overlay.get("api_base") or "").strip()
+            if api_base:
+                spec_raw["api_base"] = api_base
+            api_key_env_val = str(raw.get("api_key_env") or overlay.get("api_key_env") or "").strip()
+            if api_key_env_val:
+                spec_raw["api_key_env"] = api_key_env_val
             if raw.get("api_style"):
                 spec_raw["api_style"] = str(raw["api_style"]).strip().lower()
         else:
@@ -1874,6 +1899,7 @@ class ChatHub:
             same_model = (
                 prev.adapter == new_ag.adapter
                 and prev.preset == new_ag.preset
+                and prev.account_id == new_ag.account_id
                 and prev.model == new_ag.model
                 and prev.reasoning_effort == new_ag.reasoning_effort
             )
@@ -2030,19 +2056,19 @@ class ChatHub:
             reviewer_cfg = dict(tiers["reviewer"])
 
             if member == "lead":
-                for k in ("adapter", "preset", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
+                for k in ("adapter", "preset", "account_id", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
                     if k in payload:
                         lead_cfg[k] = payload[k]
             elif member in ("worker_template", "worker"):
                 if "same_as_lead" in payload:
                     worker_cfg["same_as_lead"] = bool(payload["same_as_lead"])
-                for k in ("adapter", "preset", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
+                for k in ("adapter", "preset", "account_id", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
                     if k in payload:
                         worker_cfg[k] = payload[k]
             else:  # reviewer / escalator
                 if "mode" in payload:
                     reviewer_cfg["mode"] = str(payload["mode"]).strip().lower()
-                for k in ("adapter", "preset", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
+                for k in ("adapter", "preset", "account_id", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
                     if k in payload:
                         reviewer_cfg[k] = payload[k]
 
@@ -2073,12 +2099,14 @@ class ChatHub:
             changed = (
                 ag.adapter != spec.adapter
                 or ag.preset != (spec.preset or spec.adapter)
+                or ag.account_id != (spec.account_id or default_account_id_for(spec.adapter, spec.preset))
                 or ag.model != (spec.model or "(default CLI)")
                 or ag.reasoning_effort != (spec.reasoning_effort or "")
             )
             ag.spec_name = spec.name
             ag.adapter = spec.adapter
             ag.preset = spec.preset or spec.adapter
+            ag.account_id = spec.account_id or default_account_id_for(spec.adapter, spec.preset)
             ag.model = spec.model or "(default CLI)"
             ag.reasoning_effort = spec.reasoning_effort or ""
             if changed:

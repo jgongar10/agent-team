@@ -198,6 +198,11 @@ class CLIAdapter(AgentAdapter):
         # Upgrade known presets for reasoning effort, structured streaming & conversation resume
         effort = (self.spec.reasoning_effort or "").strip().lower()
         if self.spec.preset == "antigravity":
+            if (
+                self.spec.env.get("AGENT_TEAM_AGY_MODEL_PROVIDER") == "gemini"
+                and "--settings" not in rendered
+            ):
+                rendered[1:1] = ["--settings", '{"modelProvider":"gemini"}']
             if effort and "--effort" not in rendered:
                 rendered[1:1] = ["--effort", effort]
             if streaming:
@@ -250,6 +255,14 @@ class CLIAdapter(AgentAdapter):
 
         env = dict(os.environ)
         env.update(self.spec.env)
+        if (
+            self.spec.preset == "antigravity"
+            and self.spec.env.get("AGENT_TEAM_AGY_MODEL_PROVIDER") == "gemini"
+            and self.spec.api_key_env
+        ):
+            resolved_key = os.environ.get(self.spec.api_key_env, "").strip()
+            if resolved_key:
+                env["GEMINI_API_KEY"] = resolved_key
         env["AGENT_TEAM_ROLE"] = request.role
         env["AGENT_TEAM_TASK_ID"] = request.task_id
         env["AGENT_TEAM_ATTEMPT"] = str(request.attempt)

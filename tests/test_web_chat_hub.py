@@ -18,6 +18,7 @@ from typing import Any
 from unittest import mock
 
 from agent_team import git_ops
+from agent_team.accounts import AccountStore
 from agent_team.adapters.base import AgentRequest
 from agent_team.adapters.cli import (
     _parse_antigravity_event,
@@ -471,7 +472,7 @@ class WebAndChatHubTests(unittest.TestCase):
             with self.subTest(removed_id=old_id):
                 self.assertNotIn(old_id, html_ids)
 
-        # 3. Chat-first controls, per-member config, worker template, diff modal & agy auth are present.
+        # 3. Chat-first controls, OpenBot-style model/accounts panel, worker template & diff modal are present.
         required_controls = [
             "toggleSidebarBtn",
             "projectPickerBtn",
@@ -484,26 +485,26 @@ class WebAndChatHubTests(unittest.TestCase):
             "scrollToBottomBtn",
             "mentionPopover",
             "toastContainer",
-            "agyModalBtn",
-            "agyModal",
-            "agyLoginBtn",
-            "agyStatusBadge",
+            "accountsBtn",
+            "accountsBtnDot",
+            "modelAccountPopover",
+            "popoverTargetBar",
+            "openbotPopoverMount",
             "workerTemplateBtn",
             "workerTemplatePane",
-            "wtModelSelect",
-            "wtEffortSelect",
+            "workerTemplatePickerMount",
             "wtSaveBtn",
             "memberConfigBar",
-            "memberProviderSelect",
-            "memberModelSelect",
-            "memberEffortSelect",
-            "memberSaveBtn",
+            "memberModelPickerBtn",
+            "memberTriggerModel",
+            "memberTriggerEffort",
+            "memberSaveScope",
         ]
         for control in required_controls:
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
 
-        # 4. Stylesheet is dark-only and defines 2-column drawer/collapse, member config & agy UI.
+        # 4. Stylesheet is dark-only and defines OpenBot-style two-column panel & 2-column workbench.
         self.assertNotIn(':root[data-theme="light"]', css)
         self.assertNotIn(".changes-bar", css)
         required_css_tokens = [
@@ -511,10 +512,17 @@ class WebAndChatHubTests(unittest.TestCase):
             ".drawer-open",
             ".sidebar-collapsed",
             ".member-config-bar",
+            ".model-trigger-pill",
             ".template-pane",
-            ".agy-pill-btn",
-            ".agy-auth-card",
-            ".agy-quota-pill",
+            ".accounts-pill-btn",
+            ".ob-popover",
+            ".ob-panel",
+            ".ob-rail",
+            ".ob-rail-num",
+            ".ob-rail-dot",
+            ".ob-model-row",
+            ".ob-radio",
+            ".ob-effort-select",
             ".mention-popover",
             ".mention-item",
             ".toast-container",
@@ -525,17 +533,16 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertIn(token, css)
         self.assertIn("@media", css, "responsive drawer/collapse rules require a media query")
 
-        # 5. JavaScript wires auto_execute, per-member config, worker template, diff modal & agy login.
+        # 5. JavaScript wires auto_execute, OpenBot accounts/models picker, worker template & diff modal.
         self.assertIn("auto_execute", js, "#equipo should trigger automatic worktree orchestration")
         self.assertIn("mentionPopover", js, "@mention popover handlers are required")
         self.assertIn("scrollToBottom", js, "smart auto-scroll handling is required")
         self.assertIn("function toast", js, "toast notification helper is required")
         self.assertIn("toastContainer", js, "toasts must be mounted in the toast container")
+        self.assertIn("/api/accounts", js, "accounts API endpoint must be called from the UI")
         self.assertIn("/api/models/config", js, "models config endpoint must be called from the UI")
         self.assertIn("/api/models/discover", js, "models discovery endpoint must be called from the UI")
         self.assertIn("/api/agents/worker_template/config", js, "worker template config endpoint must be called")
-        self.assertIn("/api/agy/status", js, "agy auth status endpoint must be called from the UI")
-        self.assertIn("/api/agy/login", js, "agy login endpoint must be called from the UI")
         self.assertIn("openDiffModal", js, "on-demand diff modal must be wired")
 
         # 6. The UI stays fully offline: no external CDN references in the JS bundle.
@@ -1088,6 +1095,17 @@ class WebAndChatHubTests(unittest.TestCase):
                 api_key_calls.append({"enabled": enabled, "has_key": bool(api_key)})
                 return {"ok": True, "model_provider": "gemini" if enabled else ""}
 
+            store = AccountStore(
+                accounts_file=Path(tmp) / "accounts.json",
+                profiles_dir=Path(tmp) / "profiles",
+                runner=lambda argv, _env, _t: (0, "Logged in using ChatGPT\n", "") if "codex" in argv[0] else (0, "{}", ""),
+                which_fn=lambda name: f"/usr/bin/{name}" if name in ("agy", "codex", "claude", "opencode", "ollama") else None,
+                agy_status_fn=_fake_agy_status,
+                agy_login_fn=_fake_agy_login,
+                agy_api_key_fn=_fake_api_key,
+                terminal_detector=lambda: ("ghostty", ["ghostty", "-e"]),
+                popen_fn=lambda _argv, **_kw: object(),
+            )
             server = create_web_server(
                 hub,
                 host="127.0.0.1",
@@ -1097,6 +1115,7 @@ class WebAndChatHubTests(unittest.TestCase):
                 agy_status_fn=_fake_agy_status,
                 agy_login_fn=_fake_agy_login,
                 agy_api_key_fn=_fake_api_key,
+                account_store=store,
             )
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1110,10 +1129,57 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertIn("providers", cfg_view)
                 self.assertTrue(any(p["key"] == "cli:antigravity" for p in cfg_view["providers"]))
 
-                # 2. Discover models for agy
+                # 2. Discover models for agy (returns both raw models and OpenBot grouped_models)
                 disc = _get_json(base_url, "/api/models/discover?adapter=cli&preset=antigravity")
                 self.assertEqual(disc["source"], "agy models")
                 self.assertEqual([m["id"] for m in disc["models"]], ["gemini-4-neon-xhigh", "gemini-4-carbon-medium"])
+                self.assertEqual([g["label"] for g in disc["grouped_models"]], ["Gemini 4 Neon", "Gemini 4 Carbon"])
+
+                # 2b. Accounts API (GET, POST add extra account, login, assign to lead, delete)
+                accs_view = _get_json(base_url, "/api/accounts")
+                self.assertTrue(any(a["id"] == "default:antigravity" and a["authenticated"] for a in accs_view["accounts"]))
+                status, added = _post_json(
+                    base_url,
+                    "/api/accounts",
+                    {"provider": "codex", "label": "Cuenta 2", "subtitle": "work@example.com"},
+                )
+                self.assertEqual(status, 201, added)
+                cx2_id = added["account"]["id"]
+                codex_items = [a for a in added["accounts_view"]["accounts"] if a["provider"] == "codex"]
+                self.assertEqual([a["account_number"] for a in codex_items], [1, 2])
+
+                status, cx_login = _post_json(
+                    base_url,
+                    f"/api/accounts/{urllib.parse.quote(cx2_id, safe='')}/login",
+                    {"mode": "oauth"},
+                )
+                self.assertEqual(status, 200, cx_login)
+                self.assertTrue(cx_login["launched"])
+                self.assertIn("CODEX_HOME=", cx_login["command"])
+
+                status, assigned_cx2 = _post_json(
+                    base_url,
+                    "/api/agents/lead/config",
+                    {
+                        "account_id": cx2_id,
+                        "adapter": "cli",
+                        "preset": "codex",
+                        "model": "gpt-5.2-codex",
+                        "reasoning_effort": "high",
+                        "save_scope": "memory",
+                    },
+                )
+                self.assertEqual(status, 200, assigned_cx2)
+                self.assertEqual(hub.agents["lead"].account_id, cx2_id)
+                self.assertIn("CODEX_HOME", hub.config.agent_for_role("lead").env)
+
+                status, deleted = _post_json(
+                    base_url,
+                    f"/api/accounts/{urllib.parse.quote(cx2_id, safe='')}/delete",
+                    {},
+                )
+                self.assertEqual(status, 200, deleted)
+                self.assertEqual(deleted["deleted_id"], cx2_id)
 
                 # 3. Apply 3-tier models live and save to project team.toml
                 status, updated = _post_json(
