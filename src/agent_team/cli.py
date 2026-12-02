@@ -191,8 +191,11 @@ def _cmd_presets(_args: argparse.Namespace) -> int:
 
 def _cmd_ui(args: argparse.Namespace) -> int:
     repo_root = git_ops.resolve_repo_root(Path(args.repo).expanduser().resolve())
+    cfg_path: Path | None = None
+    if not getattr(args, "dry_run", False):
+        cfg_path = find_config_path(repo_root, getattr(args, "config", None))
     cfg = _load_or_mock_config(repo_root, args)
-    hub = ChatHub(repo_root=repo_root, config=cfg, dry_run=args.dry_run)
+    hub = ChatHub(repo_root=repo_root, config=cfg, dry_run=args.dry_run, config_path=cfg_path)
     if args.run_id:
         hub.select_run(args.run_id)
     return serve_web_ui(

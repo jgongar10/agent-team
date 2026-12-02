@@ -25,6 +25,7 @@ Combina lo mejor de *"Workflow as Code"* y el aislamiento real con **`git worktr
   - Interfaz limpia de **2 columnas** centrada en la conversación (barra lateral con estado en vivo de agentes/tareas y chat principal a ancho completo, con razonamiento, herramientas y tokens desplegables dentro de cada mensaje).
   - **Orquestación automática desde `#equipo`**: pide cualquier cambio, feature o arreglo en `#equipo` y el `lead` crea automáticamente el plan y lanza las tareas en paralelo en `git worktree` aislados; si solo preguntas o conversas responde en chat normal, y también soporta `@agente`, `@todos` y chats directos 1-a-1.
   - **Barra contextual de cambios en worktrees** (aparece solo cuando hay trabajo generado): visor de diff integrado en modal, aplicar (merge) a tu rama actual, crear PR draft en GitHub y limpiar o descartar worktrees/ramas.
+  - **Selector de modelos e inicio de sesión en `agy` desde la Web** (`⚙ Modelos y agy`): elige proveedor y modelo en vivo (con filtro) para los 3 niveles (`lead`, `worker`, `reviewer`/`escalator`), aplica los cambios en caliente y guarda en proyecto o perfil global, comprueba tu cuota de Antigravity (`agy usage`) e inicia sesión / cambia de cuenta en `agy` directamente desde el modal.
   - **Cambio de proyecto sin reiniciar** desde la barra superior: proyectos recientes, repos hermanos y explorador de carpetas con detección de git / `team.toml`.
 - **Estado persistente y reanudable (`resume`)**: cada ejecución guarda `run.json`, prompts exactos, salidas y diffs en `.agent-team/runs/<run-id>/`.
 

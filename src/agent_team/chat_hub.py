@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,15 @@ from typing import Any
 
 from agent_team import git_ops
 from agent_team.adapters import AgentRequest, create_adapter
-from agent_team.config import build_mock_config
+from agent_team.config import (
+    CLI_PRESETS,
+    HTTP_PRESETS,
+    VALID_REVIEW_MODES,
+    build_agent_spec,
+    build_mock_config,
+    global_config_path,
+    save_config,
+)
 from agent_team.events import EventBus
 from agent_team.models import AgentSpec, RunState, TaskSpec, TeamConfig, utc_now_iso
 from agent_team.prompts import (
@@ -168,10 +177,12 @@ class ChatHub:
         repo_root: Path,
         config: TeamConfig,
         dry_run: bool = False,
+        config_path: Path | None = None,
     ) -> None:
         self.repo_root = git_ops.resolve_repo_root(repo_root)
         self.config = build_mock_config(preset=config.preset) if dry_run else config
         self.dry_run = dry_run
+        self.config_path: Path | None = config_path.expanduser().resolve() if config_path else None
         self.store = RunStore(self.repo_root / self.config.runs_root)
         self._lock = threading.RLock()
         self._git_op_lock = threading.Lock()
@@ -1644,6 +1655,343 @@ class ChatHub:
                 "integration_exists": state.integration_branch in branches,
                 "worktrees_count": self._run_worktrees_count(state),
             }
+
+    # ---------------------------------------------------------- models & config
+
+    @staticmethod
+    def list_available_providers() -> list[dict[str, Any]]:
+        """List selectable CLI, HTTP, and mock providers with live local availability."""
+        providers: list[dict[str, Any]] = []
+        cli_order = ("antigravity", "opencode", "claude", "codex", "aider")
+        for name in cli_order:
+            if name not in CLI_PRESETS:
+                continue
+            binary = CLI_PRESETS[name]["command"][0]
+            found = bool(shutil.which(binary))
+            label = f"{name} (CLI: {binary})"
+            providers.append(
+                {
+                    "key": f"cli:{name}",
+                    "adapter": "cli",
+                    "preset": name,
+                    "label": label,
+                    "available": found,
+                    "hint": "instalado" if found else "no detectado",
+                }
+            )
+        http_order = ("ollama", "openrouter", "openai", "anthropic", "gemini")
+        for name in http_order:
+            if name not in HTTP_PRESETS:
+                continue
+            pdef = HTTP_PRESETS[name]
+            env_var = pdef["api_key_env"]
+            ready = bool(os.environ.get(env_var, "").strip()) if env_var else bool(shutil.which("ollama"))
+            hint = "local" if name == "ollama" else (f"{env_var} lista" if ready else f"falta {env_var}")
+            providers.append(
+                {
+                    "key": f"http:{name}",
+                    "adapter": "http",
+                    "preset": name,
+                    "label": f"{name} (HTTP API)",
+                    "available": ready,
+                    "hint": hint,
+                    "api_base": pdef["api_base"],
+                    "api_key_env": env_var,
+                    "api_style": pdef["api_style"],
+                }
+            )
+        providers.append(
+            {
+                "key": "mock:mock",
+                "adapter": "mock",
+                "preset": "",
+                "label": "mock (simulador sin tokens)",
+                "available": True,
+                "hint": "offline",
+            }
+        )
+        return providers
+
+    @staticmethod
+    def _serialize_tier_spec(spec: AgentSpec | None, agent_name: str = "") -> dict[str, Any]:
+        if spec is None:
+            return {
+                "agent_name": agent_name,
+                "adapter": "mock",
+                "preset": "",
+                "model": "",
+                "api_base": "",
+                "api_key_env": "",
+                "api_style": "openai",
+            }
+        return {
+            "agent_name": spec.name,
+            "adapter": spec.adapter,
+            "preset": spec.preset or "",
+            "model": spec.model or "",
+            "api_base": spec.api_base or "",
+            "api_key_env": spec.api_key_env or "",
+            "api_style": spec.api_style or "openai",
+        }
+
+    def get_models_config_view(self) -> dict[str, Any]:
+        """Return active 3-tier model configuration, policies, save targets, and providers."""
+        with self._lock:
+            cfg = self.config
+            lead_name = cfg.roles.get("lead", "")
+            worker_name = cfg.roles.get("worker", lead_name)
+            reviewer_name = cfg.roles.get("reviewer") or cfg.roles.get("escalator") or worker_name
+
+            lead_spec = cfg.agents.get(lead_name)
+            worker_spec = cfg.agents.get(worker_name)
+            reviewer_spec = cfg.agents.get(reviewer_name)
+
+            if reviewer_name == worker_name and reviewer_name != lead_name:
+                rev_mode = "same_worker"
+            elif reviewer_name == lead_name and reviewer_name != worker_name:
+                rev_mode = "same_lead"
+            elif reviewer_name == worker_name == lead_name:
+                rev_mode = "same_worker"
+            else:
+                rev_mode = "custom"
+
+            project_cfg_path = (self.repo_root / ".agent-team" / "team.toml").resolve()
+            global_cfg_path = global_config_path()
+            if self.config_path == global_cfg_path:
+                scope = "global"
+            elif self.config_path is not None and self.config_path.is_relative_to(self.repo_root):
+                scope = "project"
+            else:
+                scope = "project" if project_cfg_path.is_file() else ("global" if global_cfg_path.is_file() else "memory")
+
+            return {
+                "config_path": str(self.config_path) if self.config_path else "",
+                "config_scope": scope,
+                "project_config_path": str(project_cfg_path),
+                "global_config_path": str(global_cfg_path),
+                "preset": cfg.preset,
+                "dry_run": self.dry_run,
+                "policies": {
+                    "max_parallel": cfg.max_parallel,
+                    "max_attempts": cfg.max_attempts,
+                    "escalate_after": cfg.escalate_after,
+                    "review_enabled": cfg.review_enabled,
+                    "review_mode": cfg.review_mode,
+                    "scout_enabled": cfg.scout_enabled,
+                },
+                "tiers": {
+                    "lead": self._serialize_tier_spec(lead_spec, lead_name),
+                    "worker": {
+                        **self._serialize_tier_spec(worker_spec, worker_name),
+                        "same_as_lead": bool(worker_name == lead_name),
+                    },
+                    "reviewer": {
+                        **self._serialize_tier_spec(reviewer_spec, reviewer_name),
+                        "mode": rev_mode,
+                    },
+                },
+                "providers": self.list_available_providers(),
+            }
+
+    @staticmethod
+    def _build_tier_agent(
+        raw: dict[str, Any],
+        *,
+        suffix: str,
+        existing_names: set[str],
+    ) -> AgentSpec:
+        adapter = str(raw.get("adapter", "cli")).strip().lower()
+        preset = str(raw.get("preset", "")).strip().lower() or None
+        model = str(raw.get("model", "")).strip() or None
+
+        if adapter == "mock":
+            base_name = f"mock_{suffix}"
+            spec_raw: dict[str, Any] = {"adapter": "mock", "timeout_seconds": 60}
+        elif adapter == "cli":
+            if not preset:
+                raise ValueError(f"El nivel '{suffix}' con adaptador CLI requiere un preset.")
+            base_name = f"{preset}_{suffix}"
+            spec_raw = {
+                "adapter": "cli",
+                "preset": preset,
+                "timeout_seconds": int(raw.get("timeout_seconds", 600)),
+            }
+            if model:
+                spec_raw["model"] = model
+        elif adapter == "http":
+            base_name = f"{preset or 'http'}_{suffix}"
+            spec_raw = {
+                "adapter": "http",
+                "timeout_seconds": int(raw.get("timeout_seconds", 240)),
+            }
+            if preset:
+                spec_raw["preset"] = preset
+            if model:
+                spec_raw["model"] = model
+            if raw.get("api_base"):
+                spec_raw["api_base"] = str(raw["api_base"]).strip()
+            if raw.get("api_key_env") is not None and str(raw.get("api_key_env")).strip():
+                spec_raw["api_key_env"] = str(raw["api_key_env"]).strip()
+            if raw.get("api_style"):
+                spec_raw["api_style"] = str(raw["api_style"]).strip().lower()
+        else:
+            raise ValueError(f"Adaptador no soportado: {adapter!r}")
+
+        alias = re.sub(r"[^a-zA-Z0-9_-]+", "_", base_name).strip("_-") or suffix
+        if alias in existing_names:
+            idx = 2
+            while f"{alias}_{idx}" in existing_names:
+                idx += 1
+            alias = f"{alias}_{idx}"
+        return build_agent_spec(alias, spec_raw)
+
+    def _refresh_fixed_roster_preserving_chats(self) -> None:
+        """Rebuild fixed roster entries after a live config change without wiping chat history."""
+        old_agents = dict(self.agents)
+        task_agents = {aid: ag for aid, ag in old_agents.items() if ag.role == "task"}
+        self.agents = {}
+        self._init_base_roster()
+        for aid, new_ag in self.agents.items():
+            prev = old_agents.get(aid)
+            if prev is None:
+                continue
+            new_ag.direct_messages = list(prev.direct_messages)
+            new_ag.reasoning_log = list(prev.reasoning_log)
+            new_ag.tool_log = list(prev.tool_log)
+            same_model = (
+                prev.adapter == new_ag.adapter
+                and prev.preset == new_ag.preset
+                and prev.model == new_ag.model
+            )
+            if same_model:
+                new_ag.session_id = prev.session_id
+                new_ag.http_history = list(prev.http_history)
+                new_ag.usage = dict(prev.usage)
+        self.agents.update(task_agents)
+
+    def update_models_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply updated 3-tier models/policies live and optionally save `team.toml`."""
+        with self._lock:
+            if self._run_in_progress:
+                raise RuntimeError("Hay worktrees en curso. Espera a que terminen antes de cambiar los modelos.")
+
+            lead_raw = payload.get("lead")
+            if not isinstance(lead_raw, dict):
+                raise ValueError("Falta la configuración del nivel 'lead'.")
+            worker_raw = payload.get("worker") if isinstance(payload.get("worker"), dict) else {}
+            reviewer_raw = payload.get("reviewer") if isinstance(payload.get("reviewer"), dict) else {}
+            policies_raw = payload.get("policies") if isinstance(payload.get("policies"), dict) else {}
+
+            new_agents: dict[str, AgentSpec] = {}
+            lead_spec = self._build_tier_agent(lead_raw, suffix="lead", existing_names=set())
+            new_agents[lead_spec.name] = lead_spec
+
+            if bool(worker_raw.get("same_as_lead", False)):
+                worker_name = lead_spec.name
+            else:
+                worker_spec = self._build_tier_agent(
+                    worker_raw or lead_raw,
+                    suffix="worker",
+                    existing_names=set(new_agents.keys()),
+                )
+                new_agents[worker_spec.name] = worker_spec
+                worker_name = worker_spec.name
+
+            rev_mode = str(reviewer_raw.get("mode", "custom")).strip().lower()
+            if rev_mode == "same_worker":
+                reviewer_name = worker_name
+            elif rev_mode == "same_lead":
+                reviewer_name = lead_spec.name
+            else:
+                reviewer_spec = self._build_tier_agent(
+                    reviewer_raw or worker_raw or lead_raw,
+                    suffix="reviewer",
+                    existing_names=set(new_agents.keys()),
+                )
+                new_agents[reviewer_spec.name] = reviewer_spec
+                reviewer_name = reviewer_spec.name
+
+            cur = self.config
+            max_parallel = int(policies_raw.get("max_parallel", cur.max_parallel))
+            escalate_after = int(policies_raw.get("escalate_after", cur.escalate_after))
+            if "max_attempts" in policies_raw and policies_raw["max_attempts"] is not None:
+                max_attempts = int(policies_raw["max_attempts"])
+            else:
+                max_attempts = min(20, max(cur.max_attempts, escalate_after + 2))
+            review_enabled = bool(policies_raw.get("review_enabled", cur.review_enabled))
+            review_mode = str(policies_raw.get("review_mode", cur.review_mode)).strip().lower()
+            scout_enabled = bool(policies_raw.get("scout_enabled", cur.scout_enabled))
+
+            if max_parallel < 1 or max_parallel > 32:
+                raise ValueError("max_parallel debe estar entre 1 y 32.")
+            if escalate_after < 0 or escalate_after > 20:
+                raise ValueError("escalate_after debe estar entre 0 y 20.")
+            if max_attempts < 1 or max_attempts > 20:
+                raise ValueError("max_attempts debe estar entre 1 y 20.")
+            if escalate_after > max_attempts:
+                raise ValueError("escalate_after debe estar entre 0 y max_attempts.")
+            if review_mode not in VALID_REVIEW_MODES:
+                raise ValueError(f"review_mode inválido: {review_mode!r}.")
+
+            new_cfg = TeamConfig(
+                preset=cur.preset,
+                base_ref=cur.base_ref,
+                max_parallel=max_parallel,
+                max_attempts=max_attempts,
+                escalate_after=escalate_after,
+                review_enabled=review_enabled,
+                review_mode=review_mode,
+                scout_enabled=scout_enabled,
+                auto_merge_integration=cur.auto_merge_integration,
+                cleanup_worktrees=cur.cleanup_worktrees,
+                fail_fast=cur.fail_fast,
+                verify_cmds=list(cur.verify_cmds),
+                verify_timeout_seconds=cur.verify_timeout_seconds,
+                worktree_root=cur.worktree_root,
+                runs_root=cur.runs_root,
+                roles_dir=cur.roles_dir,
+                roles={
+                    "lead": lead_spec.name,
+                    "spec": lead_spec.name,
+                    "worker": worker_name,
+                    "escalator": reviewer_name,
+                    "reviewer": reviewer_name,
+                    "judge": reviewer_name,
+                },
+                tournament_candidates=list(new_agents.keys()),
+                agents=new_agents,
+            )
+
+            save_scope = str(payload.get("save_scope", "memory")).strip().lower()
+            saved_path = ""
+            if save_scope == "project":
+                target = (self.repo_root / ".agent-team" / "team.toml").resolve()
+                save_config(new_cfg, target)
+                self.config_path = target
+                saved_path = str(target)
+            elif save_scope == "global":
+                target = global_config_path()
+                save_config(new_cfg, target)
+                self.config_path = target
+                saved_path = str(target)
+            elif save_scope != "memory":
+                raise ValueError(f"save_scope inválido: {save_scope!r}")
+
+            self.config = new_cfg
+            self.dry_run = all(ag.adapter == "mock" for ag in new_cfg.agents.values())
+            self._refresh_fixed_roster_preserving_chats()
+
+        self.bus.emit(
+            "config_updated",
+            {"saved_path": saved_path, "save_scope": save_scope},
+        )
+        return {
+            "ok": True,
+            "saved_path": saved_path,
+            "save_scope": save_scope,
+            "config": self.get_models_config_view(),
+            "state": self.snapshot(),
+        }
 
     def snapshot(self) -> dict[str, Any]:
         """Return full serializable state for initial UI load (`GET /api/state`)."""

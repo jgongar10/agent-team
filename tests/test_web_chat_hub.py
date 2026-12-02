@@ -28,6 +28,7 @@ from agent_team.adapters.http import HTTPAdapter
 from agent_team.chat_hub import ChatHub, parse_team_mentions
 from agent_team.config import build_mock_config, load_config
 from agent_team.events import EventBus, load_events_jsonl
+from agent_team.model_discovery import ModelOption
 from agent_team.models import AgentSpec, TeamConfig
 from agent_team.web_server import _read_web_asset, create_web_server
 
@@ -486,6 +487,14 @@ class WebAndChatHubTests(unittest.TestCase):
             "scrollToBottomBtn",
             "mentionPopover",
             "toastContainer",
+            "modelsModalBtn",
+            "modelsModal",
+            "agyLoginBtn",
+            "agyStatusBadge",
+            "leadModelSelect",
+            "workerModelSelect",
+            "reviewerModelSelect",
+            "saveModelsBtn",
         ]
         for control in required_controls:
             with self.subTest(control=control):
@@ -498,6 +507,9 @@ class WebAndChatHubTests(unittest.TestCase):
             ".sidebar-collapsed",
             ".changes-bar",
             ".changes-dirty-badge",
+            ".agy-auth-card",
+            ".tier-card",
+            ".agy-quota-pill",
             ".mention-popover",
             ".mention-item",
             ".toast-container",
@@ -508,7 +520,7 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertIn(token, css)
         self.assertIn("@media", css, "responsive drawer/collapse rules require a media query")
 
-        # 5. JavaScript wires auto_execute, theme persistence, mentions, diff modal, and worktree actions.
+        # 5. JavaScript wires auto_execute, theme persistence, mentions, diff modal, models & agy login.
         self.assertIn("auto_execute", js, "#equipo should trigger automatic worktree orchestration")
         self.assertIn("localStorage.setItem", js, "theme choice should be persisted")
         self.assertIn("localStorage.getItem", js, "theme choice should be restored on load")
@@ -517,6 +529,10 @@ class WebAndChatHubTests(unittest.TestCase):
         self.assertIn("function toast", js, "toast notification helper is required")
         self.assertIn("toastContainer", js, "toasts must be mounted in the toast container")
         self.assertIn("/api/runs/", js, "worktree action endpoints must be called from the UI")
+        self.assertIn("/api/models/config", js, "models config endpoint must be called from the UI")
+        self.assertIn("/api/models/discover", js, "models discovery endpoint must be called from the UI")
+        self.assertIn("/api/agy/status", js, "agy auth status endpoint must be called from the UI")
+        self.assertIn("/api/agy/login", js, "agy login endpoint must be called from the UI")
         self.assertIn("renderChangesBar", js, "contextual changes bar needs a render function")
         self.assertIn("openDiffModal", js, "on-demand diff modal must be wired")
 
@@ -1011,6 +1027,151 @@ class WebAndChatHubTests(unittest.TestCase):
                 snapshot = _get_json(base_url, "/api/state")
                 entry = next(r for r in snapshot["runs"] if r["run_id"] == run_id)
                 self.assertEqual(entry["pr_url"], "https://example.test/pull/1")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_web_models_selector_and_agy_auth_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp) / "repo")
+            hub = ChatHub(repo_root=repo, config=build_mock_config(), dry_run=True)
+            hub.send_direct_message("lead", "Mensaje previo que debe sobrevivir", async_exec=False)
+            prev_direct_count = len(hub.agents["lead"].direct_messages)
+
+            login_calls: list[dict[str, Any]] = []
+            api_key_calls: list[dict[str, Any]] = []
+
+            def _fake_discover(adapter: str, preset: str | None, **_kw: Any):
+                if adapter == "cli" and preset == "antigravity":
+                    return (
+                        [
+                            ModelOption("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+                            ModelOption("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+                        ],
+                        "agy models",
+                    )
+                if adapter == "cli" and preset == "opencode":
+                    return (
+                        [ModelOption("opencode/deepseek-v4.1-flash-free", "")],
+                        "opencode models",
+                    )
+                return ([], "empty")
+
+            def _fake_agy_status() -> dict[str, Any]:
+                return {
+                    "installed": True,
+                    "binary": "/usr/bin/agy",
+                    "authenticated": True,
+                    "auth_mode": "oauth",
+                    "quota": [
+                        {"group": "Gemini Models", "window": "Weekly Limit Remaining", "remaining": "88%", "resets_at": ""}
+                    ],
+                    "models_count": 2,
+                    "terminal_available": True,
+                    "terminal": "ghostty",
+                    "detail": "Sesión activa en Antigravity (2 modelos).",
+                }
+
+            def _fake_agy_login(*, switch_account: bool = False) -> dict[str, Any]:
+                login_calls.append({"switch_account": switch_account})
+                return {
+                    "ok": True,
+                    "launched": True,
+                    "terminal": "ghostty",
+                    "command": "agy",
+                    "message": "Abierto agy en ghostty.",
+                }
+
+            def _fake_api_key(*, enabled: bool, api_key: str | None = None) -> dict[str, Any]:
+                api_key_calls.append({"enabled": enabled, "has_key": bool(api_key)})
+                return {"ok": True, "model_provider": "gemini" if enabled else ""}
+
+            server = create_web_server(
+                hub,
+                host="127.0.0.1",
+                port=0,
+                recent_projects_file=Path(tmp) / "recent.json",
+                discover_models_fn=_fake_discover,
+                agy_status_fn=_fake_agy_status,
+                agy_login_fn=_fake_agy_login,
+                agy_api_key_fn=_fake_api_key,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            try:
+                # 1. Read active models config view
+                cfg_view = _get_json(base_url, "/api/models/config")
+                self.assertIn("tiers", cfg_view)
+                self.assertIn("providers", cfg_view)
+                self.assertTrue(any(p["key"] == "cli:antigravity" for p in cfg_view["providers"]))
+
+                # 2. Discover models for agy
+                disc = _get_json(base_url, "/api/models/discover?adapter=cli&preset=antigravity")
+                self.assertEqual(disc["source"], "agy models")
+                self.assertEqual([m["id"] for m in disc["models"]], ["gemini-4-neon-xhigh", "gemini-4-carbon-medium"])
+
+                # 3. Apply 3-tier models live and save to project team.toml
+                status, updated = _post_json(
+                    base_url,
+                    "/api/models/config",
+                    {
+                        "save_scope": "project",
+                        "lead": {"adapter": "cli", "preset": "antigravity", "model": "gemini-4-neon-xhigh"},
+                        "worker": {
+                            "same_as_lead": False,
+                            "adapter": "cli",
+                            "preset": "opencode",
+                            "model": "opencode/deepseek-v4.1-flash-free",
+                        },
+                        "reviewer": {
+                            "mode": "custom",
+                            "adapter": "cli",
+                            "preset": "antigravity",
+                            "model": "gemini-4-carbon-medium",
+                        },
+                        "policies": {
+                            "max_parallel": 8,
+                            "escalate_after": 4,
+                            "review_mode": "final",
+                            "review_enabled": True,
+                            "scout_enabled": True,
+                        },
+                    },
+                )
+                self.assertEqual(status, 200, updated)
+                self.assertTrue(updated["ok"])
+                saved_file = repo / ".agent-team" / "team.toml"
+                self.assertTrue(saved_file.is_file())
+                # Live roster updated immediately and preserved chat history!
+                self.assertEqual(hub.agents["lead"].model, "gemini-4-neon-xhigh")
+                self.assertEqual(hub.agents["reviewer"].model, "gemini-4-carbon-medium")
+                self.assertEqual(len(hub.agents["lead"].direct_messages), prev_direct_count)
+                self.assertIn("gemini-4-neon-xhigh", hub.config.agent_for_role("lead").command)
+                # Saved file round-trips cleanly
+                reloaded = load_config(saved_file)
+                self.assertEqual(reloaded.max_parallel, 8)
+                self.assertEqual(reloaded.escalate_after, 4)
+                self.assertEqual(reloaded.review_mode, "final")
+                self.assertEqual(reloaded.agent_for_role("worker").model, "opencode/deepseek-v4.1-flash-free")
+
+                # 4. agy status & login endpoints
+                agy_st = _get_json(base_url, "/api/agy/status")
+                self.assertTrue(agy_st["authenticated"])
+                self.assertEqual(agy_st["quota"][0]["remaining"], "88%")
+
+                status, login_res = _post_json(base_url, "/api/agy/login", {"mode": "oauth", "switch_account": True})
+                self.assertEqual(status, 200)
+                self.assertTrue(login_res["launched"])
+                self.assertEqual(login_calls, [{"switch_account": True}])
+
+                status, key_res = _post_json(
+                    base_url, "/api/agy/login", {"mode": "gemini_api_key", "api_key": "fake-key"}
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(api_key_calls[-1], {"enabled": True, "has_key": True})
             finally:
                 server.shutdown()
                 server.server_close()

@@ -8,15 +8,17 @@ import os
 import queue
 import socketserver
 import threading
+import time
 import urllib.parse
 import webbrowser
 from importlib import resources
 from pathlib import Path
 from typing import Any, Callable
 
-from agent_team import git_ops
+from agent_team import agy_auth, git_ops
 from agent_team.chat_hub import ChatHub
-from agent_team.config import build_mock_config, find_config_path, load_config
+from agent_team.config import HTTP_PRESETS, build_mock_config, find_config_path, load_config
+from agent_team.model_discovery import ModelOption, discover_models
 from agent_team.models import utc_now_iso
 
 RECENT_PROJECTS_LIMIT = 12
@@ -96,6 +98,10 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         *,
         recent_projects_file: Path | str | None = None,
         hub_factory: Callable[[Path], ChatHub] | None = None,
+        discover_models_fn: Callable[..., tuple[list[ModelOption], str]] | None = None,
+        agy_status_fn: Callable[[], dict[str, Any]] | None = None,
+        agy_login_fn: Callable[..., dict[str, Any]] | None = None,
+        agy_api_key_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.hub = hub
@@ -106,7 +112,83 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             else recent_projects_path()
         )
         self._hub_factory = hub_factory
+        self._discover_models_fn = discover_models_fn or discover_models
+        self._agy_status_fn = agy_status_fn or agy_auth.get_agy_status
+        self._agy_login_fn = agy_login_fn or agy_auth.launch_agy_login
+        self._agy_api_key_fn = agy_api_key_fn or agy_auth.configure_agy_gemini_api_key
+        self._models_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._agy_status_cache: tuple[float, dict[str, Any]] | None = None
         super().__init__(server_address, _RequestHandler)
+
+    def discover_models_payload(
+        self,
+        adapter: str,
+        preset: str,
+        *,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        adapter_norm = (adapter or "cli").strip().lower()
+        preset_norm = (preset or "").strip().lower()
+        cache_key = (adapter_norm, preset_norm)
+        now = time.monotonic()
+        if not refresh:
+            cached = self._models_cache.get(cache_key)
+            if cached and (now - cached[0]) < 60.0:
+                return cached[1]
+
+        api_base = None
+        api_key_env = None
+        api_style = "openai"
+        if adapter_norm == "http" and preset_norm in HTTP_PRESETS:
+            pdef = HTTP_PRESETS[preset_norm]
+            api_base = str(pdef["api_base"])
+            api_key_env = str(pdef["api_key_env"]) if pdef["api_key_env"] else None
+            api_style = str(pdef["api_style"])
+
+        options, source = self._discover_models_fn(
+            adapter_norm,
+            preset_norm or None,
+            api_base=api_base,
+            api_key_env=api_key_env,
+            api_style=api_style,
+        )
+        payload = {
+            "adapter": adapter_norm,
+            "preset": preset_norm,
+            "source": source,
+            "models": [{"id": m.id, "label": m.label} for m in options],
+        }
+        self._models_cache[cache_key] = (now, payload)
+        return payload
+
+    def get_agy_status_payload(self, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not refresh and self._agy_status_cache and (now - self._agy_status_cache[0]) < 15.0:
+            return self._agy_status_cache[1]
+        payload = self._agy_status_fn()
+        self._agy_status_cache = (now, payload)
+        if refresh:
+            self._models_cache.pop(("cli", "antigravity"), None)
+        return payload
+
+    def handle_agy_login(self, body: dict[str, Any]) -> dict[str, Any]:
+        mode = str(body.get("mode", "oauth")).strip().lower()
+        self._agy_status_cache = None
+        self._models_cache.pop(("cli", "antigravity"), None)
+        if mode == "oauth":
+            return self._agy_login_fn(switch_account=bool(body.get("switch_account", False)))
+        if mode == "gemini_api_key":
+            res = self._agy_api_key_fn(
+                enabled=True,
+                api_key=str(body.get("api_key", "")),
+            )
+            res["status"] = self.get_agy_status_payload(refresh=True)
+            return res
+        if mode == "clear_api_key_mode":
+            res = self._agy_api_key_fn(enabled=False)
+            res["status"] = self.get_agy_status_payload(refresh=True)
+            return res
+        raise ValueError(f"Modo de inicio de sesión agy no soportado: {mode!r}")
 
     # ------------------------------------------------------------------ projects
 
@@ -115,11 +197,13 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         if self._hub_factory is not None:
             return self._hub_factory(repo_root)
         template = self.hub
+        cfg_path: Path | None = None
         if template.dry_run:
             config = build_mock_config(preset=template.config.preset)
         else:
-            config = load_config(find_config_path(repo_root))
-        return ChatHub(repo_root=repo_root, config=config, dry_run=template.dry_run)
+            cfg_path = find_config_path(repo_root)
+            config = load_config(cfg_path)
+        return ChatHub(repo_root=repo_root, config=config, dry_run=template.dry_run, config_path=cfg_path)
 
     def list_projects(self) -> dict[str, Any]:
         """Return the active project, recent projects, and sibling git repos."""
@@ -327,6 +411,25 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, self.server.hub.snapshot())
             return
 
+        if path == "/api/models/config":
+            self._send_json(200, self.server.hub.get_models_config_view())
+            return
+
+        if path == "/api/models/discover":
+            qs = urllib.parse.parse_qs(parsed.query)
+            adapter = qs.get("adapter", ["cli"])[0]
+            preset = qs.get("preset", [""])[0]
+            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            payload = self.server.discover_models_payload(adapter, preset, refresh=refresh)
+            self._send_json(200, payload)
+            return
+
+        if path == "/api/agy/status":
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(200, self.server.get_agy_status_payload(refresh=refresh))
+            return
+
         if path == "/api/projects":
             self._send_json(200, self.server.list_projects())
             return
@@ -450,6 +553,16 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 result = self.server.select_project(str(body.get("path", "")))
                 self._send_json(200, result)
                 return
+
+            if path == "/api/models/config":
+                result = self.server.hub.update_models_config(body)
+                self._send_json(200, result)
+                return
+
+            if path == "/api/agy/login":
+                result = self.server.handle_agy_login(body)
+                self._send_json(200, result)
+                return
         except git_ops.MergeConflictError as exc:
             self._send_json(
                 409, {"error": str(exc), "conflicted_files": exc.conflicted_files}
@@ -551,6 +664,10 @@ def create_web_server(
     port: int = 8765,
     recent_projects_file: Path | str | None = None,
     hub_factory: Callable[[Path], ChatHub] | None = None,
+    discover_models_fn: Callable[..., tuple[list[ModelOption], str]] | None = None,
+    agy_status_fn: Callable[[], dict[str, Any]] | None = None,
+    agy_login_fn: Callable[..., dict[str, Any]] | None = None,
+    agy_api_key_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> AgentTeamHTTPServer:
     """Create a bound AgentTeamHTTPServer ready to serve."""
     return AgentTeamHTTPServer(
@@ -558,6 +675,10 @@ def create_web_server(
         hub,
         recent_projects_file=recent_projects_file,
         hub_factory=hub_factory,
+        discover_models_fn=discover_models_fn,
+        agy_status_fn=agy_status_fn,
+        agy_login_fn=agy_login_fn,
+        agy_api_key_fn=agy_api_key_fn,
     )
 
 

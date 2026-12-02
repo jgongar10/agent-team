@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -314,6 +316,118 @@ def load_config(config_path: Path) -> TeamConfig:
         tournament_candidates=candidates,
         agents=agents,
     )
+
+
+def build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
+    """Build and validate a single AgentSpec from config fields (preset or custom)."""
+    return _build_agent_spec(name, raw)
+
+
+def _toml_str(value: str) -> str:
+    return json.dumps(value)
+
+
+def _toml_bool(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def _toml_list(values: list[str]) -> str:
+    return "[" + ", ".join(_toml_str(v) for v in values) + "]"
+
+
+def render_config_toml(config: TeamConfig) -> str:
+    """Serialize any TeamConfig into clean, round-trippable team.toml text."""
+    lines: list[str] = [
+        "# Configuración de agent-team",
+        "",
+        "[team]",
+        f"preset = {_toml_str(config.preset)}",
+        f"base_ref = {_toml_str(config.base_ref)}",
+        f"max_parallel = {config.max_parallel}",
+        f"max_attempts = {config.max_attempts}",
+        f"escalate_after = {config.escalate_after}",
+        f"review_enabled = {_toml_bool(config.review_enabled)}",
+        f"review_mode = {_toml_str(config.review_mode)}",
+        f"scout_enabled = {_toml_bool(config.scout_enabled)}",
+        f"auto_merge_integration = {_toml_bool(config.auto_merge_integration)}",
+        f"cleanup_worktrees = {_toml_bool(config.cleanup_worktrees)}",
+        f"fail_fast = {_toml_bool(config.fail_fast)}",
+        "",
+        "[verify]",
+        f"commands = {_toml_list(config.verify_cmds)}",
+        f"timeout_seconds = {config.verify_timeout_seconds}",
+        "",
+        "[roles]",
+    ]
+    ordered_roles = ("lead", "spec", "worker", "escalator", "reviewer", "judge")
+    for role in ordered_roles:
+        if role in config.roles:
+            lines.append(f"{role} = {_toml_str(config.roles[role])}")
+    for role, target in config.roles.items():
+        if role not in ordered_roles:
+            lines.append(f"{role} = {_toml_str(target)}")
+
+    if config.tournament_candidates:
+        lines.extend(
+            [
+                "",
+                "[tournament]",
+                f"candidates = {_toml_list(config.tournament_candidates)}",
+            ]
+        )
+
+    for name, agent in config.agents.items():
+        safe_key = (
+            name
+            if all(ch.isalnum() or ch in ("_", "-") for ch in name)
+            else _toml_str(name)
+        )
+        lines.extend(["", f"[agents.{safe_key}]", f"adapter = {_toml_str(agent.adapter)}"])
+        if agent.preset:
+            lines.append(f"preset = {_toml_str(agent.preset)}")
+        if agent.adapter == "cli" and not agent.preset and agent.command:
+            lines.append(f"command = {_toml_list(agent.command)}")
+            lines.append(f"input_mode = {_toml_str(agent.input_mode)}")
+            if agent.shell:
+                lines.append("shell = true")
+        if agent.model:
+            lines.append(f"model = {_toml_str(agent.model)}")
+        if agent.adapter == "http":
+            if agent.api_base and (
+                not agent.preset
+                or agent.api_base != HTTP_PRESETS.get(agent.preset, {}).get("api_base")
+            ):
+                lines.append(f"api_base = {_toml_str(agent.api_base)}")
+            if agent.api_key_env is not None and (
+                not agent.preset
+                or agent.api_key_env != HTTP_PRESETS.get(agent.preset, {}).get("api_key_env")
+            ):
+                lines.append(f"api_key_env = {_toml_str(agent.api_key_env)}")
+            if not agent.preset:
+                lines.append(f"api_style = {_toml_str(agent.api_style)}")
+            if agent.temperature is not None:
+                lines.append(f"temperature = {agent.temperature}")
+            if agent.max_tokens != 4096:
+                lines.append(f"max_tokens = {agent.max_tokens}")
+        lines.append(f"timeout_seconds = {agent.timeout_seconds}")
+
+    return "\n".join(lines) + "\n"
+
+
+def save_config(config: TeamConfig, target_path: Path) -> Path:
+    """Atomically write and validate `config` as `team.toml`."""
+    resolved = target_path.expanduser().resolve()
+    rendered = render_config_toml(config)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    tmp = resolved.with_name(f"{resolved.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(rendered, encoding="utf-8")
+    try:
+        load_config(tmp)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, resolved)
+    return resolved
 
 
 def build_mock_config(preset: str = "lead-workers") -> TeamConfig:

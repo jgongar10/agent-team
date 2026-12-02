@@ -21,6 +21,7 @@
       </div>
 
       <div class="topbar-right">
+        <button id="modelsModalBtn" class="btn-ghost btn-compact" type="button" aria-label="Modelos y sesión de agy" title="Elegir modelos e iniciar sesión en agy">⚙ Modelos y agy</button>
         <button id="themeToggleBtn" class="btn-ghost btn-compact" type="button" aria-label="Cambiar tema" title="Cambiar tema claro/oscuro">Tema</button>
         <span id="connPill" class="conn-pill">
           <span class="dot"></span>
@@ -133,6 +134,201 @@
       <div class="diff-modal-body">
         <pre id="diffViewer" class="diff-viewer"></pre>
       </div>
+    </div>
+  </div>
+
+  <!-- Modal: Models & agy authentication -->
+  <div id="modelsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modelsModalTitle">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="modelsModalTitle">Modelos y sesión de agy</h2>
+          <div id="modelsConfigPathLabel" class="mono-muted"></div>
+        </div>
+        <button id="closeModelsModalBtn" class="btn-icon" type="button" aria-label="Cerrar">×</button>
+      </div>
+
+      <form id="modelsConfigForm" class="models-modal-body">
+        <!-- agy Session Card -->
+        <section class="agy-auth-card" aria-label="Sesión de Antigravity CLI">
+          <div class="agy-auth-head">
+            <div class="agy-auth-info">
+              <div class="agy-auth-title-row">
+                <span class="section-label">Sesión de Antigravity (`agy`)</span>
+                <span id="agyStatusBadge" class="badge">Comprobando…</span>
+              </div>
+              <div id="agyStatusDetail" class="agy-status-detail">Consultando estado de sesión y cuota…</div>
+            </div>
+            <div class="agy-auth-actions">
+              <button id="agyLoginBtn" class="btn-primary btn-compact" type="button">Iniciar sesión en agy</button>
+              <button id="agyRefreshBtn" class="btn-ghost btn-compact" type="button" title="Comprobar sesión y actualizar modelos">↻ Comprobar</button>
+            </div>
+          </div>
+
+          <div id="agyQuotaList" class="agy-quota-list hidden"></div>
+          <div id="agyLoginNotice" class="agy-login-notice hidden"></div>
+
+          <details class="agy-apikey-details">
+            <summary>Usar Gemini API Key con `agy` (opcional, sin navegador)</summary>
+            <div class="agy-apikey-body">
+              <input
+                id="agyApiKeyInput"
+                class="field-input"
+                type="password"
+                autocomplete="off"
+                placeholder="GEMINI_API_KEY (solo para esta sesión; nunca se guarda en el repo)"
+              />
+              <button id="agyApiKeySaveBtn" class="btn-ghost btn-compact" type="button">Activar API Key</button>
+              <button id="agyApiKeyClearBtn" class="btn-ghost btn-compact" type="button">Volver a Google OAuth</button>
+            </div>
+          </details>
+        </section>
+
+        <!-- Tier 1: Lead -->
+        <section class="tier-card">
+          <div class="tier-head">
+            <div>
+              <div class="tier-title">1. Líder fijo (<code>lead</code>)</div>
+              <div class="tier-sub">Modelo frontera — solo planifica y coordina con mínimo gasto de tokens</div>
+            </div>
+            <span id="leadModelsSource" class="mono-muted"></span>
+          </div>
+          <div class="tier-grid">
+            <label class="tier-field">
+              <span>Proveedor</span>
+              <div class="tier-inline">
+                <select id="leadProviderSelect" class="field-select"></select>
+                <button id="leadRefreshModelsBtn" class="btn-ghost btn-compact" type="button" title="Recargar lista de modelos">↻</button>
+              </div>
+            </label>
+            <label class="tier-field">
+              <span>Filtrar modelos</span>
+              <input id="leadModelFilter" class="field-input" type="search" placeholder="neon, flash, sonnet, free…" />
+            </label>
+            <label class="tier-field tier-field-wide">
+              <span>Modelo</span>
+              <select id="leadModelSelect" class="field-select"></select>
+            </label>
+            <label class="tier-field tier-field-wide">
+              <span>O escribir ID manual (opcional)</span>
+              <input id="leadModelManual" class="field-input" type="text" spellcheck="false" placeholder="Deja vacío para usar el modelo seleccionado arriba" />
+            </label>
+          </div>
+        </section>
+
+        <!-- Tier 2: Dynamic Workers -->
+        <section class="tier-card">
+          <div class="tier-head">
+            <div>
+              <div class="tier-title">2. Workers dinámicos (<code>worker</code>)</div>
+              <div class="tier-sub">Modelo barato/rápido — se crean todos los necesarios en paralelo + scout</div>
+            </div>
+            <label class="checkbox-inline">
+              <input id="workerSameAsLead" type="checkbox" />
+              <span>Mismo que el líder</span>
+            </label>
+          </div>
+          <div id="workerFieldsWrap" class="tier-grid">
+            <label class="tier-field">
+              <span>Proveedor</span>
+              <div class="tier-inline">
+                <select id="workerProviderSelect" class="field-select"></select>
+                <button id="workerRefreshModelsBtn" class="btn-ghost btn-compact" type="button" title="Recargar lista de modelos">↻</button>
+              </div>
+            </label>
+            <label class="tier-field">
+              <span>Filtrar modelos</span>
+              <input id="workerModelFilter" class="field-input" type="search" placeholder="flash, free, mini, qwen…" />
+            </label>
+            <label class="tier-field tier-field-wide">
+              <span>Modelo <span id="workerModelsSource" class="mono-muted"></span></span>
+              <select id="workerModelSelect" class="field-select"></select>
+            </label>
+            <label class="tier-field tier-field-wide">
+              <span>O escribir ID manual (opcional)</span>
+              <input id="workerModelManual" class="field-input" type="text" spellcheck="false" placeholder="Deja vacío para usar el modelo seleccionado arriba" />
+            </label>
+          </div>
+        </section>
+
+        <!-- Tier 3: Fixed Reviewer & Escalator -->
+        <section class="tier-card">
+          <div class="tier-head">
+            <div>
+              <div class="tier-title">3. Revisor y Escalador fijo (<code>reviewer</code> + <code>escalator</code>)</div>
+              <div class="tier-sub">Modelo intermedio — 1 revisión final integrada y rescate tras fallos sin tocar el líder</div>
+            </div>
+            <select id="reviewerModeSelect" class="field-select field-select-compact" aria-label="Modo del revisor">
+              <option value="custom">Modelo intermedio propio</option>
+              <option value="same_worker">Mismo que workers (barato)</option>
+              <option value="same_lead">Mismo que el líder</option>
+            </select>
+          </div>
+          <div id="reviewerFieldsWrap" class="tier-grid">
+            <label class="tier-field">
+              <span>Proveedor</span>
+              <div class="tier-inline">
+                <select id="reviewerProviderSelect" class="field-select"></select>
+                <button id="reviewerRefreshModelsBtn" class="btn-ghost btn-compact" type="button" title="Recargar lista de modelos">↻</button>
+              </div>
+            </label>
+            <label class="tier-field">
+              <span>Filtrar modelos</span>
+              <input id="reviewerModelFilter" class="field-input" type="search" placeholder="carbon, medium, sonnet, flash…" />
+            </label>
+            <label class="tier-field tier-field-wide">
+              <span>Modelo <span id="reviewerModelsSource" class="mono-muted"></span></span>
+              <select id="reviewerModelSelect" class="field-select"></select>
+            </label>
+            <label class="tier-field tier-field-wide">
+              <span>O escribir ID manual (opcional)</span>
+              <input id="reviewerModelManual" class="field-input" type="text" spellcheck="false" placeholder="Deja vacío para usar el modelo seleccionado arriba" />
+            </label>
+          </div>
+        </section>
+
+        <!-- Token & Parallel Policies + Save target -->
+        <section class="tier-card tier-policies">
+          <div class="policies-grid">
+            <label class="tier-field">
+              <span>Workers en paralelo</span>
+              <input id="policyMaxParallel" class="field-input" type="number" min="1" max="32" value="6" />
+            </label>
+            <label class="tier-field">
+              <span>Escalar tras fallos</span>
+              <input id="policyEscalateAfter" class="field-input" type="number" min="0" max="20" value="3" />
+            </label>
+            <label class="tier-field">
+              <span>Modo de revisión</span>
+              <select id="policyReviewMode" class="field-select">
+                <option value="auto">auto (1 final si hay varios workers)</option>
+                <option value="final">final (siempre 1 revisión final)</option>
+                <option value="per_task">per_task (por cada tarea)</option>
+                <option value="none">none (sin revisión)</option>
+              </select>
+            </label>
+            <label class="tier-field">
+              <span>Dónde guardar</span>
+              <select id="modelsSaveScope" class="field-select">
+                <option value="global">Perfil global (~/.config/agent-team/team.toml)</option>
+                <option value="project">Este proyecto (.agent-team/team.toml)</option>
+                <option value="memory">Solo esta sesión (no guardar en disco)</option>
+              </select>
+            </label>
+          </div>
+          <label class="checkbox-inline">
+            <input id="policyScoutEnabled" type="checkbox" checked />
+            <span>Permitir scout barato de solo lectura (el líder no lee archivos grandes)</span>
+          </label>
+        </section>
+
+        <div id="modelsModalError" class="form-error hidden"></div>
+
+        <div class="modal-foot">
+          <button id="cancelModelsModalBtn" class="btn-ghost" type="button">Cancelar</button>
+          <button id="saveModelsBtn" class="btn-primary" type="submit">Guardar y aplicar</button>
+        </div>
+      </form>
     </div>
   </div>
 
