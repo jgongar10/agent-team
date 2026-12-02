@@ -498,14 +498,14 @@ class WebAndChatHubTests(unittest.TestCase):
             "memberModelPickerBtn",
             "memberTriggerModel",
             "memberTriggerEffort",
-            "memberSaveScope",
         ]
         for control in required_controls:
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
 
-        # Plantilla workers sits inside "Equipo fijo" (before "Workers dinámicos"), and reviewer has no hiding mode select.
+        # Plantilla workers sits inside "Equipo fijo" (before "Workers dinámicos"), and redundant scope/mode dropdowns are gone.
         self.assertNotIn("memberRevModeSelect", html_ids)
+        self.assertNotIn("memberSaveScope", html_ids)
         self.assertLess(
             html.index('id="workerTemplateBtn"'),
             html.index('id="taskGroup"'),
@@ -1315,6 +1315,77 @@ class WebAndChatHubTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_global_team_models_shared_across_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg_dir = base / "xdg-config"
+            repo_a = _init_git_repo(base / "repo-a")
+            repo_b = _init_git_repo(base / "repo-b")
+            # Give repo_b a stale local team.toml to prove global config wins across project switches
+            _write_team_toml(repo_b, "stale local repo b")
+
+            with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(xdg_dir)}):
+                from agent_team.config import global_config_path, save_config
+
+                gpath = global_config_path()
+                save_config(build_mock_config(), gpath)
+                hub_a = ChatHub(repo_root=repo_a, config=load_config(gpath), config_path=gpath)
+                server = create_web_server(
+                    hub_a,
+                    host="127.0.0.1",
+                    port=0,
+                    recent_projects_file=base / "recent.json",
+                )
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                base_url = f"http://127.0.0.1:{port}"
+                try:
+                    # 1. Configure lead & worker models in repo_a (saved globally)
+                    status, res = _post_json(
+                        base_url,
+                        "/api/agents/lead/config",
+                        {
+                            "adapter": "cli",
+                            "preset": "antigravity",
+                            "model": "gemini-4-neon-xhigh",
+                            "reasoning_effort": "xhigh",
+                            "save_scope": "global",
+                        },
+                    )
+                    self.assertEqual(status, 200, res)
+                    self.assertEqual(Path(res["saved_path"]), gpath)
+
+                    # 2. Switch to repo_b -> inherits exact same global lead model
+                    status, sw_b = _post_json(base_url, "/api/projects/select", {"path": str(repo_b)})
+                    self.assertEqual(status, 200, sw_b)
+                    self.assertEqual(sw_b["state"]["agents"]["lead"]["model"], "gemini-4-neon-xhigh")
+
+                    # 3. Change worker template model in repo_b -> propagates to cached repo_a too
+                    status, wt_b = _post_json(
+                        base_url,
+                        "/api/agents/worker_template/config",
+                        {
+                            "adapter": "cli",
+                            "preset": "opencode",
+                            "model": "opencode/deepseek-v4.1-flash-free",
+                            "reasoning_effort": "low",
+                            "save_scope": "global",
+                        },
+                    )
+                    self.assertEqual(status, 200, wt_b)
+
+                    status, sw_a = _post_json(base_url, "/api/projects/select", {"path": str(repo_a)})
+                    self.assertEqual(status, 200, sw_a)
+                    self.assertEqual(
+                        sw_a["state"]["worker_template"]["model"],
+                        "opencode/deepseek-v4.1-flash-free",
+                    )
+                    self.assertEqual(sw_a["state"]["agents"]["lead"]["model"], "gemini-4-neon-xhigh")
+                finally:
+                    server.shutdown()
+                    server.server_close()
 
 
 if __name__ == "__main__":

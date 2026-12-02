@@ -1883,6 +1883,40 @@ class ChatHub:
             alias = f"{alias}_{idx}"
         return build_agent_spec(alias, spec_raw)
 
+    def sync_shared_team_config(self, source_cfg: TeamConfig, *, config_path: Path | None = None) -> None:
+        """Apply shared global team model/policy settings to this hub while preserving chats."""
+        with self._lock:
+            if self._run_in_progress:
+                return
+            self.config = TeamConfig(
+                preset=source_cfg.preset,
+                base_ref=self.config.base_ref,
+                max_parallel=source_cfg.max_parallel,
+                max_attempts=source_cfg.max_attempts,
+                escalate_after=source_cfg.escalate_after,
+                review_enabled=source_cfg.review_enabled,
+                review_mode=source_cfg.review_mode,
+                scout_enabled=source_cfg.scout_enabled,
+                auto_merge_integration=self.config.auto_merge_integration,
+                cleanup_worktrees=self.config.cleanup_worktrees,
+                fail_fast=self.config.fail_fast,
+                verify_cmds=list(self.config.verify_cmds),
+                verify_timeout_seconds=self.config.verify_timeout_seconds,
+                worktree_root=self.config.worktree_root,
+                runs_root=self.config.runs_root,
+                roles_dir=self.config.roles_dir,
+                roles=dict(source_cfg.roles),
+                tournament_candidates=list(source_cfg.tournament_candidates),
+                agents={
+                    name: AgentSpec.from_dict(spec.to_dict())
+                    for name, spec in source_cfg.agents.items()
+                },
+            )
+            if config_path is not None:
+                self.config_path = config_path
+            self.dry_run = all(ag.adapter == "mock" for ag in self.config.agents.values())
+            self._refresh_fixed_roster_preserving_chats()
+
     def _refresh_fixed_roster_preserving_chats(self) -> None:
         """Rebuild fixed roster entries after a live config change without wiping chat history."""
         old_agents = dict(self.agents)
@@ -2060,14 +2094,24 @@ class ChatHub:
                     if k in payload:
                         lead_cfg[k] = payload[k]
             elif member in ("worker_template", "worker"):
+                has_explicit_model = any(
+                    k in payload for k in ("adapter", "preset", "account_id", "model", "reasoning_effort")
+                )
                 if "same_as_lead" in payload:
                     worker_cfg["same_as_lead"] = bool(payload["same_as_lead"])
+                elif has_explicit_model:
+                    worker_cfg["same_as_lead"] = False
                 for k in ("adapter", "preset", "account_id", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
                     if k in payload:
                         worker_cfg[k] = payload[k]
             else:  # reviewer / escalator
+                has_explicit_model = any(
+                    k in payload for k in ("adapter", "preset", "account_id", "model", "reasoning_effort")
+                )
                 if "mode" in payload:
                     reviewer_cfg["mode"] = str(payload["mode"]).strip().lower()
+                elif has_explicit_model:
+                    reviewer_cfg["mode"] = "custom"
                 for k in ("adapter", "preset", "account_id", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
                     if k in payload:
                         reviewer_cfg[k] = payload[k]

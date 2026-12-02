@@ -18,7 +18,13 @@ from typing import Any, Callable
 from agent_team import agy_auth, git_ops
 from agent_team.accounts import AccountStore
 from agent_team.chat_hub import ChatHub
-from agent_team.config import HTTP_PRESETS, build_mock_config, find_config_path, load_config
+from agent_team.config import (
+    HTTP_PRESETS,
+    build_mock_config,
+    find_config_path,
+    global_config_path,
+    load_config,
+)
 from agent_team.model_discovery import ModelOption, discover_models, group_models_for_picker
 from agent_team.models import utc_now_iso
 
@@ -268,6 +274,14 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     # ------------------------------------------------------------------ projects
 
+    def _sync_global_config_across_hubs(self, source_hub: ChatHub) -> None:
+        """Keep all cached project hubs aligned with the shared global team model configuration."""
+        with self._lock:
+            for other in self._hubs.values():
+                if other is source_hub:
+                    continue
+                other.sync_shared_team_config(source_hub.config, config_path=source_hub.config_path)
+
     def _make_hub(self, repo_root: Path) -> ChatHub:
         """Build (and cache) a ChatHub for another repository, keeping chats and runs alive."""
         if self._hub_factory is not None:
@@ -276,16 +290,22 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         cfg_path: Path | None = None
         if template.dry_run:
             config = build_mock_config(preset=template.config.preset)
+        elif template.config_path == global_config_path():
+            cfg_path = template.config_path
+            config = load_config(cfg_path) if cfg_path.is_file() else template.config
         else:
             cfg_path = find_config_path(repo_root)
             config = load_config(cfg_path)
-        return ChatHub(
+        hub = ChatHub(
             repo_root=repo_root,
             config=config,
             dry_run=template.dry_run,
             config_path=cfg_path,
             account_store=self.account_store,
         )
+        if template.config_path == global_config_path():
+            hub.sync_shared_team_config(template.config, config_path=template.config_path)
+        return hub
 
     def list_projects(self) -> dict[str, Any]:
         """Return the active project, recent projects, and sibling git repos."""
@@ -387,6 +407,8 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 hub = self._make_hub(repo_root)
                 self._hubs[repo_root] = hub
             previous = self.hub
+            if previous is not hub and previous.config_path == global_config_path():
+                hub.sync_shared_team_config(previous.config, config_path=previous.config_path)
             self.hub = hub
             if previous is not hub:
                 # Notify SSE clients still attached to the previous bus so every tab reconnects.
@@ -647,6 +669,8 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
 
             if path == "/api/models/config":
                 result = self.server.hub.update_models_config(body)
+                if result.get("save_scope") == "global":
+                    self.server._sync_global_config_across_hubs(self.server.hub)
                 self._send_json(200, result)
                 return
 
@@ -654,6 +678,8 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 encoded_id = path[len("/api/agents/") : -len("/config")]
                 member_id = urllib.parse.unquote(encoded_id)
                 result = self.server.hub.update_member_config(member_id, body)
+                if result.get("save_scope") == "global":
+                    self.server._sync_global_config_across_hubs(self.server.hub)
                 self._send_json(200, result)
                 return
 

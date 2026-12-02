@@ -52,7 +52,6 @@
     memberTriggerModel: document.getElementById("memberTriggerModel"),
     memberTriggerEffort: document.getElementById("memberTriggerEffort"),
     memberRevPolicySelect: document.getElementById("memberRevPolicySelect"),
-    memberSaveScope: document.getElementById("memberSaveScope"),
     workerTemplatePane: document.getElementById("workerTemplatePane"),
     workerTemplateForm: document.getElementById("workerTemplateForm"),
     wtMaxParallel: document.getElementById("wtMaxParallel"),
@@ -2081,14 +2080,12 @@
     };
   }
 
-  // Apply model/account/effort changes cleanly to any member or worker_template
+  // Apply model/account/effort changes cleanly (always saved globally across projects)
   async function applyModelSelection(targetId, selection) {
     const isReviewer = targetId === "reviewer";
     const isWt = targetId === "worker_template";
     const isTask = targetId.startsWith("task:");
-    const scope = isTask
-      ? "memory"
-      : (els.memberSaveScope.value || (modelsState.configView && modelsState.configView.config_scope) || "global");
+    const scope = isTask ? "memory" : "global";
 
     const payload = {
       account_id: selection.account_id || "",
@@ -2227,16 +2224,12 @@
     const spec = getSpecForTarget(targetId);
     const acc = findAccountBySpec(spec);
 
-    // Identical OpenBot model pill across Líder, Revisor / Escalador, Plantilla workers & task:*
+    // Identical OpenBot model pill across Líder, Revisor, Plantilla workers & task:*
     els.memberModelPickerBtn.classList.remove("hidden");
     els.memberRevPolicySelect.classList.toggle("hidden", !isReviewer);
-    els.memberSaveScope.classList.toggle("hidden", isTask);
 
     if (isReviewer && cfg) {
       els.memberRevPolicySelect.value = (cfg.policies && cfg.policies.review_mode) || "auto";
-    }
-    if (!isTask && cfg && !els.memberSaveScope.dataset.userChanged) {
-      els.memberSaveScope.value = cfg.config_scope || "global";
     }
 
     const fallbackPreset = isTemplate ? (state.workerTemplate?.preset || state.workerTemplate?.adapter) : (ag.preset || ag.adapter);
@@ -2297,12 +2290,11 @@
   async function applyReviewerInlinePolicy() {
     if (state.activeChannel !== "agent:reviewer") return;
     const review_mode = els.memberRevPolicySelect.value;
-    const save_scope = els.memberSaveScope.value || "global";
     try {
       const res = await fetch("/api/agents/reviewer/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ review_mode, save_scope }),
+        body: JSON.stringify({ review_mode, save_scope: "global" }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -2324,7 +2316,7 @@
         max_parallel: Number(els.wtMaxParallel.value) || 6,
         escalate_after: Number(els.wtEscalateAfter.value) || 0,
         scout_enabled: Boolean(els.wtScoutEnabled.checked),
-        save_scope: els.memberSaveScope.value || "global",
+        save_scope: "global",
       };
       const res = await fetch("/api/agents/worker_template/config", {
         method: "POST",
@@ -2379,7 +2371,6 @@
   });
 
   on(els.memberRevPolicySelect, "change", applyReviewerInlinePolicy);
-  on(els.memberSaveScope, "change", () => { els.memberSaveScope.dataset.userChanged = "1"; });
   on(els.workerTemplateForm, "submit", submitWorkerTemplatePolicies);
 
   on(document, "mousedown", (ev) => {
