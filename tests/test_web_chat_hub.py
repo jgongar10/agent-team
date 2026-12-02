@@ -453,7 +453,7 @@ class WebAndChatHubTests(unittest.TestCase):
             f"app.js references DOM ids missing from index.html: {missing_ids}",
         )
 
-        # 2. Inspector pane and manual Runs UI controls were removed.
+        # 2. Inspector, Runs UI, worktree changes bar, and light-theme toggle were removed.
         removed_ids = [
             "inspector",
             "toggleInspectorBtn",
@@ -462,25 +462,22 @@ class WebAndChatHubTests(unittest.TestCase):
             "openRunModalBtn",
             "runModal",
             "activeRunBanner",
+            "changesBar",
+            "changesDiffBtn",
+            "changesMergeBtn",
+            "themeToggleBtn",
         ]
         for old_id in removed_ids:
             with self.subTest(removed_id=old_id):
                 self.assertNotIn(old_id, html_ids)
 
-        # 3. Chat-first controls, contextual worktree changes bar, and diff modal are present.
+        # 3. Chat-first controls, per-member config, worker template, diff modal & agy auth are present.
         required_controls = [
             "toggleSidebarBtn",
-            "themeToggleBtn",
             "projectPickerBtn",
             "agentSearchInput",
             "chatSearchInput",
             "agentDiffBtn",
-            "changesBar",
-            "changesDiffBtn",
-            "changesMergeBtn",
-            "changesPrBtn",
-            "changesCleanupBtn",
-            "changesDiscardBtn",
             "diffModal",
             "diffViewer",
             "copyDiffBtn",
@@ -506,13 +503,13 @@ class WebAndChatHubTests(unittest.TestCase):
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
 
-        # 4. Stylesheet defines the light theme, 2-column drawer/collapse rules, member config & agy UI.
+        # 4. Stylesheet is dark-only and defines 2-column drawer/collapse, member config & agy UI.
+        self.assertNotIn(':root[data-theme="light"]', css)
+        self.assertNotIn(".changes-bar", css)
         required_css_tokens = [
-            ':root[data-theme="light"]',
+            "color-scheme: dark;",
             ".drawer-open",
             ".sidebar-collapsed",
-            ".changes-bar",
-            ".changes-dirty-badge",
             ".member-config-bar",
             ".template-pane",
             ".agy-pill-btn",
@@ -528,21 +525,17 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertIn(token, css)
         self.assertIn("@media", css, "responsive drawer/collapse rules require a media query")
 
-        # 5. JavaScript wires auto_execute, theme persistence, per-member config, worker template & agy login.
+        # 5. JavaScript wires auto_execute, per-member config, worker template, diff modal & agy login.
         self.assertIn("auto_execute", js, "#equipo should trigger automatic worktree orchestration")
-        self.assertIn("localStorage.setItem", js, "theme choice should be persisted")
-        self.assertIn("localStorage.getItem", js, "theme choice should be restored on load")
         self.assertIn("mentionPopover", js, "@mention popover handlers are required")
         self.assertIn("scrollToBottom", js, "smart auto-scroll handling is required")
         self.assertIn("function toast", js, "toast notification helper is required")
         self.assertIn("toastContainer", js, "toasts must be mounted in the toast container")
-        self.assertIn("/api/runs/", js, "worktree action endpoints must be called from the UI")
         self.assertIn("/api/models/config", js, "models config endpoint must be called from the UI")
         self.assertIn("/api/models/discover", js, "models discovery endpoint must be called from the UI")
         self.assertIn("/api/agents/worker_template/config", js, "worker template config endpoint must be called")
         self.assertIn("/api/agy/status", js, "agy auth status endpoint must be called from the UI")
         self.assertIn("/api/agy/login", js, "agy login endpoint must be called from the UI")
-        self.assertIn("renderChangesBar", js, "contextual changes bar needs a render function")
         self.assertIn("openDiffModal", js, "on-demand diff modal must be wired")
 
         # 6. The UI stays fully offline: no external CDN references in the JS bundle.

@@ -1,7 +1,6 @@
 (() => {
   "use strict";
 
-  const THEME_KEY = "agent-team-theme";
   const NEAR_BOTTOM_PX = 80;
   const COMPOSER_MAX_HEIGHT = 180;
 
@@ -10,7 +9,6 @@
     repoRoot: "",
     gitStatus: { branch: "", dirty: false, changed_count: 0 },
     runInProgress: false,
-    runActionPending: false,
     runs: [],
     activeRunId: "",
     agents: {},
@@ -21,7 +19,7 @@
     liveStreams: {}, // `${channel}::${agentId}` -> { text }
     agentQuery: "",
     messageQuery: "",
-    diffTarget: null, // { type: "run", runId } | { type: "agent", agentId }
+    diffTarget: null, // { type: "agent", agentId }
     rawDiff: "",
     forceScroll: false,
     suppressScrollButtonUntil: 0,
@@ -33,7 +31,6 @@
     sidebar: document.getElementById("sidebar"),
     drawerBackdrop: document.getElementById("drawerBackdrop"),
     toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
-    themeToggleBtn: document.getElementById("themeToggleBtn"),
     repoName: document.getElementById("repoName"),
     connPill: document.getElementById("connPill"),
     connText: document.getElementById("connText"),
@@ -63,13 +60,6 @@
     memberSaveScope: document.getElementById("memberSaveScope"),
     memberSaveBtn: document.getElementById("memberSaveBtn"),
     memberConfigHint: document.getElementById("memberConfigHint"),
-    changesBar: document.getElementById("changesBar"),
-    changesBarMeta: document.getElementById("changesBarMeta"),
-    changesDiffBtn: document.getElementById("changesDiffBtn"),
-    changesMergeBtn: document.getElementById("changesMergeBtn"),
-    changesPrBtn: document.getElementById("changesPrBtn"),
-    changesCleanupBtn: document.getElementById("changesCleanupBtn"),
-    changesDiscardBtn: document.getElementById("changesDiscardBtn"),
     workerTemplatePane: document.getElementById("workerTemplatePane"),
     workerTemplateForm: document.getElementById("workerTemplateForm"),
     wtSameAsLead: document.getElementById("wtSameAsLead"),
@@ -231,28 +221,6 @@
     }
   }
 
-  // ---------------------------------------------------------------- Theme
-  function currentTheme() {
-    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
-  }
-
-  function applyTheme(theme, persist = true) {
-    const normalized = theme === "light" ? "light" : "dark";
-    document.documentElement.dataset.theme = normalized;
-    if (persist) {
-      try { window.localStorage.setItem(THEME_KEY, normalized); } catch (_e) {}
-    }
-    if (els.themeToggleBtn) {
-      els.themeToggleBtn.textContent = normalized === "light" ? "☀️ Claro" : "🌙 Oscuro";
-    }
-  }
-
-  function initTheme() {
-    let saved = "";
-    try { saved = window.localStorage.getItem(THEME_KEY) || ""; } catch (_e) {}
-    applyTheme(saved === "light" ? "light" : "dark", false);
-  }
-
   // ---------------------------------------------------------------- Drawer
   function closeDrawers() {
     if (els.sidebar) els.sidebar.classList.remove("drawer-open");
@@ -381,53 +349,7 @@
     return html.join("") || "<p></p>";
   }
 
-  // ---------------------------------------------------------------- Sidebar & Worktree Changes Bar
-  function activeRunEntry() {
-    if (state.activeRunId) {
-      const found = state.runs.find((r) => r.run_id === state.activeRunId);
-      if (found) return found;
-    }
-    return state.runs.find((r) => r.integration_exists || Number(r.worktrees_count) > 0) || null;
-  }
-
-  function renderChangesBar() {
-    if (!els.changesBar) return;
-    const run = activeRunEntry();
-    const hasSomething = Boolean(
-      state.activeChannel !== "worker_template" &&
-      run &&
-      (run.integration_exists || Number(run.worktrees_count) > 0 || state.runInProgress)
-    );
-    if (!hasSomething) {
-      els.changesBar.classList.add("hidden");
-      return;
-    }
-    els.changesBar.classList.remove("hidden");
-
-    const branch = String(run.integration_branch || "");
-    const worktrees = Number(run.worktrees_count) || 0;
-    const busy = Boolean(state.runActionPending || state.runInProgress);
-    const hasBranch = Boolean(run.integration_exists);
-
-    const parts = [];
-    if (state.runInProgress) parts.push("trabajando en paralelo…");
-    if (branch) parts.push(`<code>${esc(branch)}</code>`);
-    parts.push(`${worktrees} worktree${worktrees === 1 ? "" : "s"}`);
-    if (hasBranch && state.gitStatus && state.gitStatus.dirty) {
-      const count = Number(state.gitStatus.changed_count) || 0;
-      const curBranch = state.gitStatus.branch || "HEAD";
-      parts.push(`<span class="changes-dirty-badge">⚠️ ${count} cambio(s) sin commitear en ${esc(curBranch)}</span>`);
-    }
-    if (run.pr_url) parts.push(`<a class="changes-bar-link" href="${esc(run.pr_url)}" target="_blank" rel="noopener">Ver PR</a>`);
-    els.changesBarMeta.innerHTML = parts.join(" · ");
-
-    els.changesDiffBtn.disabled = !hasBranch;
-    els.changesMergeBtn.disabled = !hasBranch || busy;
-    els.changesPrBtn.disabled = !hasBranch || busy;
-    els.changesCleanupBtn.disabled = busy || worktrees === 0;
-    els.changesDiscardBtn.disabled = busy || (!hasBranch && worktrees === 0);
-  }
-
+  // ---------------------------------------------------------------- Sidebar
   function renderAgentRow(ag) {
     const channel = `agent:${ag.agent_id}`;
     const active = state.activeChannel === channel;
@@ -496,7 +418,6 @@
 
     mount(base, els.baseAgentsList, "Sin agentes fijos.");
     mount(tasks, els.taskAgentsList, "El líder creará los workers aquí al pedir una tarea.");
-    renderChangesBar();
   }
 
   function renderMentionBar() {
@@ -748,81 +669,6 @@
 
   function closeDiffModal() {
     els.diffModal.classList.add("hidden");
-  }
-
-  async function postWorktreeAction(action, body) {
-    const run = activeRunEntry();
-    if (!run) throw new Error("No hay cambios en worktrees activos.");
-    if (state.runActionPending) throw new Error("Ya hay una acción Git en curso.");
-    state.runActionPending = true;
-    renderChangesBar();
-    try {
-      const res = await fetch(`/api/runs/${encodeURIComponent(run.run_id)}/${action}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body || {}),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        let detail = data.error || `HTTP ${res.status}`;
-        if (Array.isArray(data.conflicted_files) && data.conflicted_files.length) {
-          detail += ` (${data.conflicted_files.join(", ")})`;
-        }
-        throw new Error(detail);
-      }
-      return data;
-    } finally {
-      state.runActionPending = false;
-      renderChangesBar();
-    }
-  }
-
-  async function mergeChanges() {
-    const run = activeRunEntry();
-    if (!run) return;
-    const target = state.gitStatus.branch || "la rama actual";
-    if (!window.confirm(`¿Aplicar los cambios de ${run.integration_branch} sobre ${target}?`)) return;
-    try {
-      const data = await postWorktreeAction("merge", { squash: false });
-      toast(`Cambios aplicados en ${data.branch || target}`, "success");
-      await fetchState();
-    } catch (err) {
-      toast(`No se pudo aplicar: ${err.message || err}`, "error");
-    }
-  }
-
-  async function openChangesPr() {
-    const run = activeRunEntry();
-    if (!run) return;
-    if (!window.confirm(`¿Crear una PR (draft) desde ${run.integration_branch}?`)) return;
-    try {
-      await postWorktreeAction("pr", { draft: true });
-      toast("PR creada correctamente", "success");
-      await fetchState();
-    } catch (err) {
-      toast(`No se pudo crear la PR: ${err.message || err}`, "error");
-    }
-  }
-
-  async function cleanupChanges(discard) {
-    const run = activeRunEntry();
-    if (!run) return;
-    const msg = discard
-      ? "¿Descartar estos cambios? Se eliminarán los worktrees y las ramas temporales."
-      : "¿Limpiar los worktrees temporales? Las ramas se conservan.";
-    if (!window.confirm(msg)) return;
-    try {
-      const data = await postWorktreeAction("cleanup", { delete_branches: discard });
-      toast(
-        discard
-          ? `Cambios descartados (${data.removed_worktrees || 0} worktrees eliminados)`
-          : `Worktrees limpiados (${data.removed_worktrees || 0})`,
-        "success"
-      );
-      await fetchState();
-    } catch (err) {
-      toast(`No se pudo limpiar: ${err.message || err}`, "error");
-    }
   }
 
   // ---------------------------------------------------------------- Channels & State
@@ -1153,10 +999,8 @@
   }
 
   // ---------------------------------------------------------------- Wiring
-  initTheme();
   autoGrowComposer();
 
-  on(els.themeToggleBtn, "click", () => applyTheme(currentTheme() === "light" ? "dark" : "light", true));
   on(els.toggleSidebarBtn, "click", toggleSidebarPane);
   on(els.drawerBackdrop, "click", closeDrawers);
   on(els.teamChannelBtn, "click", () => selectChannel("team"));
@@ -1178,14 +1022,6 @@
       openDiffModal({ type: "agent", agentId: state.activeChannel.slice("agent:".length) });
     }
   });
-  on(els.changesDiffBtn, "click", () => {
-    const run = activeRunEntry();
-    if (run) openDiffModal({ type: "run", runId: run.run_id });
-  });
-  on(els.changesMergeBtn, "click", mergeChanges);
-  on(els.changesPrBtn, "click", openChangesPr);
-  on(els.changesCleanupBtn, "click", () => cleanupChanges(false));
-  on(els.changesDiscardBtn, "click", () => cleanupChanges(true));
 
   on(els.copyDiffBtn, "click", () => copyText(state.rawDiff, "Diff copiado"));
   on(els.refreshDiffBtn, "click", loadCurrentDiffModal);

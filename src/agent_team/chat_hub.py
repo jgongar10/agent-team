@@ -1352,8 +1352,7 @@ class ChatHub:
             tok_suffix = f"\nTokens — {tok_summary}" if tok_summary else ""
             if status_val == "completed":
                 note = (
-                    f"Cambios listos en `{payload.get('integration_branch', '-')}` — "
-                    f"puedes revisar el diff, aplicar (merge) o crear PR desde la barra superior.{tok_suffix}"
+                    f"Cambios listos en `{payload.get('integration_branch', '-')}`.{tok_suffix}"
                 )
             else:
                 note = (
