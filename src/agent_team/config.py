@@ -14,6 +14,7 @@ from agent_team.models import AgentSpec, TeamConfig
 
 VALID_PRESETS = ("lead-workers", "pipeline", "tournament")
 VALID_REVIEW_MODES = ("auto", "final", "per_task", "none")
+VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_ADAPTERS = ("cli", "http", "mock")
 VALID_INPUT_MODES = ("stdin", "arg", "file")
 
@@ -123,6 +124,13 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
     command = _parse_command(raw.get("command"))
     input_mode = str(raw.get("input_mode", "")).lower()
     model = str(raw["model"]) if raw.get("model") is not None else None
+    raw_effort = raw.get("reasoning_effort")
+    reasoning_effort = str(raw_effort).strip().lower() if raw_effort is not None and str(raw_effort).strip() else None
+    if reasoning_effort is not None and reasoning_effort not in VALID_REASONING_EFFORTS:
+        raise ConfigError(
+            f"Agent '{name}' has invalid reasoning_effort '{reasoning_effort}'. "
+            f"Valid values: {', '.join(VALID_REASONING_EFFORTS)}."
+        )
     api_base = str(raw["api_base"]) if raw.get("api_base") is not None else None
     api_key_env = str(raw["api_key_env"]) if raw.get("api_key_env") is not None else None
     api_style = str(raw.get("api_style", "openai")).lower()
@@ -193,6 +201,7 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
         input_mode=input_mode,
         shell=bool(raw.get("shell", False)),
         model=model,
+        reasoning_effort=reasoning_effort,
         api_base=api_base,
         api_key_env=api_key_env,
         api_style=api_style,
@@ -392,6 +401,8 @@ def render_config_toml(config: TeamConfig) -> str:
                 lines.append("shell = true")
         if agent.model:
             lines.append(f"model = {_toml_str(agent.model)}")
+        if agent.reasoning_effort:
+            lines.append(f"reasoning_effort = {_toml_str(agent.reasoning_effort)}")
         if agent.adapter == "http":
             if agent.api_base and (
                 not agent.preset

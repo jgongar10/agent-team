@@ -119,7 +119,13 @@ class HTTPAdapter(AgentAdapter):
             }
             if system_text:
                 body["system"] = system_text
-            if self.spec.temperature is not None:
+            effort = (self.spec.reasoning_effort or "").strip().lower()
+            if effort and self.spec.max_tokens > 1536:
+                budget_map = {"low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 12288}
+                budget = min(budget_map.get(effort, 2048), self.spec.max_tokens - 512)
+                if budget >= 1024:
+                    body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            elif self.spec.temperature is not None:
                 body["temperature"] = self.spec.temperature
             if stream:
                 body["stream"] = True
@@ -135,6 +141,8 @@ class HTTPAdapter(AgentAdapter):
             "max_tokens": self.spec.max_tokens,
             "messages": full_msgs,
         }
+        if self.spec.reasoning_effort:
+            body["reasoning_effort"] = self.spec.reasoning_effort
         if self.spec.temperature is not None:
             body["temperature"] = self.spec.temperature
         if stream:

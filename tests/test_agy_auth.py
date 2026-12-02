@@ -9,6 +9,9 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from agent_team.adapters.base import AgentRequest
+from agent_team.adapters.cli import CLIAdapter
+from agent_team.adapters.http import HTTPAdapter
 from agent_team.agy_auth import (
     configure_agy_gemini_api_key,
     get_agy_status,
@@ -171,15 +174,30 @@ class AgyAuthAndConfigSaveTests(unittest.TestCase):
                 agents={
                     "antigravity_lead": build_agent_spec(
                         "antigravity_lead",
-                        {"adapter": "cli", "preset": "antigravity", "model": "gemini-4-neon-xhigh"},
+                        {
+                            "adapter": "cli",
+                            "preset": "antigravity",
+                            "model": "gemini-4-neon-xhigh",
+                            "reasoning_effort": "xhigh",
+                        },
                     ),
                     "opencode_worker": build_agent_spec(
                         "opencode_worker",
-                        {"adapter": "cli", "preset": "opencode", "model": "opencode/deepseek-v4.1-flash-free"},
+                        {
+                            "adapter": "cli",
+                            "preset": "opencode",
+                            "model": "opencode/deepseek-v4.1-flash-free",
+                            "reasoning_effort": "low",
+                        },
                     ),
                     "antigravity_reviewer": build_agent_spec(
                         "antigravity_reviewer",
-                        {"adapter": "cli", "preset": "antigravity", "model": "gemini-4-carbon-medium"},
+                        {
+                            "adapter": "cli",
+                            "preset": "antigravity",
+                            "model": "gemini-4-carbon-medium",
+                            "reasoning_effort": "medium",
+                        },
                     ),
                 },
             )
@@ -188,9 +206,58 @@ class AgyAuthAndConfigSaveTests(unittest.TestCase):
             self.assertEqual(loaded.max_parallel, 7)
             self.assertEqual(loaded.review_mode, "final")
             self.assertEqual(loaded.agents["antigravity_lead"].model, "gemini-4-neon-xhigh")
+            self.assertEqual(loaded.agents["antigravity_lead"].reasoning_effort, "xhigh")
             self.assertIn("gemini-4-neon-xhigh", loaded.agents["antigravity_lead"].command)
             self.assertEqual(loaded.agents["opencode_worker"].model, "opencode/deepseek-v4.1-flash-free")
+            self.assertEqual(loaded.agents["opencode_worker"].reasoning_effort, "low")
             self.assertEqual(loaded.roles["reviewer"], "antigravity_reviewer")
+
+    def test_reasoning_effort_propagates_to_cli_and_http_adapters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            req = AgentRequest(
+                role="chat",
+                prompt="hi",
+                prompt_file=Path(tmp) / "p.md",
+                workdir=Path(tmp),
+                allow_file_edits=False,
+            )
+
+            agy_spec = build_agent_spec(
+                "agy_lead",
+                {"adapter": "cli", "preset": "antigravity", "model": "gemini-4-neon-high", "reasoning_effort": "xhigh"},
+            )
+            agy_cmd = CLIAdapter(agy_spec)._render_command(req, streaming=True)
+            self.assertIn("--effort", agy_cmd)
+            self.assertEqual(agy_cmd[agy_cmd.index("--effort") + 1], "xhigh")
+
+            cl_spec = build_agent_spec(
+                "cl_lead",
+                {"adapter": "cli", "preset": "claude", "model": "opus", "reasoning_effort": "xhigh"},
+            )
+            cl_cmd = CLIAdapter(cl_spec)._render_command(req, streaming=False)
+            self.assertIn("--effort", cl_cmd)
+            self.assertEqual(cl_cmd[cl_cmd.index("--effort") + 1], "max")
+
+            cx_spec = build_agent_spec(
+                "cx_lead",
+                {"adapter": "cli", "preset": "codex", "model": "o3", "reasoning_effort": "medium"},
+            )
+            cx_cmd = CLIAdapter(cx_spec)._render_command(req, streaming=False)
+            self.assertIn('model_reasoning_effort="medium"', cx_cmd)
+
+            oc_spec = build_agent_spec(
+                "oc_w",
+                {"adapter": "cli", "preset": "opencode", "model": "opencode/deepseek-v4.1-flash-free", "reasoning_effort": "low"},
+            )
+            oc_cmd = CLIAdapter(oc_spec)._render_command(req, streaming=False)
+            self.assertIn("opencode/deepseek-v4.1-flash-free#low", oc_cmd)
+
+            http_spec = build_agent_spec(
+                "http_lead",
+                {"adapter": "http", "preset": "ollama", "model": "qwen3", "reasoning_effort": "high"},
+            )
+            _url, _headers, body = HTTPAdapter(http_spec)._build_http_request(req)
+            self.assertEqual(body.get("reasoning_effort"), "high")
 
 
 if __name__ == "__main__":

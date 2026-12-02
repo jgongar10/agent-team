@@ -487,28 +487,36 @@ class WebAndChatHubTests(unittest.TestCase):
             "scrollToBottomBtn",
             "mentionPopover",
             "toastContainer",
-            "modelsModalBtn",
-            "modelsModal",
+            "agyModalBtn",
+            "agyModal",
             "agyLoginBtn",
             "agyStatusBadge",
-            "leadModelSelect",
-            "workerModelSelect",
-            "reviewerModelSelect",
-            "saveModelsBtn",
+            "workerTemplateBtn",
+            "workerTemplatePane",
+            "wtModelSelect",
+            "wtEffortSelect",
+            "wtSaveBtn",
+            "memberConfigBar",
+            "memberProviderSelect",
+            "memberModelSelect",
+            "memberEffortSelect",
+            "memberSaveBtn",
         ]
         for control in required_controls:
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
 
-        # 4. Stylesheet defines the light theme, 2-column drawer/collapse rules, changes bar, and toasts.
+        # 4. Stylesheet defines the light theme, 2-column drawer/collapse rules, member config & agy UI.
         required_css_tokens = [
             ':root[data-theme="light"]',
             ".drawer-open",
             ".sidebar-collapsed",
             ".changes-bar",
             ".changes-dirty-badge",
+            ".member-config-bar",
+            ".template-pane",
+            ".agy-pill-btn",
             ".agy-auth-card",
-            ".tier-card",
             ".agy-quota-pill",
             ".mention-popover",
             ".mention-item",
@@ -520,7 +528,7 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertIn(token, css)
         self.assertIn("@media", css, "responsive drawer/collapse rules require a media query")
 
-        # 5. JavaScript wires auto_execute, theme persistence, mentions, diff modal, models & agy login.
+        # 5. JavaScript wires auto_execute, theme persistence, per-member config, worker template & agy login.
         self.assertIn("auto_execute", js, "#equipo should trigger automatic worktree orchestration")
         self.assertIn("localStorage.setItem", js, "theme choice should be persisted")
         self.assertIn("localStorage.getItem", js, "theme choice should be restored on load")
@@ -531,6 +539,7 @@ class WebAndChatHubTests(unittest.TestCase):
         self.assertIn("/api/runs/", js, "worktree action endpoints must be called from the UI")
         self.assertIn("/api/models/config", js, "models config endpoint must be called from the UI")
         self.assertIn("/api/models/discover", js, "models discovery endpoint must be called from the UI")
+        self.assertIn("/api/agents/worker_template/config", js, "worker template config endpoint must be called")
         self.assertIn("/api/agy/status", js, "agy auth status endpoint must be called from the UI")
         self.assertIn("/api/agy/login", js, "agy login endpoint must be called from the UI")
         self.assertIn("renderChangesBar", js, "contextual changes bar needs a render function")
@@ -1156,6 +1165,65 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertEqual(reloaded.escalate_after, 4)
                 self.assertEqual(reloaded.review_mode, "final")
                 self.assertEqual(reloaded.agent_for_role("worker").model, "opencode/deepseek-v4.1-flash-free")
+
+                # 3b. Per-member inline config (lead effort, worker_template BEFORE tasks, reviewer, individual task)
+                status, lead_up = _post_json(
+                    base_url,
+                    "/api/agents/lead/config",
+                    {
+                        "adapter": "cli",
+                        "preset": "antigravity",
+                        "model": "gemini-4-neon-xhigh",
+                        "reasoning_effort": "xhigh",
+                        "save_scope": "project",
+                    },
+                )
+                self.assertEqual(status, 200, lead_up)
+                self.assertEqual(hub.agents["lead"].reasoning_effort, "xhigh")
+
+                status, wt_up = _post_json(
+                    base_url,
+                    "/api/agents/worker_template/config",
+                    {
+                        "same_as_lead": False,
+                        "adapter": "cli",
+                        "preset": "opencode",
+                        "model": "opencode/deepseek-v4.1-flash-free",
+                        "reasoning_effort": "low",
+                        "max_parallel": 9,
+                        "escalate_after": 3,
+                        "scout_enabled": True,
+                        "save_scope": "project",
+                    },
+                )
+                self.assertEqual(status, 200, wt_up)
+                snap_wt = _get_json(base_url, "/api/state")["worker_template"]
+                self.assertEqual(snap_wt["model"], "opencode/deepseek-v4.1-flash-free")
+                self.assertEqual(snap_wt["reasoning_effort"], "low")
+                self.assertEqual(snap_wt["max_parallel"], 9)
+
+                # Individual dynamic worker override does NOT mutate the worker template
+                hub.register_or_update_agent("task:api-demo", label="backend · api-demo", role="task")
+                status, task_up = _post_json(
+                    base_url,
+                    "/api/agents/task%3Aapi-demo/config",
+                    {
+                        "adapter": "cli",
+                        "preset": "antigravity",
+                        "model": "gemini-4-carbon-medium",
+                        "reasoning_effort": "high",
+                    },
+                )
+                self.assertEqual(status, 200, task_up)
+                self.assertEqual(hub.agents["task:api-demo"].model, "gemini-4-carbon-medium")
+                self.assertEqual(hub.agents["task:api-demo"].reasoning_effort, "high")
+                self.assertEqual(hub.config.agent_for_role("worker").model, "opencode/deepseek-v4.1-flash-free")
+
+                # Persisted team.toml keeps lead & worker effort cleanly
+                reloaded2 = load_config(saved_file)
+                self.assertEqual(reloaded2.agent_for_role("lead").reasoning_effort, "xhigh")
+                self.assertEqual(reloaded2.agent_for_role("worker").reasoning_effort, "low")
+                self.assertEqual(reloaded2.max_parallel, 9)
 
                 # 4. agy status & login endpoints
                 agy_st = _get_json(base_url, "/api/agy/status")

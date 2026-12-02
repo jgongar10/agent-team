@@ -23,6 +23,7 @@ class AgentSpec:
     input_mode: str = "stdin"  # "stdin" | "arg" | "file"
     shell: bool = False
     model: str | None = None
+    reasoning_effort: str | None = None  # "low" | "medium" | "high" | "xhigh" | "max"
     api_base: str | None = None
     api_key_env: str | None = None
     api_style: str = "openai"  # "openai" | "anthropic"

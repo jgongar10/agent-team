@@ -195,8 +195,11 @@ class CLIAdapter(AgentAdapter):
         }
         rendered = [part.format(**substitutions) for part in self.spec.command]
 
-        # Upgrade known presets for structured streaming & conversation resume when requested
+        # Upgrade known presets for reasoning effort, structured streaming & conversation resume
+        effort = (self.spec.reasoning_effort or "").strip().lower()
         if self.spec.preset == "antigravity":
+            if effort and "--effort" not in rendered:
+                rendered[1:1] = ["--effort", effort]
             if streaming:
                 if "--output-format" in rendered:
                     idx = rendered.index("--output-format")
@@ -207,12 +210,19 @@ class CLIAdapter(AgentAdapter):
             if request.session_id and "--conversation" not in rendered:
                 rendered[1:1] = ["--conversation", request.session_id]
         elif self.spec.preset == "opencode":
+            if effort and "-m" in rendered:
+                idx = rendered.index("-m")
+                if idx + 1 < len(rendered) and "#" not in rendered[idx + 1]:
+                    rendered[idx + 1] = f"{rendered[idx + 1]}#{effort}"
             if streaming:
                 if "--format" not in rendered:
                     rendered[2:2] = ["--format", "json", "--thinking"]
             if request.session_id and "--session" not in rendered:
                 rendered[2:2] = ["--session", request.session_id]
         elif self.spec.preset == "claude":
+            if effort and "--effort" not in rendered:
+                mapped = "max" if effort == "xhigh" else effort
+                rendered[1:1] = ["--effort", mapped]
             if streaming:
                 if "--output-format" in rendered:
                     idx = rendered.index("--output-format")
@@ -222,6 +232,11 @@ class CLIAdapter(AgentAdapter):
                     rendered.append("--verbose")
             if request.session_id and "--resume" not in rendered:
                 rendered[1:1] = ["--resume", request.session_id]
+        elif self.spec.preset == "codex":
+            if effort and not any("model_reasoning_effort" in part for part in rendered):
+                insert_idx = 2 if len(rendered) > 1 and rendered[1] == "exec" else 1
+                codex_effort = "high" if effort == "max" else effort
+                rendered[insert_idx:insert_idx] = ["-c", f'model_reasoning_effort="{codex_effort}"']
 
         if self.spec.input_mode == "arg":
             rendered.append(request.prompt)

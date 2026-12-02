@@ -14,8 +14,9 @@
     runs: [],
     activeRunId: "",
     agents: {},
+    workerTemplate: null,
     teamMessages: [],
-    activeChannel: "team", // "team" or "agent:<id>"
+    activeChannel: "team", // "team" | "worker_template" | "agent:<id>"
     unreadByChannel: { team: 0 },
     liveStreams: {}, // `${channel}::${agentId}` -> { text }
     agentQuery: "",
@@ -41,12 +42,27 @@
     agentSearchInput: document.getElementById("agentSearchInput"),
     baseAgentsList: document.getElementById("baseAgentsList"),
     taskGroup: document.getElementById("taskGroup"),
+    workerTemplateBtn: document.getElementById("workerTemplateBtn"),
+    workerTemplateSub: document.getElementById("workerTemplateSub"),
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
     chatSubtitle: document.getElementById("chatSubtitle"),
     chatSearchInput: document.getElementById("chatSearchInput"),
     agentDiffBtn: document.getElementById("agentDiffBtn"),
     chatHeaderMeta: document.getElementById("chatHeaderMeta"),
+    memberConfigBar: document.getElementById("memberConfigBar"),
+    memberRevModeSelect: document.getElementById("memberRevModeSelect"),
+    memberModelControls: document.getElementById("memberModelControls"),
+    memberProviderSelect: document.getElementById("memberProviderSelect"),
+    memberRefreshModelsBtn: document.getElementById("memberRefreshModelsBtn"),
+    memberModelFilter: document.getElementById("memberModelFilter"),
+    memberModelSelect: document.getElementById("memberModelSelect"),
+    memberModelManual: document.getElementById("memberModelManual"),
+    memberEffortSelect: document.getElementById("memberEffortSelect"),
+    memberRevPolicySelect: document.getElementById("memberRevPolicySelect"),
+    memberSaveScope: document.getElementById("memberSaveScope"),
+    memberSaveBtn: document.getElementById("memberSaveBtn"),
+    memberConfigHint: document.getElementById("memberConfigHint"),
     changesBar: document.getElementById("changesBar"),
     changesBarMeta: document.getElementById("changesBarMeta"),
     changesDiffBtn: document.getElementById("changesDiffBtn"),
@@ -54,14 +70,48 @@
     changesPrBtn: document.getElementById("changesPrBtn"),
     changesCleanupBtn: document.getElementById("changesCleanupBtn"),
     changesDiscardBtn: document.getElementById("changesDiscardBtn"),
+    workerTemplatePane: document.getElementById("workerTemplatePane"),
+    workerTemplateForm: document.getElementById("workerTemplateForm"),
+    wtSameAsLead: document.getElementById("wtSameAsLead"),
+    wtFieldsWrap: document.getElementById("wtFieldsWrap"),
+    wtProviderSelect: document.getElementById("wtProviderSelect"),
+    wtRefreshModelsBtn: document.getElementById("wtRefreshModelsBtn"),
+    wtEffortSelect: document.getElementById("wtEffortSelect"),
+    wtModelFilter: document.getElementById("wtModelFilter"),
+    wtModelSelect: document.getElementById("wtModelSelect"),
+    wtModelsSource: document.getElementById("wtModelsSource"),
+    wtModelManual: document.getElementById("wtModelManual"),
+    wtMaxParallel: document.getElementById("wtMaxParallel"),
+    wtEscalateAfter: document.getElementById("wtEscalateAfter"),
+    wtSaveScope: document.getElementById("wtSaveScope"),
+    wtScoutEnabled: document.getElementById("wtScoutEnabled"),
+    wtError: document.getElementById("wtError"),
+    wtSaveBtn: document.getElementById("wtSaveBtn"),
+    streamContainer: document.getElementById("streamContainer"),
     messageStream: document.getElementById("messageStream"),
     scrollToBottomBtn: document.getElementById("scrollToBottomBtn"),
+    composerWrap: document.getElementById("composerWrap"),
     mentionPopover: document.getElementById("mentionPopover"),
     mentionBar: document.getElementById("mentionBar"),
     composerForm: document.getElementById("composerForm"),
     composerInput: document.getElementById("composerInput"),
     delegationToggleWrap: document.getElementById("delegationToggleWrap"),
     delegationToggle: document.getElementById("delegationToggle"),
+    agyModalBtn: document.getElementById("agyModalBtn"),
+    agyBtnDot: document.getElementById("agyBtnDot"),
+    agyBtnText: document.getElementById("agyBtnText"),
+    agyModal: document.getElementById("agyModal"),
+    closeAgyModalBtn: document.getElementById("closeAgyModalBtn"),
+    agyStatusBadge: document.getElementById("agyStatusBadge"),
+    agyStatusDetail: document.getElementById("agyStatusDetail"),
+    agyLoginBtn: document.getElementById("agyLoginBtn"),
+    agyRefreshBtn: document.getElementById("agyRefreshBtn"),
+    agyQuotaList: document.getElementById("agyQuotaList"),
+    agyLoginNotice: document.getElementById("agyLoginNotice"),
+    agyApiKeyInput: document.getElementById("agyApiKeyInput"),
+    agyApiKeySaveBtn: document.getElementById("agyApiKeySaveBtn"),
+    agyApiKeyClearBtn: document.getElementById("agyApiKeyClearBtn"),
+    agyModalError: document.getElementById("agyModalError"),
     diffModal: document.getElementById("diffModal"),
     diffModalTitle: document.getElementById("diffModalTitle"),
     diffModalSub: document.getElementById("diffModalSub"),
@@ -83,50 +133,6 @@
     manualPathInput: document.getElementById("manualPathInput"),
     useBrowsePathBtn: document.getElementById("useBrowsePathBtn"),
     projectModalError: document.getElementById("projectModalError"),
-    modelsModalBtn: document.getElementById("modelsModalBtn"),
-    modelsModal: document.getElementById("modelsModal"),
-    modelsConfigPathLabel: document.getElementById("modelsConfigPathLabel"),
-    closeModelsModalBtn: document.getElementById("closeModelsModalBtn"),
-    cancelModelsModalBtn: document.getElementById("cancelModelsModalBtn"),
-    modelsConfigForm: document.getElementById("modelsConfigForm"),
-    agyStatusBadge: document.getElementById("agyStatusBadge"),
-    agyStatusDetail: document.getElementById("agyStatusDetail"),
-    agyLoginBtn: document.getElementById("agyLoginBtn"),
-    agyRefreshBtn: document.getElementById("agyRefreshBtn"),
-    agyQuotaList: document.getElementById("agyQuotaList"),
-    agyLoginNotice: document.getElementById("agyLoginNotice"),
-    agyApiKeyInput: document.getElementById("agyApiKeyInput"),
-    agyApiKeySaveBtn: document.getElementById("agyApiKeySaveBtn"),
-    agyApiKeyClearBtn: document.getElementById("agyApiKeyClearBtn"),
-    leadProviderSelect: document.getElementById("leadProviderSelect"),
-    leadRefreshModelsBtn: document.getElementById("leadRefreshModelsBtn"),
-    leadModelFilter: document.getElementById("leadModelFilter"),
-    leadModelSelect: document.getElementById("leadModelSelect"),
-    leadModelManual: document.getElementById("leadModelManual"),
-    leadModelsSource: document.getElementById("leadModelsSource"),
-    workerSameAsLead: document.getElementById("workerSameAsLead"),
-    workerFieldsWrap: document.getElementById("workerFieldsWrap"),
-    workerProviderSelect: document.getElementById("workerProviderSelect"),
-    workerRefreshModelsBtn: document.getElementById("workerRefreshModelsBtn"),
-    workerModelFilter: document.getElementById("workerModelFilter"),
-    workerModelSelect: document.getElementById("workerModelSelect"),
-    workerModelManual: document.getElementById("workerModelManual"),
-    workerModelsSource: document.getElementById("workerModelsSource"),
-    reviewerModeSelect: document.getElementById("reviewerModeSelect"),
-    reviewerFieldsWrap: document.getElementById("reviewerFieldsWrap"),
-    reviewerProviderSelect: document.getElementById("reviewerProviderSelect"),
-    reviewerRefreshModelsBtn: document.getElementById("reviewerRefreshModelsBtn"),
-    reviewerModelFilter: document.getElementById("reviewerModelFilter"),
-    reviewerModelSelect: document.getElementById("reviewerModelSelect"),
-    reviewerModelManual: document.getElementById("reviewerModelManual"),
-    reviewerModelsSource: document.getElementById("reviewerModelsSource"),
-    policyMaxParallel: document.getElementById("policyMaxParallel"),
-    policyEscalateAfter: document.getElementById("policyEscalateAfter"),
-    policyReviewMode: document.getElementById("policyReviewMode"),
-    policyScoutEnabled: document.getElementById("policyScoutEnabled"),
-    modelsSaveScope: document.getElementById("modelsSaveScope"),
-    modelsModalError: document.getElementById("modelsModalError"),
-    saveModelsBtn: document.getElementById("saveModelsBtn"),
     toastContainer: document.getElementById("toastContainer"),
   };
 
@@ -387,7 +393,11 @@
   function renderChangesBar() {
     if (!els.changesBar) return;
     const run = activeRunEntry();
-    const hasSomething = Boolean(run && (run.integration_exists || Number(run.worktrees_count) > 0 || state.runInProgress));
+    const hasSomething = Boolean(
+      state.activeChannel !== "worker_template" &&
+      run &&
+      (run.integration_exists || Number(run.worktrees_count) > 0 || state.runInProgress)
+    );
     if (!hasSomething) {
       els.changesBar.classList.add("hidden");
       return;
@@ -425,6 +435,7 @@
     const status = ag.status || "idle";
     const slug = roleSlug(ag.role);
     const sub = ag.status_detail || statusLabel(status);
+    const effortTag = ag.reasoning_effort ? ` (${ag.reasoning_effort})` : "";
     return `
       <button class="channel-row ${active ? "active" : ""}" data-channel="${esc(channel)}" type="button">
         <span class="agent-avatar-wrap" aria-hidden="true">
@@ -433,7 +444,7 @@
         </span>
         <span class="channel-main">
           <span class="channel-name">${esc(ag.label || ag.agent_id)}</span>
-          <span class="channel-sub">${esc(sub)} · ${esc(ag.model || "")}</span>
+          <span class="channel-sub">${esc(sub)} · ${esc(ag.model || "")}${esc(effortTag)}</span>
         </span>
         <span class="unread-badge ${unread > 0 ? "" : "hidden"}">${esc(formatUnread(unread))}</span>
       </button>
@@ -448,6 +459,19 @@
       els.teamUnread.classList.remove("hidden");
     } else {
       els.teamUnread.classList.add("hidden");
+    }
+
+    // Worker template pinned row (always visible under Workers dinámicos!)
+    if (els.workerTemplateBtn) {
+      els.workerTemplateBtn.classList.toggle("active", state.activeChannel === "worker_template");
+      const wt = state.workerTemplate;
+      if (wt && els.workerTemplateSub) {
+        const modelLabel = wt.same_as_lead
+          ? "igual al líder"
+          : (wt.model || wt.preset || wt.adapter || "(default)");
+        const effortTag = wt.reasoning_effort ? ` (${wt.reasoning_effort})` : "";
+        els.workerTemplateSub.textContent = `${modelLabel}${effortTag} · ×${wt.max_parallel || 6}`;
+      }
     }
 
     const query = state.agentQuery.trim().toLowerCase();
@@ -470,12 +494,8 @@
       });
     };
 
-    mount(base, els.baseAgentsList, "Sin agentes configurados.");
-    const anyTasksExist = Object.values(state.agents).some(isTaskAgent);
-    els.taskGroup.classList.toggle("hidden", !anyTasksExist);
-    if (anyTasksExist) {
-      mount(tasks, els.taskAgentsList, "Ninguna tarea coincide.");
-    }
+    mount(base, els.baseAgentsList, "Sin agentes fijos.");
+    mount(tasks, els.taskAgentsList, "El líder creará los workers aquí al pedir una tarea.");
     renderChangesBar();
   }
 
@@ -576,11 +596,31 @@
   function renderMessages() {
     const streamEl = els.messageStream;
     if (!streamEl) return;
+
+    const isTemplate = state.activeChannel === "worker_template";
+    const isTeam = state.activeChannel === "team";
+
+    els.workerTemplatePane.classList.toggle("hidden", !isTemplate);
+    els.streamContainer.classList.toggle("hidden", isTemplate);
+    els.composerWrap.classList.toggle("hidden", isTemplate);
+    els.chatSearchInput.classList.toggle("hidden", isTemplate);
+    els.memberConfigBar.classList.toggle("hidden", isTeam || isTemplate);
+
+    if (isTemplate) {
+      els.chatTitle.textContent = "⚙ Plantilla de workers dinámicos";
+      els.chatSubtitle.textContent = "Modelo, esfuerzo y paralelismo por defecto que heredará cada worker que cree el líder";
+      els.agentDiffBtn.classList.add("hidden");
+      const wt = state.workerTemplate;
+      els.chatHeaderMeta.innerHTML = wt
+        ? `<span class="meta-pill">hasta ${esc(wt.max_parallel || 6)} en paralelo</span>`
+        : "";
+      return;
+    }
+
     const stick = state.forceScroll || isNearBottom();
     state.forceScroll = false;
     const prevTop = streamEl.scrollTop;
 
-    const isTeam = state.activeChannel === "team";
     let allMsgs = [];
     let baseMeta = "";
 
@@ -596,9 +636,10 @@
     } else {
       const aid = state.activeChannel.slice("agent:".length);
       const ag = state.agents[aid];
+      const eff = ag && ag.reasoning_effort ? ` · esfuerzo ${ag.reasoning_effort}` : "";
       els.chatTitle.textContent = ag ? `@${ag.agent_id} · ${ag.label}` : aid;
       els.chatSubtitle.textContent = ag
-        ? `${ag.preset} · ${ag.model} · rama ${ag.branch || "HEAD"}`
+        ? `${ag.preset} · ${ag.model}${eff} · rama ${ag.branch || "HEAD"}`
         : "";
       els.composerInput.placeholder = `Escribe directamente a @${aid} en su propio contexto y worktree…`;
       els.agentDiffBtn.classList.toggle("hidden", !ag);
@@ -793,6 +834,7 @@
     renderSidebar();
     renderMentionBar();
     renderMessages();
+    hydrateActiveConfigSurface(false);
   }
 
   function applyState(data) {
@@ -803,6 +845,7 @@
     state.runs = data.runs || [];
     state.activeRunId = data.active_run_id || "";
     state.agents = data.agents || {};
+    state.workerTemplate = data.worker_template || null;
     state.teamMessages = data.team_messages || [];
     if (!state.unreadByChannel.team) state.unreadByChannel.team = 0;
 
@@ -988,7 +1031,10 @@
     });
 
     handle("config_updated", () => {
-      fetchState().catch(() => {});
+      modelsState.configView = null;
+      fetchState()
+        .then(() => hydrateActiveConfigSurface(true))
+        .catch(() => {});
     });
 
     handle("project_changed", (p) => {
@@ -1217,66 +1263,16 @@
   on(els.useBrowsePathBtn, "click", () => { if (projectView.browsePath) selectProject(projectView.browsePath); });
   on(els.manualPathForm, "submit", (ev) => { ev.preventDefault(); const p = els.manualPathInput.value.trim(); if (p) browseTo(p); });
 
-  // ---------------------------------------------------------------- Models & agy Auth Modal
+  // ---------------------------------------------------------------- Per-Member Model/Effort, Worker Template & agy Auth
   const modelsState = {
+    configView: null,
     providers: [],
     discovered: {}, // "cli:antigravity" -> { source, models: [{id, label}] }
+    loadedChannel: "",
     agyStatus: null,
     agyPollTimer: null,
     agyPollRemaining: 0,
   };
-
-  function tierRefs(tier) {
-    if (tier === "lead") {
-      return {
-        provider: els.leadProviderSelect,
-        refresh: els.leadRefreshModelsBtn,
-        filter: els.leadModelFilter,
-        select: els.leadModelSelect,
-        manual: els.leadModelManual,
-        source: els.leadModelsSource,
-      };
-    }
-    if (tier === "worker") {
-      return {
-        provider: els.workerProviderSelect,
-        refresh: els.workerRefreshModelsBtn,
-        filter: els.workerModelFilter,
-        select: els.workerModelSelect,
-        manual: els.workerModelManual,
-        source: els.workerModelsSource,
-      };
-    }
-    return {
-      provider: els.reviewerProviderSelect,
-      refresh: els.reviewerRefreshModelsBtn,
-      filter: els.reviewerModelFilter,
-      select: els.reviewerModelSelect,
-      manual: els.reviewerModelManual,
-      source: els.reviewerModelsSource,
-    };
-  }
-
-  function showModelsError(msg) {
-    els.modelsModalError.textContent = msg || "Error al guardar modelos.";
-    els.modelsModalError.classList.remove("hidden");
-  }
-  function hideModelsError() {
-    els.modelsModalError.classList.add("hidden");
-  }
-
-  function stopAgyPoll() {
-    if (modelsState.agyPollTimer) {
-      window.clearInterval(modelsState.agyPollTimer);
-      modelsState.agyPollTimer = null;
-    }
-    modelsState.agyPollRemaining = 0;
-  }
-
-  function closeModelsModal() {
-    stopAgyPoll();
-    els.modelsModal.classList.add("hidden");
-  }
 
   function providerKeyOf(spec) {
     if (!spec) return "mock:mock";
@@ -1288,6 +1284,16 @@
     const idx = String(key || "").indexOf(":");
     if (idx < 0) return { adapter: "mock", preset: "" };
     return { adapter: key.slice(0, idx), preset: key.slice(idx + 1) };
+  }
+
+  async function ensureModelsConfig(force = false) {
+    if (!force && modelsState.configView) return modelsState.configView;
+    const res = await fetch("/api/models/config");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    modelsState.configView = data;
+    modelsState.providers = data.providers || [];
+    return data;
   }
 
   function populateProviderSelect(selectEl, selectedKey) {
@@ -1306,8 +1312,7 @@
     if (selectedKey) selectEl.value = selectedKey;
   }
 
-  function renderTierModelOptions(tier, desiredModel) {
-    const refs = tierRefs(tier);
+  function renderModelSelectOptions(refs, desiredModel) {
     const key = refs.provider.value;
     const { adapter } = splitProviderKey(key);
     const current = desiredModel !== undefined ? String(desiredModel || "") : String(refs.select.value || "");
@@ -1317,13 +1322,15 @@
       refs.select.disabled = true;
       refs.filter.disabled = true;
       refs.manual.disabled = true;
-      refs.source.textContent = "offline";
+      refs.effort.disabled = true;
+      if (refs.source) refs.source.textContent = "offline";
       return;
     }
 
     refs.select.disabled = false;
     refs.filter.disabled = false;
     refs.manual.disabled = false;
+    refs.effort.disabled = false;
 
     const entry = modelsState.discovered[key];
     const allModels = entry ? entry.models || [] : [];
@@ -1340,7 +1347,7 @@
       opts.push('<option value="">(modelo por defecto del CLI)</option>');
     }
     const ids = new Set(filtered.map((m) => m.id));
-    if (current && !ids.has(current)) {
+    if (current && current !== "(default CLI)" && !ids.has(current)) {
       opts.push(`<option value="${esc(current)}">${esc(current)} (actual)</option>`);
     }
     filtered.forEach((m) => {
@@ -1348,51 +1355,262 @@
       opts.push(`<option value="${esc(m.id)}">${esc(txt)}</option>`);
     });
     if (!filtered.length && adapter === "http" && !current) {
-      opts.push('<option value="">(escribe el ID manualmente abajo)</option>');
+      opts.push('<option value="">(escribe el ID manual)</option>');
     }
     refs.select.innerHTML = opts.join("");
-    if (current) {
+    if (current && current !== "(default CLI)") {
       refs.select.value = current;
     } else if (adapter === "http" && filtered.length) {
       refs.select.value = filtered[0].id;
     }
 
-    if (entry) {
-      refs.source.textContent = entry.source
-        ? `${entry.source} · ${filtered.length}/${allModels.length}`
-        : `${filtered.length} modelos`;
-    } else {
-      refs.source.textContent = "cargando…";
+    if (refs.source) {
+      refs.source.textContent = entry
+        ? (entry.source ? `${entry.source} · ${filtered.length}/${allModels.length}` : `${filtered.length} modelos`)
+        : "cargando…";
     }
   }
 
-  async function loadModelsForTier(tier, desiredModel, forceRefresh = false) {
-    const refs = tierRefs(tier);
+  async function loadModelsInto(refs, desiredModel, forceRefresh = false) {
     const key = refs.provider.value;
     const { adapter, preset } = splitProviderKey(key);
     if (adapter === "mock") {
-      renderTierModelOptions(tier, "");
+      renderModelSelectOptions(refs, "");
       return;
     }
     if (!forceRefresh && modelsState.discovered[key]) {
-      renderTierModelOptions(tier, desiredModel);
+      renderModelSelectOptions(refs, desiredModel);
       return;
     }
-    refs.source.textContent = "cargando modelos…";
+    if (refs.source) refs.source.textContent = "cargando modelos…";
     try {
       const url = `/api/models/discover?adapter=${encodeURIComponent(adapter)}&preset=${encodeURIComponent(preset)}&refresh=${forceRefresh ? "1" : "0"}`;
       const res = await fetch(url);
       const data = await res.json();
-      if (res.ok) {
-        modelsState.discovered[key] = data;
-      }
+      if (res.ok) modelsState.discovered[key] = data;
     } catch (_e) {}
-    renderTierModelOptions(tier, desiredModel);
+    renderModelSelectOptions(refs, desiredModel);
   }
 
-  function syncTierVisibility() {
-    els.workerFieldsWrap.classList.toggle("hidden", Boolean(els.workerSameAsLead.checked));
-    els.reviewerFieldsWrap.classList.toggle("hidden", els.reviewerModeSelect.value !== "custom");
+  const memberRefs = {
+    provider: els.memberProviderSelect,
+    filter: els.memberModelFilter,
+    select: els.memberModelSelect,
+    manual: els.memberModelManual,
+    effort: els.memberEffortSelect,
+    source: els.memberConfigHint,
+  };
+
+  const wtRefs = {
+    provider: els.wtProviderSelect,
+    filter: els.wtModelFilter,
+    select: els.wtModelSelect,
+    manual: els.wtModelManual,
+    effort: els.wtEffortSelect,
+    source: els.wtModelsSource,
+  };
+
+  function syncMemberReviewerControls() {
+    const isReviewer = state.activeChannel === "agent:reviewer";
+    const hideOwn = isReviewer && els.memberRevModeSelect.value !== "custom";
+    els.memberModelControls.classList.toggle("hidden", hideOwn);
+  }
+
+  function syncWtVisibility() {
+    els.wtFieldsWrap.classList.toggle("hidden", Boolean(els.wtSameAsLead.checked));
+  }
+
+  async function hydrateActiveConfigSurface(force = false) {
+    const channel = state.activeChannel;
+    if (channel === "team") {
+      modelsState.loadedChannel = "team";
+      return;
+    }
+    if (!force && modelsState.loadedChannel === channel) return;
+    modelsState.loadedChannel = channel;
+
+    let cfg;
+    try {
+      cfg = await ensureModelsConfig(force);
+    } catch (err) {
+      toast(`No se pudo cargar configuración de modelos: ${err.message || err}`, "error");
+      return;
+    }
+
+    if (channel === "worker_template") {
+      els.wtError.classList.add("hidden");
+      const wt = (cfg.tiers && cfg.tiers.worker) || {};
+      const pol = cfg.policies || {};
+      populateProviderSelect(els.wtProviderSelect, providerKeyOf(wt));
+      els.wtSameAsLead.checked = Boolean(wt.same_as_lead);
+      els.wtModelFilter.value = "";
+      els.wtModelManual.value = "";
+      els.wtEffortSelect.value = wt.reasoning_effort || "";
+      els.wtMaxParallel.value = String(pol.max_parallel ?? 6);
+      els.wtEscalateAfter.value = String(pol.escalate_after ?? 3);
+      els.wtScoutEnabled.checked = pol.scout_enabled !== false;
+      els.wtSaveScope.value = cfg.config_scope || "global";
+      syncWtVisibility();
+      await loadModelsInto(wtRefs, wt.model || "");
+      return;
+    }
+
+    if (channel.startsWith("agent:")) {
+      const aid = channel.slice("agent:".length);
+      const ag = state.agents[aid];
+      if (!ag) return;
+
+      const isReviewer = aid === "reviewer";
+      const isTask = isTaskAgent(ag);
+      const tierSpec =
+        aid === "lead"
+          ? cfg.tiers?.lead
+          : isReviewer
+            ? cfg.tiers?.reviewer
+            : {
+                adapter: ag.adapter,
+                preset: ag.preset === ag.adapter ? "" : ag.preset,
+                model: ag.model === "(default CLI)" ? "" : ag.model,
+                reasoning_effort: ag.reasoning_effort || "",
+              };
+
+      els.memberRevModeSelect.classList.toggle("hidden", !isReviewer);
+      els.memberRevPolicySelect.classList.toggle("hidden", !isReviewer);
+      els.memberSaveScope.classList.toggle("hidden", isTask);
+
+      if (isReviewer) {
+        els.memberRevModeSelect.value = (cfg.tiers?.reviewer?.mode) || "custom";
+        els.memberRevPolicySelect.value = cfg.policies?.review_mode || "auto";
+      }
+      if (!isTask) {
+        els.memberSaveScope.value = cfg.config_scope || "global";
+      }
+
+      populateProviderSelect(els.memberProviderSelect, providerKeyOf(tierSpec));
+      els.memberModelFilter.value = "";
+      els.memberModelManual.value = "";
+      els.memberEffortSelect.value = tierSpec?.reasoning_effort || "";
+      syncMemberReviewerControls();
+      await loadModelsInto(memberRefs, tierSpec?.model || "");
+    }
+  }
+
+  async function submitMemberConfig(ev) {
+    ev.preventDefault();
+    if (!state.activeChannel.startsWith("agent:")) return;
+    const aid = state.activeChannel.slice("agent:".length);
+    const ag = state.agents[aid];
+    if (!ag) return;
+
+    const isReviewer = aid === "reviewer";
+    const isTask = isTaskAgent(ag);
+    const { adapter, preset } = splitProviderKey(els.memberProviderSelect.value);
+    const model = els.memberModelManual.value.trim() || els.memberModelSelect.value.trim();
+    const reasoning_effort = els.memberEffortSelect.value.trim();
+
+    const payload = isReviewer && els.memberRevModeSelect.value !== "custom"
+      ? {
+          mode: els.memberRevModeSelect.value,
+          review_mode: els.memberRevPolicySelect.value,
+          save_scope: els.memberSaveScope.value,
+        }
+      : {
+          adapter,
+          preset,
+          model,
+          reasoning_effort,
+          ...(isReviewer ? { mode: "custom", review_mode: els.memberRevPolicySelect.value } : {}),
+          ...(!isTask ? { save_scope: els.memberSaveScope.value } : { save_scope: "memory" }),
+        };
+
+    els.memberSaveBtn.disabled = true;
+    try {
+      const res = await fetch(`/api/agents/${encodeURIComponent(aid)}/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      modelsState.configView = data.config || null;
+      modelsState.loadedChannel = "";
+      if (data.state) applyState(data.state);
+      await hydrateActiveConfigSurface(false);
+      const effMsg = reasoning_effort ? ` (${reasoning_effort})` : "";
+      toast(
+        data.saved_path
+          ? `Actualizado @${aid}${effMsg} y guardado`
+          : `Actualizado @${aid}${effMsg} en esta sesión`,
+        "success"
+      );
+    } catch (err) {
+      toast(`No se pudo aplicar: ${err.message || err}`, "error");
+    } finally {
+      els.memberSaveBtn.disabled = false;
+    }
+  }
+
+  async function submitWorkerTemplate(ev) {
+    ev.preventDefault();
+    els.wtError.classList.add("hidden");
+    els.wtSaveBtn.disabled = true;
+    try {
+      const { adapter, preset } = splitProviderKey(els.wtProviderSelect.value);
+      const model = els.wtModelManual.value.trim() || els.wtModelSelect.value.trim();
+      const reasoning_effort = els.wtEffortSelect.value.trim();
+      const payload = {
+        same_as_lead: Boolean(els.wtSameAsLead.checked),
+        ...(els.wtSameAsLead.checked ? {} : { adapter, preset, model, reasoning_effort }),
+        max_parallel: Number(els.wtMaxParallel.value) || 6,
+        escalate_after: Number(els.wtEscalateAfter.value) || 0,
+        scout_enabled: Boolean(els.wtScoutEnabled.checked),
+        save_scope: els.wtSaveScope.value,
+      };
+      const res = await fetch("/api/agents/worker_template/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      modelsState.configView = data.config || null;
+      modelsState.loadedChannel = "";
+      if (data.state) applyState(data.state);
+      await hydrateActiveConfigSurface(false);
+      toast(
+        data.saved_path
+          ? `Plantilla de workers guardada en ${data.saved_path}`
+          : "Plantilla de workers aplicada en esta sesión",
+        "success"
+      );
+    } catch (err) {
+      els.wtError.textContent = err.message || String(err);
+      els.wtError.classList.remove("hidden");
+    } finally {
+      els.wtSaveBtn.disabled = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- agy Auth & Quota Modal
+  function showAgyError(msg) {
+    els.agyModalError.textContent = msg || "Error al operar con agy.";
+    els.agyModalError.classList.remove("hidden");
+  }
+  function hideAgyError() {
+    els.agyModalError.classList.add("hidden");
+  }
+
+  function stopAgyPoll() {
+    if (modelsState.agyPollTimer) {
+      window.clearInterval(modelsState.agyPollTimer);
+      modelsState.agyPollTimer = null;
+    }
+    modelsState.agyPollRemaining = 0;
+  }
+
+  function closeAgyModal() {
+    stopAgyPoll();
+    els.agyModal.classList.add("hidden");
   }
 
   function renderAgyStatus(st) {
@@ -1400,11 +1618,15 @@
     if (!st) return;
 
     if (!st.installed) {
+      els.agyModalBtn.className = "agy-pill-btn error";
+      els.agyBtnText.textContent = "agy (no instalado)";
       els.agyStatusBadge.className = "badge badge-err";
       els.agyStatusBadge.textContent = "No instalado";
       els.agyLoginBtn.disabled = true;
       els.agyLoginBtn.textContent = "Instala agy";
     } else if (st.authenticated) {
+      els.agyModalBtn.className = "agy-pill-btn connected";
+      els.agyBtnText.textContent = "agy";
       els.agyStatusBadge.className = "badge badge-ok";
       els.agyStatusBadge.textContent =
         st.auth_mode === "gemini_api_key"
@@ -1416,6 +1638,8 @@
       els.agyLoginBtn.className = "btn-ghost btn-compact";
       els.agyLoginBtn.textContent = "Cambiar cuenta en agy";
     } else {
+      els.agyModalBtn.className = "agy-pill-btn warn";
+      els.agyBtnText.textContent = "agy · Iniciar sesión";
       els.agyStatusBadge.className = "badge badge-warn";
       els.agyStatusBadge.textContent = "Sin sesión";
       els.agyLoginBtn.disabled = false;
@@ -1448,10 +1672,10 @@
       renderAgyStatus(data);
       if (forceRefresh && data.authenticated) {
         delete modelsState.discovered["cli:antigravity"];
-        for (const tier of ["lead", "worker", "reviewer"]) {
-          if (tierRefs(tier).provider.value === "cli:antigravity") {
-            loadModelsForTier(tier, undefined, true);
-          }
+        if (state.activeChannel === "worker_template" && els.wtProviderSelect.value === "cli:antigravity") {
+          loadModelsInto(wtRefs, els.wtModelSelect.value, true);
+        } else if (state.activeChannel.startsWith("agent:") && els.memberProviderSelect.value === "cli:antigravity") {
+          loadModelsInto(memberRefs, els.memberModelSelect.value, true);
         }
       }
       return data;
@@ -1463,8 +1687,15 @@
     }
   }
 
+  function openAgyModal() {
+    hideAgyError();
+    els.agyLoginNotice.classList.add("hidden");
+    els.agyModal.classList.remove("hidden");
+    refreshAgyStatus(false);
+  }
+
   async function startAgyLogin() {
-    hideModelsError();
+    hideAgyError();
     const alreadyAuthed = Boolean(modelsState.agyStatus && modelsState.agyStatus.authenticated);
     els.agyLoginBtn.disabled = true;
     try {
@@ -1484,7 +1715,7 @@
         modelsState.agyPollRemaining = 40;
         modelsState.agyPollTimer = window.setInterval(async () => {
           modelsState.agyPollRemaining -= 1;
-          if (modelsState.agyPollRemaining <= 0 || els.modelsModal.classList.contains("hidden")) {
+          if (modelsState.agyPollRemaining <= 0 || els.agyModal.classList.contains("hidden")) {
             stopAgyPoll();
             return;
           }
@@ -1497,14 +1728,14 @@
         }, 3000);
       }
     } catch (err) {
-      showModelsError(err.message || String(err));
+      showAgyError(err.message || String(err));
     } finally {
       els.agyLoginBtn.disabled = false;
     }
   }
 
   async function updateAgyApiKeyMode(enable) {
-    hideModelsError();
+    hideAgyError();
     try {
       const payload = enable
         ? { mode: "gemini_api_key", api_key: els.agyApiKeyInput.value.trim() }
@@ -1520,158 +1751,53 @@
       if (data.status) renderAgyStatus(data.status);
       toast(enable ? "Modo Gemini API Key activado para agy" : "Modo Google OAuth restaurado para agy", "success");
     } catch (err) {
-      showModelsError(err.message || String(err));
+      showAgyError(err.message || String(err));
     }
   }
 
-  async function openModelsModal() {
-    hideModelsError();
-    els.agyLoginNotice.classList.add("hidden");
-    els.modelsModal.classList.remove("hidden");
+  on(els.workerTemplateBtn, "click", () => selectChannel("worker_template"));
 
-    const agyPromise = refreshAgyStatus(false);
-    try {
-      const res = await fetch("/api/models/config");
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  on(els.memberConfigBar, "submit", submitMemberConfig);
+  on(els.memberRevModeSelect, "change", syncMemberReviewerControls);
+  on(els.memberProviderSelect, "change", () => {
+    els.memberModelFilter.value = "";
+    els.memberModelManual.value = "";
+    loadModelsInto(memberRefs, "", false);
+  });
+  on(els.memberRefreshModelsBtn, "click", () => loadModelsInto(memberRefs, els.memberModelSelect.value, true));
+  on(els.memberModelFilter, "input", () => renderModelSelectOptions(memberRefs));
 
-      modelsState.providers = data.providers || [];
-      els.modelsConfigPathLabel.textContent = data.config_path
-        ? `Activo: ${data.config_path}`
-        : "Configuración en memoria (elige dónde guardar abajo)";
+  on(els.workerTemplateForm, "submit", submitWorkerTemplate);
+  on(els.wtSameAsLead, "change", syncWtVisibility);
+  on(els.wtProviderSelect, "change", () => {
+    els.wtModelFilter.value = "";
+    els.wtModelManual.value = "";
+    loadModelsInto(wtRefs, "", false);
+  });
+  on(els.wtRefreshModelsBtn, "click", () => loadModelsInto(wtRefs, els.wtModelSelect.value, true));
+  on(els.wtModelFilter, "input", () => renderModelSelectOptions(wtRefs));
 
-      const tiers = data.tiers || {};
-      const lead = tiers.lead || {};
-      const worker = tiers.worker || {};
-      const reviewer = tiers.reviewer || {};
-
-      populateProviderSelect(els.leadProviderSelect, providerKeyOf(lead));
-      populateProviderSelect(els.workerProviderSelect, providerKeyOf(worker));
-      populateProviderSelect(els.reviewerProviderSelect, providerKeyOf(reviewer));
-
-      els.leadModelFilter.value = "";
-      els.workerModelFilter.value = "";
-      els.reviewerModelFilter.value = "";
-      els.leadModelManual.value = "";
-      els.workerModelManual.value = "";
-      els.reviewerModelManual.value = "";
-
-      els.workerSameAsLead.checked = Boolean(worker.same_as_lead);
-      els.reviewerModeSelect.value = reviewer.mode || "custom";
-      syncTierVisibility();
-
-      const policies = data.policies || {};
-      els.policyMaxParallel.value = String(policies.max_parallel ?? 6);
-      els.policyEscalateAfter.value = String(policies.escalate_after ?? 3);
-      els.policyReviewMode.value = policies.review_mode || "auto";
-      els.policyScoutEnabled.checked = policies.scout_enabled !== false;
-      els.modelsSaveScope.value = data.config_scope || "global";
-
-      await Promise.all([
-        agyPromise,
-        loadModelsForTier("lead", lead.model || ""),
-        loadModelsForTier("worker", worker.model || ""),
-        loadModelsForTier("reviewer", reviewer.model || ""),
-      ]);
-    } catch (err) {
-      showModelsError(`No se pudo cargar la configuración de modelos: ${err.message || err}`);
-    }
-  }
-
-  function readTierPayload(tier) {
-    const refs = tierRefs(tier);
-    const { adapter, preset } = splitProviderKey(refs.provider.value);
-    const manual = refs.manual.value.trim();
-    const model = manual || refs.select.value.trim();
-    return { adapter, preset, model };
-  }
-
-  async function submitModelsConfig(ev) {
-    ev.preventDefault();
-    hideModelsError();
-    els.saveModelsBtn.disabled = true;
-    try {
-      const lead = readTierPayload("lead");
-      const worker = els.workerSameAsLead.checked
-        ? { same_as_lead: true }
-        : { same_as_lead: false, ...readTierPayload("worker") };
-      const revMode = els.reviewerModeSelect.value;
-      const reviewer = revMode === "custom"
-        ? { mode: "custom", ...readTierPayload("reviewer") }
-        : { mode: revMode };
-
-      const payload = {
-        save_scope: els.modelsSaveScope.value,
-        lead,
-        worker,
-        reviewer,
-        policies: {
-          max_parallel: Number(els.policyMaxParallel.value) || 6,
-          escalate_after: Number(els.policyEscalateAfter.value) || 0,
-          review_mode: els.policyReviewMode.value || "auto",
-          review_enabled: els.policyReviewMode.value !== "none",
-          scout_enabled: Boolean(els.policyScoutEnabled.checked),
-        },
-      };
-
-      const res = await fetch("/api/models/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-
-      if (data.state) applyState(data.state);
-      closeModelsModal();
-      toast(
-        data.saved_path
-          ? `Modelos aplicados y guardados en ${data.saved_path}`
-          : "Modelos aplicados en esta sesión",
-        "success"
-      );
-    } catch (err) {
-      showModelsError(err.message || String(err));
-    } finally {
-      els.saveModelsBtn.disabled = false;
-    }
-  }
-
-  on(els.modelsModalBtn, "click", openModelsModal);
-  on(els.closeModelsModalBtn, "click", closeModelsModal);
-  on(els.cancelModelsModalBtn, "click", closeModelsModal);
-  on(els.modelsModal, "click", (ev) => { if (ev.target === els.modelsModal) closeModelsModal(); });
-  on(els.modelsConfigForm, "submit", submitModelsConfig);
-
+  on(els.agyModalBtn, "click", openAgyModal);
+  on(els.closeAgyModalBtn, "click", closeAgyModal);
+  on(els.agyModal, "click", (ev) => { if (ev.target === els.agyModal) closeAgyModal(); });
   on(els.agyLoginBtn, "click", startAgyLogin);
   on(els.agyRefreshBtn, "click", () => refreshAgyStatus(true));
   on(els.agyApiKeySaveBtn, "click", () => updateAgyApiKeyMode(true));
   on(els.agyApiKeyClearBtn, "click", () => updateAgyApiKeyMode(false));
-
-  on(els.workerSameAsLead, "change", syncTierVisibility);
-  on(els.reviewerModeSelect, "change", syncTierVisibility);
-
-  ["lead", "worker", "reviewer"].forEach((tier) => {
-    const refs = tierRefs(tier);
-    on(refs.provider, "change", () => {
-      refs.filter.value = "";
-      refs.manual.value = "";
-      loadModelsForTier(tier, "", false);
-    });
-    on(refs.refresh, "click", () => loadModelsForTier(tier, refs.select.value, true));
-    on(refs.filter, "input", () => renderTierModelOptions(tier));
-  });
 
   on(document, "keydown", (ev) => {
     if (ev.key !== "Escape") return;
     hideMentionPopover();
     closeDrawers();
     closeDiffModal();
-    closeModelsModal();
+    closeAgyModal();
     els.projectModal.classList.add("hidden");
   });
 
   fetchState()
     .catch((err) => { console.error(err); toast("No se pudo cargar el estado inicial", "error"); })
-    .finally(() => connectSSE());
+    .finally(() => {
+      connectSSE();
+      refreshAgyStatus(false).catch(() => {});
+    });
 })();

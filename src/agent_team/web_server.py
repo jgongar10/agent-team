@@ -559,6 +559,13 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, result)
                 return
 
+            if path.startswith("/api/agents/") and path.endswith("/config"):
+                encoded_id = path[len("/api/agents/") : -len("/config")]
+                member_id = urllib.parse.unquote(encoded_id)
+                result = self.server.hub.update_member_config(member_id, body)
+                self._send_json(200, result)
+                return
+
             if path == "/api/agy/login":
                 result = self.server.handle_agy_login(body)
                 self._send_json(200, result)

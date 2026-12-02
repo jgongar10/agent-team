@@ -54,6 +54,7 @@ class LiveAgent:
     adapter: str
     preset: str
     model: str
+    reasoning_effort: str = ""
     status: str = "idle"  # idle|thinking|working|running_tool|verifying|reviewing|completed|failed
     status_detail: str = "Listo"
     branch: str = ""
@@ -241,6 +242,7 @@ class ChatHub:
                 adapter=spec.adapter,
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
+                reasoning_effort=spec.reasoning_effort or "",
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -261,6 +263,7 @@ class ChatHub:
                 adapter=spec.adapter,
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
+                reasoning_effort=spec.reasoning_effort or "",
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -280,6 +283,7 @@ class ChatHub:
                 adapter=spec.adapter,
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
+                reasoning_effort=spec.reasoning_effort or "",
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -294,6 +298,7 @@ class ChatHub:
                 adapter=spec.adapter,
                 preset=spec.preset or spec.adapter,
                 model=spec.model or "(default CLI)",
+                reasoning_effort=spec.reasoning_effort or "",
                 branch=branch,
                 worktree=str(self.repo_root),
             )
@@ -384,6 +389,7 @@ class ChatHub:
                     adapter=spec.adapter,
                     preset=spec.preset or spec.adapter,
                     model=spec.model or "(default CLI)",
+                    reasoning_effort=spec.reasoning_effort or "",
                     branch=branch,
                     worktree=worktree or str(self.repo_root),
                     context_brief=context_brief,
@@ -401,6 +407,7 @@ class ChatHub:
                     existing.adapter = spec.adapter
                     existing.preset = spec.preset or spec.adapter
                     existing.model = spec.model or "(default CLI)"
+                    existing.reasoning_effort = spec.reasoning_effort or ""
                 if branch:
                     existing.branch = branch
                 if worktree:
@@ -1720,6 +1727,7 @@ class ChatHub:
                 "adapter": "mock",
                 "preset": "",
                 "model": "",
+                "reasoning_effort": "",
                 "api_base": "",
                 "api_key_env": "",
                 "api_style": "openai",
@@ -1729,6 +1737,7 @@ class ChatHub:
             "adapter": spec.adapter,
             "preset": spec.preset or "",
             "model": spec.model or "",
+            "reasoning_effort": spec.reasoning_effort or "",
             "api_base": spec.api_base or "",
             "api_key_env": spec.api_key_env or "",
             "api_style": spec.api_style or "openai",
@@ -1803,6 +1812,7 @@ class ChatHub:
         adapter = str(raw.get("adapter", "cli")).strip().lower()
         preset = str(raw.get("preset", "")).strip().lower() or None
         model = str(raw.get("model", "")).strip() or None
+        reasoning_effort = str(raw.get("reasoning_effort", "")).strip().lower() or None
 
         if adapter == "mock":
             base_name = f"mock_{suffix}"
@@ -1818,6 +1828,8 @@ class ChatHub:
             }
             if model:
                 spec_raw["model"] = model
+            if reasoning_effort:
+                spec_raw["reasoning_effort"] = reasoning_effort
         elif adapter == "http":
             base_name = f"{preset or 'http'}_{suffix}"
             spec_raw = {
@@ -1828,6 +1840,8 @@ class ChatHub:
                 spec_raw["preset"] = preset
             if model:
                 spec_raw["model"] = model
+            if reasoning_effort:
+                spec_raw["reasoning_effort"] = reasoning_effort
             if raw.get("api_base"):
                 spec_raw["api_base"] = str(raw["api_base"]).strip()
             if raw.get("api_key_env") is not None and str(raw.get("api_key_env")).strip():
@@ -1862,6 +1876,7 @@ class ChatHub:
                 prev.adapter == new_ag.adapter
                 and prev.preset == new_ag.preset
                 and prev.model == new_ag.model
+                and prev.reasoning_effort == new_ag.reasoning_effort
             )
             if same_model:
                 new_ag.session_id = prev.session_id
@@ -1993,6 +2008,95 @@ class ChatHub:
             "state": self.snapshot(),
         }
 
+    def update_member_config(self, member_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Update model/effort for a single fixed member, the worker template, or an active task."""
+        member = (member_id or "").strip()
+        if not member:
+            raise ValueError("Identificador de integrante vacío.")
+
+        if member in ("lead", "reviewer", "escalator", "worker_template", "worker"):
+            view = self.get_models_config_view()
+            tiers = view["tiers"]
+            policies = dict(view["policies"])
+            if isinstance(payload.get("policies"), dict):
+                policies.update(payload["policies"])
+            for pkey in ("max_parallel", "max_attempts", "escalate_after", "review_enabled", "review_mode", "scout_enabled"):
+                if pkey in payload and payload[pkey] is not None:
+                    policies[pkey] = payload[pkey]
+            if "review_mode" in policies and "review_enabled" not in payload:
+                policies["review_enabled"] = str(policies["review_mode"]).lower() != "none"
+
+            lead_cfg = dict(tiers["lead"])
+            worker_cfg = dict(tiers["worker"])
+            reviewer_cfg = dict(tiers["reviewer"])
+
+            if member == "lead":
+                for k in ("adapter", "preset", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
+                    if k in payload:
+                        lead_cfg[k] = payload[k]
+            elif member in ("worker_template", "worker"):
+                if "same_as_lead" in payload:
+                    worker_cfg["same_as_lead"] = bool(payload["same_as_lead"])
+                for k in ("adapter", "preset", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
+                    if k in payload:
+                        worker_cfg[k] = payload[k]
+            else:  # reviewer / escalator
+                if "mode" in payload:
+                    reviewer_cfg["mode"] = str(payload["mode"]).strip().lower()
+                for k in ("adapter", "preset", "model", "reasoning_effort", "api_base", "api_key_env", "api_style"):
+                    if k in payload:
+                        reviewer_cfg[k] = payload[k]
+
+            save_scope = str(payload.get("save_scope") or view["config_scope"] or "memory").strip().lower()
+            res = self.update_models_config(
+                {
+                    "save_scope": save_scope,
+                    "lead": lead_cfg,
+                    "worker": worker_cfg,
+                    "reviewer": reviewer_cfg,
+                    "policies": policies,
+                }
+            )
+            res["member_id"] = member
+            return res
+
+        # Individual dynamic worker override (in-memory for this task's 1-on-1 context)
+        with self._lock:
+            ag = self.agents.get(member)
+            if ag is None:
+                raise KeyError(f"Integrante desconocido: {member}")
+            spec = self._build_tier_agent(
+                payload,
+                suffix=member.replace(":", "_"),
+                existing_names=set(self.config.agents.keys()) - {ag.spec_name},
+            )
+            self.config.agents[spec.name] = spec
+            changed = (
+                ag.adapter != spec.adapter
+                or ag.preset != (spec.preset or spec.adapter)
+                or ag.model != (spec.model or "(default CLI)")
+                or ag.reasoning_effort != (spec.reasoning_effort or "")
+            )
+            ag.spec_name = spec.name
+            ag.adapter = spec.adapter
+            ag.preset = spec.preset or spec.adapter
+            ag.model = spec.model or "(default CLI)"
+            ag.reasoning_effort = spec.reasoning_effort or ""
+            if changed:
+                ag.session_id = ""
+                ag.http_history = []
+            self.bus.emit("agent_registered", ag.to_public_dict())
+
+        self.bus.emit("config_updated", {"member_id": member, "save_scope": "memory"})
+        return {
+            "ok": True,
+            "member_id": member,
+            "saved_path": "",
+            "save_scope": "memory",
+            "config": self.get_models_config_view(),
+            "state": self.snapshot(),
+        }
+
     def snapshot(self) -> dict[str, Any]:
         """Return full serializable state for initial UI load (`GET /api/state`)."""
         with self._lock:
@@ -2001,6 +2105,19 @@ class ChatHub:
                 self._run_summary(r, branches)
                 for r in self.store.list_runs()[:25]
             ]
+            lead_name = self.config.roles.get("lead", "")
+            worker_name = self.config.roles.get("worker", lead_name)
+            worker_spec = self.config.agents.get(worker_name)
+            reviewer_name = self.config.roles.get("reviewer") or self.config.roles.get("escalator") or worker_name
+            if reviewer_name == worker_name and reviewer_name != lead_name:
+                rev_mode = "same_worker"
+            elif reviewer_name == lead_name and reviewer_name != worker_name:
+                rev_mode = "same_lead"
+            elif reviewer_name == worker_name == lead_name:
+                rev_mode = "same_worker"
+            else:
+                rev_mode = "custom"
+
             return {
                 "repo_name": self.repo_root.name,
                 "repo_root": str(self.repo_root),
@@ -2012,5 +2129,14 @@ class ChatHub:
                 "active_run": self.active_run.to_dict() if self.active_run else None,
                 "runs": runs,
                 "agents": {aid: ag.to_public_dict() for aid, ag in self.agents.items()},
+                "worker_template": {
+                    **self._serialize_tier_spec(worker_spec, worker_name),
+                    "same_as_lead": bool(worker_name == lead_name),
+                    "max_parallel": self.config.max_parallel,
+                    "escalate_after": self.config.escalate_after,
+                    "review_mode": self.config.review_mode,
+                    "reviewer_mode": rev_mode,
+                    "scout_enabled": self.config.scout_enabled,
+                },
                 "team_messages": list(self.team_messages[-200:]),
             }
