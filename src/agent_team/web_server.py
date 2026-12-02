@@ -832,6 +832,12 @@ def serve_web_ui(
     print(f"agent-team UI activa en {url}  (repo: {hub.repo_root})", flush=True)
     print("Pulsa Ctrl+C para detener el servidor.", flush=True)
 
+    # Pre-warm account probes in background so the OpenBot picker opens instantaneously.
+    threading.Thread(
+        target=lambda: server.get_accounts_payload(refresh=False),
+        daemon=True,
+    ).start()
+
     if open_browser:
         try:
             webbrowser.open(url)

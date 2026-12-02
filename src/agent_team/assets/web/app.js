@@ -1147,6 +1147,7 @@
     configView: null,
     accounts: [],
     providersCatalog: [],
+    accountsPromise: null,
     discovered: {}, // account_id -> { adapter, preset, source, models, grouped_models }
     loadedChannel: "",
     loginPollTimer: null,
@@ -1192,13 +1193,27 @@
 
   async function ensureAccounts(force = false) {
     if (!force && modelsState.accounts.length) return modelsState.accounts;
-    const res = await fetch(`/api/accounts?refresh=${force ? "1" : "0"}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    modelsState.accounts = data.accounts || [];
-    modelsState.providersCatalog = data.providers || [];
-    updateTopbarAccountsBadge();
-    return modelsState.accounts;
+    if (!force && modelsState.accountsPromise) return modelsState.accountsPromise;
+    const req = (async () => {
+      const res = await fetch(`/api/accounts?refresh=${force ? "1" : "0"}`);
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 404) {
+        const err = new Error("Servidor desactualizado (falta /api/accounts). Reinicia `agent-team ui` con Ctrl+C y vuelve a lanzarlo.");
+        err.status = 404;
+        throw err;
+      }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      modelsState.accounts = data.accounts || [];
+      modelsState.providersCatalog = data.providers || [];
+      updateTopbarAccountsBadge();
+      return modelsState.accounts;
+    })();
+    modelsState.accountsPromise = req;
+    try {
+      return await req;
+    } finally {
+      if (modelsState.accountsPromise === req) modelsState.accountsPromise = null;
+    }
   }
 
   async function discoverForAccount(acc, forceRefresh = false) {
@@ -2021,6 +2036,25 @@
       render() {
         renderAll();
       },
+      showError(message, onRetry) {
+        picker.addMode = false;
+        picker.dom.addView.classList.add("hidden");
+        picker.dom.browseView.classList.remove("hidden");
+        picker.dom.main.dataset.accent = "neutral";
+        picker.dom.title.textContent = "No se pudieron cargar las cuentas";
+        picker.dom.subtitle.textContent = "Comprueba que el servidor esté actualizado";
+        picker.dom.authSlot.innerHTML = "";
+        picker.dom.modelList.innerHTML = `
+          <div class="ob-empty" style="display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;">
+            <span>${esc(message || "Error al conectar con el servidor.")}</span>
+            <button class="btn-ghost btn-compact ob-retry-btn" type="button">↻ Reintentar</button>
+          </div>`;
+        picker.dom.modelList.querySelector(".ob-retry-btn")?.addEventListener("click", () => {
+          picker.dom.title.textContent = "Cargando…";
+          picker.dom.modelList.innerHTML = '<div class="ob-empty">Cargando cuentas…</div>';
+          if (onRetry) onRetry();
+        });
+      },
     };
   }
 
@@ -2132,12 +2166,21 @@
     els.modelAccountPopover.classList.remove("hidden");
     positionPopover(anchorEl);
 
-    try {
-      await Promise.all([ensureModelsConfig(false), ensureAccounts(false)]);
+    if (modelsState.accounts.length && modelsState.configView) {
       popoverPicker.syncToSpec(false);
-    } catch (err) {
-      toast(`No se pudieron cargar las cuentas: ${err.message || err}`, "error");
     }
+
+    const loadPopover = async (force = false) => {
+      try {
+        await Promise.all([ensureModelsConfig(force), ensureAccounts(force)]);
+        popoverPicker.syncToSpec(false);
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        popoverPicker.showError(msg, () => loadPopover(true));
+        toast(msg, "error");
+      }
+    };
+    await loadPopover(false);
   }
 
   function closeModelPopover() {
@@ -2209,7 +2252,14 @@
     try {
       [cfg] = await Promise.all([ensureModelsConfig(force), ensureAccounts(false)]);
     } catch (err) {
-      toast(`No se pudo cargar configuración de modelos: ${err.message || err}`, "error");
+      const msg = err && err.message ? err.message : String(err);
+      if (channel === "worker_template") {
+        wtEmbeddedPicker.showError(msg, () => {
+          modelsState.loadedChannel = "";
+          hydrateActiveConfigSurface(true);
+        });
+      }
+      toast(`No se pudo cargar configuración de modelos: ${msg}`, "error");
       return;
     }
 
