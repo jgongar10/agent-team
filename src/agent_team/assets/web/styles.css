@@ -2738,29 +2738,6 @@ span.composer-att-thumb {
   50% { box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.07); }
 }
 
-.voice-lang-select {
-  height: 28px;
-  max-width: 76px;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-}
-.voice-lang-select:hover {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-.voice-lang-select:focus { outline: none; border-color: var(--border-strong); }
-.voice-lang-select:focus-visible {
-  outline: 1.5px solid rgba(255, 255, 255, 0.34);
-  outline-offset: 2px;
-}
-
 .voice-status {
   display: flex;
   flex: 1 0 100%;
@@ -3060,7 +3037,6 @@ span.composer-att-thumb {
 @media (max-width: 560px) {
   .composer-actions { width: 100%; justify-content: flex-end; }
   .composer-tools { margin-right: auto; }
-  .voice-lang-select { max-width: 64px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
