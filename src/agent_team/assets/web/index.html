@@ -164,6 +164,7 @@
               </button>
             </div>
             <div id="dropOverlay" class="drop-overlay" hidden>Suelta fotos o archivos para adjuntar</div>
+            <div id="queueTray" class="queue-tray hidden" aria-live="polite"></div>
             <form id="composerForm" class="composer-form">
               <input type="file" id="attachmentInput" multiple hidden>
               <div id="composerAttachments" class="composer-attachments" hidden aria-live="polite"></div>
@@ -183,6 +184,9 @@
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="4" height="7" rx="2"/><path d="M3.8 8a4.2 4.2 0 0 0 8.4 0"/><line x1="8" y1="12.2" x2="8" y2="14"/></svg>
                   </button>
                 </div>
+                <button id="queueSendBtn" class="queue-send-btn hidden" type="button" title="Enviar a la cola de espera" aria-label="Enviar a la cola de espera">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4 7.5 8 3.5 12 7.5"/></svg>
+                </button>
                 <button id="sendBtn" class="send-btn" type="submit" aria-label="Enviar" title="Enviar">
                   <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4 7.5 8 3.5 12 7.5"/></svg>
                 </button>

@@ -67,6 +67,7 @@
     autoReloadTimer: null,
     autoReloadNoticeEl: null,
     pendingAttachments: [], // { localId, status, fileName, size, kind, previewUrl, meta, error }
+    pendingQueue: [], // queued chat tasks from /api/state + queue_update SSE
     sending: false,
     usageAccounts: [],
   };
@@ -124,6 +125,8 @@
     composerForm: document.getElementById("composerForm"),
     composerInput: document.getElementById("composerInput"),
     composerAttachments: document.getElementById("composerAttachments"),
+    queueTray: document.getElementById("queueTray"),
+    queueSendBtn: document.getElementById("queueSendBtn"),
     dropOverlay: document.getElementById("dropOverlay"),
     composerAddBtn: document.getElementById("composerAddBtn"),
     composerAddMenu: document.getElementById("composerAddMenu"),
@@ -1004,6 +1007,7 @@
     streamEl.innerHTML = parts.join("");
     streamEl.scrollTop = stick ? streamEl.scrollHeight : prevTop;
     updateScrollButton();
+    updateComposerControls();
   }
 
   // ---------------------------------------------------------------- On-demand Diff modal & Worktree actions
@@ -1059,6 +1063,8 @@
     if (window.innerWidth <= 760) closeDrawers();
     renderSidebar();
     renderMessages();
+    renderQueueTray();
+    updateComposerControls();
     renderMemberTriggerPill();
     hydrateActiveConfigSurface(false);
   }
@@ -1299,6 +1305,7 @@
     state.agents = incomingAgents;
     state.workerTemplate = data.worker_template || null;
     state.teamMessages = data.team_messages || [];
+    state.pendingQueue = Array.isArray(data.pending_queue) ? data.pending_queue : [];
     if (!state.unreadByChannel.team) state.unreadByChannel.team = 0;
 
     if (els.repoName) {
@@ -1313,6 +1320,8 @@
 
     renderSidebar();
     renderMessages();
+    renderQueueTray();
+    updateComposerControls();
     updateRunActionControls();
     syncLiveClock();
     if (data.usage && typeof data.usage === "object") applyUsageSnapshot(data.usage);
@@ -1433,15 +1442,142 @@
     item.previewUrl = "";
   }
 
+  function isExecutionActive() {
+    if (state.runInProgress || state.cancellable) return true;
+    if (isRunStripActive(state.runProgress)) return true;
+    return Object.values(state.agents).some((ag) => isActiveStatus(ag && ag.status));
+  }
+
+  function activeQueueChannel() {
+    if (state.activeChannel === "team") return "team";
+    if (state.activeChannel.startsWith("agent:")) return state.activeChannel;
+    return "";
+  }
+
+  function defaultComposerPlaceholder() {
+    if (state.activeChannel.startsWith("agent:")) {
+      const aid = state.activeChannel.slice("agent:".length);
+      const ag = state.agents[aid] || null;
+      return `Mensaje a ${ag ? cleanAgentTitle(ag) : aid}…`;
+    }
+    return "Escribe al equipo…";
+  }
+
+  function updateComposerPlaceholder() {
+    if (!els.composerInput) return;
+    els.composerInput.placeholder = isExecutionActive()
+      ? "Escribe otra tarea para dejarla en espera…"
+      : defaultComposerPlaceholder();
+  }
+
+  function queueItemText(item) {
+    return String((item && (item.preview || item.content)) || "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function renderQueueTray() {
+    const tray = els.queueTray;
+    if (!tray) return;
+    const channel = activeQueueChannel();
+    const allItems = Array.isArray(state.pendingQueue) ? state.pendingQueue : [];
+    const items = channel
+      ? allItems.filter((item) => item && item.channel === channel)
+      : [];
+    if (!items.length) {
+      tray.classList.add("hidden");
+      tray.innerHTML = "";
+      return;
+    }
+
+    const rows = items
+      .map((item, index) => {
+        const text = queueItemText(item) || "Tarea sin texto";
+        const attachments = Number(item.attachments_count || 0);
+        const attachmentHtml =
+          attachments > 0 ? `<span class="queue-item-att">📎 ${esc(attachments)}</span>` : "";
+        return `
+          <div class="queue-item">
+            <span class="queue-item-pos">${index + 1}</span>
+            <span class="queue-item-text">${esc(text)}</span>
+            ${attachmentHtml}
+            <button class="queue-item-remove" type="button" data-queue-remove="${esc(item.id)}" title="Quitar de la cola" aria-label="Quitar de la cola">×</button>
+          </div>`;
+      })
+      .join("");
+
+    tray.innerHTML = `
+      <div class="queue-tray-head">
+        <span class="queue-tray-title">En espera (${items.length})</span>
+        ${items.length >= 2 ? '<button class="queue-clear-btn" type="button" data-queue-clear>Vaciar</button>' : ""}
+      </div>
+      <div class="queue-tray-list">${rows}</div>`;
+    tray.classList.remove("hidden");
+  }
+
+  async function removeQueuedItem(itemId) {
+    const id = String(itemId || "").trim();
+    if (!id) return;
+    try {
+      const res = await fetch(`/api/queue/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.queue)) {
+        state.pendingQueue = data.queue;
+        renderQueueTray();
+      }
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    } catch (err) {
+      toast(`No se pudo quitar de la cola: ${err && err.message ? err.message : err}`, "error");
+    }
+  }
+
+  async function clearActiveQueue() {
+    const channel = activeQueueChannel();
+    if (!channel) return;
+    try {
+      const res = await fetch(`/api/queue?channel=${encodeURIComponent(channel)}`, {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({}));
+      const remaining = (Array.isArray(state.pendingQueue) ? state.pendingQueue : []).filter(
+        (item) => !item || item.channel !== channel
+      );
+      if (Array.isArray(data.queue)) state.pendingQueue = [...remaining, ...data.queue];
+      else state.pendingQueue = remaining;
+      renderQueueTray();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    } catch (err) {
+      toast(`No se pudo vaciar la cola: ${err && err.message ? err.message : err}`, "error");
+    }
+  }
+
   function updateComposerControls() {
     if (!els.sendBtn) return;
     const uploading = state.pendingAttachments.some((item) => item.status === "uploading");
-    els.sendBtn.disabled = Boolean(state.sending) || uploading;
+    const busy = Boolean(state.sending) || uploading;
+    const executionActive = isExecutionActive();
+    const hasDraft =
+      Boolean(els.composerInput && String(els.composerInput.value || "").trim()) ||
+      state.pendingAttachments.length > 0;
+
+    els.sendBtn.disabled = busy;
     els.sendBtn.title = state.sending
       ? "Enviando…"
       : uploading
         ? "Esperando a que suban los adjuntos"
         : "Enviar";
+
+    if (els.queueSendBtn) {
+      const showQueue =
+        executionActive &&
+        hasDraft &&
+        !busy &&
+        state.activeChannel !== "worker_template";
+      els.queueSendBtn.classList.toggle("hidden", !showQueue);
+      els.queueSendBtn.disabled = busy;
+    }
+
+    updateComposerPlaceholder();
   }
 
   function renderComposerAttachments() {
@@ -2111,6 +2247,7 @@
       state.agents[p.agent_id] = { ...(state.agents[p.agent_id] || {}), ...p, _etaSnapshotMs: Date.now() };
       renderSidebar();
       if (state.activeChannel === `agent:${p.agent_id}`) renderMessages();
+      updateComposerControls();
       syncLiveClock();
     });
 
@@ -2136,6 +2273,7 @@
       renderSidebar();
       updateRunActionControls();
       if (state.activeChannel === `agent:${p.agent_id}`) renderMessages();
+      updateComposerControls();
       syncLiveClock();
     });
 
@@ -2219,7 +2357,13 @@
     handle("run_progress", (p) => {
       state.runProgress = { ...p, _snapshotMs: Date.now() };
       renderRunStrip();
+      updateComposerControls();
       syncLiveClock();
+    });
+
+    handle("queue_update", (payload) => {
+      state.pendingQueue = Array.isArray(payload.queue) ? payload.queue : [];
+      renderQueueTray();
     });
 
     handle("agent_text", (p) => {
@@ -2415,7 +2559,11 @@
     }
   });
 
-  on(els.composerInput, "input", () => { autoGrowComposer(); updateMentionPopover(); });
+  on(els.composerInput, "input", () => {
+    autoGrowComposer();
+    updateMentionPopover();
+    updateComposerControls();
+  });
   on(els.composerInput, "blur", () => window.setTimeout(hideMentionPopover, 120));
   on(els.mentionPopover, "mousedown", (ev) => {
     const btn = ev.target && ev.target.closest ? ev.target.closest(".mention-item") : null;
@@ -2423,6 +2571,25 @@
     ev.preventDefault();
     const item = mention.items[Number(btn.dataset.index)];
     if (item) insertMention(item);
+  });
+
+  on(els.queueSendBtn, "click", () => {
+    if (els.composerForm) els.composerForm.requestSubmit();
+  });
+
+  on(els.queueTray, "click", (ev) => {
+    const target = ev.target;
+    const removeBtn = target && target.closest ? target.closest("[data-queue-remove]") : null;
+    if (removeBtn) {
+      ev.preventDefault();
+      removeQueuedItem(removeBtn.dataset.queueRemove || "");
+      return;
+    }
+    const clearBtn = target && target.closest ? target.closest("[data-queue-clear]") : null;
+    if (clearBtn) {
+      ev.preventDefault();
+      clearActiveQueue();
+    }
   });
 
   on(els.composerForm, "submit", async (ev) => {
@@ -2471,12 +2638,19 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
         els.composerInput.value = content;
         autoGrowComposer();
-        toast(`Error al enviar: ${errData.error || `HTTP ${res.status}`}`, "error");
+        toast(`Error al enviar: ${data.error || `HTTP ${res.status}`}`, "error");
         return;
+      }
+      if (Array.isArray(data.queue)) {
+        state.pendingQueue = data.queue;
+        renderQueueTray();
+      }
+      if (data.queued === true) {
+        toast("Tarea añadida a la cola de espera", "success");
       }
       clearPendingAttachments();
     } catch (err) {
