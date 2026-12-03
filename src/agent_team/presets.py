@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from agent_team import git_ops
 from agent_team.adapters import AgentRequest, create_adapter
-from agent_team.models import AgentSpec, RunState, TaskSpec, TaskState, TeamConfig
+from agent_team.models import AgentSpec, RunState, TaskSpec, TaskState, TeamConfig, VerifyResult
 from agent_team.prompts import (
     OutputParseError,
     build_final_reviewer_brief,
@@ -285,26 +285,28 @@ class Orchestrator:
         full_diff = git_ops.run_git(
             integration_wt, ["diff", f"{state.base_sha}..HEAD"], check=False
         ).stdout
-        if not full_diff.strip():
+        # Only the result on the actual integration worktree can gate completion.
+        def verify_integration() -> VerifyResult:
+            return run_verification(
+                integration_wt,
+                self.config.verify_cmds,
+                timeout_seconds=self.config.verify_timeout_seconds,
+            )
+
+        integration_result = verify_integration()
+        if not full_diff.strip() and integration_result.passed:
             state.final_review = {
                 "approved": True,
                 "summary": "Sin cambios en diff; revisión omitida (0 tokens).",
                 "issues": [],
                 "affected_tasks": [],
                 "round": 0,
+                "verification_passed": True,
             }
+            state.error = ""
             self.store.save_state(state)
             self.log(f"[run:{state.run_id}] Final review skipped (empty diff).")
             return True
-
-        verify_summary = "All task verifications passed."
-        if self.config.verify_cmds:
-            vres = run_verification(
-                integration_wt,
-                self.config.verify_cmds,
-                timeout_seconds=self.config.verify_timeout_seconds,
-            )
-            verify_summary = vres.summary
 
         reviewer_spec = self.config.agent_for_role("reviewer")
         reviewer_adapter = create_adapter(reviewer_spec)
@@ -316,6 +318,12 @@ class Orchestrator:
         last_fixup_diff = ""
 
         for round_idx in range(1, max_rounds + 1):
+            verification_issue = (
+                ""
+                if integration_result.passed
+                else f"Integrated verification failed:\n{integration_result.failure_report(2000)}"
+            )
+            verify_summary = verification_issue or integration_result.summary
             if round_idx == 1:
                 review_brief = build_final_reviewer_brief(
                     role_prompt=reviewer_prompt,
@@ -399,10 +407,26 @@ class Orchestrator:
                 self.store.save_state(state)
                 return False
 
-            state.final_review = {**parsed_review.to_dict(), "round": round_idx}
+            approved = parsed_review.approved and integration_result.passed
+            issues = [verification_issue] if verification_issue else []
+            issues.extend(parsed_review.issues)
+            if not parsed_review.approved and not parsed_review.issues:
+                issues.append(parsed_review.summary)
+
+            state.final_review = {
+                **parsed_review.to_dict(),
+                "approved": approved,
+                "issues": issues,
+                "round": round_idx,
+                "verification_passed": integration_result.passed,
+            }
+            if verification_issue:
+                state.final_review["summary"] = integration_result.summary
+            if approved:
+                state.error = ""
             self.store.save_state(state)
 
-            if parsed_review.approved:
+            if approved:
                 self._emit(
                     "team_note",
                     {
@@ -415,15 +439,16 @@ class Orchestrator:
                 self.log(f"[run:{state.run_id}] Final integrated review approved (round {round_idx}).")
                 return True
 
-            last_issues = list(parsed_review.issues) or [parsed_review.summary]
+            last_issues = issues
+            feedback = "\n".join(issues) if verification_issue else parsed_review.feedback_text()
             if round_idx >= max_rounds:
-                state.error = parsed_review.feedback_text()
+                state.error = feedback
                 self.store.save_state(state)
                 self._emit(
                     "team_note",
                     {
                         "sender_id": "reviewer",
-                        "content": f"Revisión final bloqueada tras {max_rounds} rondas:\n{parsed_review.feedback_text()}",
+                        "content": f"Revisión final bloqueada tras {max_rounds} rondas:\n{feedback}",
                         "usage": rev_resp.usage,
                     },
                 )
@@ -466,7 +491,7 @@ class Orchestrator:
                     "spec_name": fix_spec.name,
                     "branch": fix_branch,
                     "worktree": str(fix_wt),
-                    "brief": parsed_review.feedback_text(),
+                    "brief": feedback,
                     "scope_files": [],
                     "status": "working",
                     "detail": f"Corrigiendo revisión ({fix_spec.name})",
@@ -478,7 +503,7 @@ class Orchestrator:
                 title=f"Address final review feedback (round {round_idx})",
                 description=(
                     "Fix every blocking issue raised in final code review cleanly without "
-                    "unrelated edits:\n" + parsed_review.feedback_text()
+                    "unrelated edits:\n" + feedback
                 ),
                 worker_role="fixup",
             )
@@ -493,7 +518,7 @@ class Orchestrator:
                 goal=state.goal,
                 task=fix_task,
                 verify_cmds=self.config.verify_cmds,
-                previous_feedback=parsed_review.feedback_text(),
+                previous_feedback=feedback,
                 include_http_file_protocol=fix_adapter.uses_http_file_protocol,
                 repo_snapshot=snapshot,
             )
@@ -533,7 +558,6 @@ class Orchestrator:
                     self.config.verify_cmds,
                     timeout_seconds=self.config.verify_timeout_seconds,
                 )
-                verify_summary = fix_vres.summary
                 if not fix_vres.passed:
                     last_issues = [f"Verification failed after fixup:\n{fix_vres.failure_report(2000)}"]
                     last_fixup_diff = git_ops.get_worktree_diff(fix_wt, base_ref="HEAD")
@@ -551,6 +575,7 @@ class Orchestrator:
                     integration_wt, ["diff", f"{pre_fix_sha}..HEAD"], check=False
                 ).stdout
 
+            integration_result = verify_integration()
             self._emit("agent_status", {"agent_id": fix_aid, "status": "completed", "detail": f"Corregido ({fix_sha[:8]})"})
             self._emit(
                 "team_note",

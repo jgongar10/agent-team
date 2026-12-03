@@ -346,6 +346,41 @@ class PresetsE2ETests(unittest.TestCase):
             # Fixup artifact was merged into integration worktree
             self.assertTrue((Path(state.integration_worktree) / "agent_output_review-fix-1.txt").is_file())
 
+    def test_final_review_cannot_approve_failing_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_temp_git_repo(Path(tmp))
+            cfg = build_mock_config(preset="lead-workers")
+            cfg.review_mode = "final"
+            cfg.verify_cmds = [
+                f'"{sys.executable}" -c "from pathlib import Path; '
+                "raise SystemExit(Path.cwd().name == '_integration')\""
+            ]
+            orch = Orchestrator(repo_root=repo, config=cfg, log=lambda _: None)
+            state = orch.run("Exercise failing integrated verification")
+
+            self.assertTrue(all(t.attempts[-1].verify_passed for t in state.tasks.values()))
+            self.assertEqual(state.status, "failed")
+            self.assertFalse(state.final_review["approved"])
+            self.assertIn("Integrated verification failed", state.error)
+
+    def test_final_review_completes_after_fixup_passes_integrated_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_temp_git_repo(Path(tmp))
+            cfg = build_mock_config(preset="lead-workers")
+            cfg.review_mode = "final"
+            cfg.verify_cmds = [
+                f'"{sys.executable}" -c "from pathlib import Path; '
+                "raise SystemExit(Path.cwd().name == '_integration' and "
+                "not Path('agent_output_review-fix-1.txt').is_file())\""
+            ]
+            orch = Orchestrator(repo_root=repo, config=cfg, log=lambda _: None)
+            state = orch.run("Exercise repaired integrated verification")
+
+            self.assertEqual(state.status, "completed")
+            self.assertTrue(state.final_review["approved"])
+            self.assertEqual(state.final_review["round"], 2)
+            self.assertTrue((Path(state.integration_worktree) / "agent_output_review-fix-1.txt").is_file())
+
     def test_compact_tree_and_diff_compactor_strip_noise(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
