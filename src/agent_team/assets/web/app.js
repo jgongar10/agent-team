@@ -128,9 +128,10 @@
     composerInput: document.getElementById("composerInput"),
     composerAttachments: document.getElementById("composerAttachments"),
     dropOverlay: document.getElementById("dropOverlay"),
-    photoBtn: document.getElementById("photoBtn"),
-    photoInput: document.getElementById("photoInput"),
-    attachBtn: document.getElementById("attachBtn"),
+    composerAddBtn: document.getElementById("composerAddBtn"),
+    composerAddMenu: document.getElementById("composerAddMenu"),
+    menuAttachLocalBtn: document.getElementById("menuAttachLocalBtn"),
+    menuAddGithubRepoBtn: document.getElementById("menuAddGithubRepoBtn"),
     attachmentInput: document.getElementById("attachmentInput"),
     voiceBtn: document.getElementById("voiceBtn"),
     voiceLang: document.getElementById("voiceLang"),
@@ -141,8 +142,14 @@
     lightboxCaption: document.getElementById("lightboxCaption"),
     lightboxDownload: document.getElementById("lightboxDownload"),
     lightboxClose: document.getElementById("lightboxClose"),
-    delegationToggleWrap: document.getElementById("delegationToggleWrap"),
-    delegationToggle: document.getElementById("delegationToggle"),
+    githubRepoModal: document.getElementById("githubRepoModal"),
+    githubRepoForm: document.getElementById("githubRepoForm"),
+    githubRepoInput: document.getElementById("githubRepoInput"),
+    githubRepoBranchInput: document.getElementById("githubRepoBranchInput"),
+    githubRepoError: document.getElementById("githubRepoError"),
+    githubRepoSubmitBtn: document.getElementById("githubRepoSubmitBtn"),
+    closeGithubRepoModalBtn: document.getElementById("closeGithubRepoModalBtn"),
+    cancelGithubRepoModalBtn: document.getElementById("cancelGithubRepoModalBtn"),
     accountsBtn: document.getElementById("accountsBtn"),
     accountsBtnDot: document.getElementById("accountsBtnDot"),
     accountsBtnText: document.getElementById("accountsBtnText"),
@@ -469,10 +476,6 @@
 
     mount(base, els.baseAgentsList, "Sin agentes.");
     mount(tasks, els.taskAgentsList, "Sin workers activos.");
-  }
-
-  function renderMentionBar() {
-    els.delegationToggleWrap.classList.toggle("hidden", state.activeChannel !== "team");
   }
 
   // ---------------------------------------------------------------- Messages
@@ -1071,12 +1074,12 @@
   // ---------------------------------------------------------------- Channels & State
   function selectChannel(channel) {
     closeModelPopover();
+    closeComposerAddMenu();
     state.activeChannel = channel;
     state.forceScroll = true;
     state.unreadByChannel[channel] = 0;
     if (window.innerWidth <= 760) closeDrawers();
     renderSidebar();
-    renderMentionBar();
     renderMessages();
     renderMemberTriggerPill();
     hydrateActiveConfigSurface(false);
@@ -1162,7 +1165,6 @@
     }
 
     renderSidebar();
-    renderMentionBar();
     renderMessages();
     updateRunActionControls();
     syncLiveClock();
@@ -1708,22 +1710,60 @@
     }
   }
 
+  function isComposerAddMenuOpen() {
+    return Boolean(
+      els.composerAddMenu &&
+      !els.composerAddMenu.classList.contains("hidden") &&
+      !els.composerAddMenu.hidden
+    );
+  }
+
+  function openComposerAddMenu() {
+    if (!els.composerAddMenu) return;
+    els.composerAddMenu.classList.remove("hidden");
+    els.composerAddMenu.hidden = false;
+    if (els.composerAddBtn) els.composerAddBtn.setAttribute("aria-expanded", "true");
+  }
+
+  function closeComposerAddMenu() {
+    if (els.composerAddMenu) {
+      els.composerAddMenu.classList.add("hidden");
+      els.composerAddMenu.hidden = true;
+    }
+    if (els.composerAddBtn) els.composerAddBtn.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleComposerAddMenu() {
+    if (isComposerAddMenuOpen()) closeComposerAddMenu();
+    else openComposerAddMenu();
+  }
+
   function initMultimodalComposer() {
     initVoiceLanguage();
     renderComposerAttachments();
 
-    on(els.photoBtn, "click", () => {
-      if (els.photoInput) els.photoInput.click();
+    on(els.composerAddBtn, "click", (ev) => {
+      ev.stopPropagation();
+      toggleComposerAddMenu();
     });
-    on(els.photoInput, "change", () => {
-      const files = Array.from(els.photoInput.files || []);
-      els.photoInput.value = "";
-      uploadFiles(files).catch((err) => {
-        toast(`No se pudieron adjuntar las fotos: ${err && err.message ? err.message : err}`, "error");
-      });
-    });
-    on(els.attachBtn, "click", () => {
+    on(els.menuAttachLocalBtn, "click", () => {
+      closeComposerAddMenu();
       if (els.attachmentInput) els.attachmentInput.click();
+    });
+    on(els.menuAddGithubRepoBtn, "click", () => {
+      closeComposerAddMenu();
+      openGithubRepoModal();
+    });
+    on(document, "click", (ev) => {
+      if (!isComposerAddMenuOpen()) return;
+      const target = ev.target;
+      if (
+        (els.composerAddMenu && els.composerAddMenu.contains(target)) ||
+        (els.composerAddBtn && els.composerAddBtn.contains(target))
+      ) {
+        return;
+      }
+      closeComposerAddMenu();
     });
     on(els.attachmentInput, "change", () => {
       const files = Array.from(els.attachmentInput.files || []);
@@ -1953,7 +1993,6 @@
     handle("agent_registered", (p) => {
       state.agents[p.agent_id] = { ...(state.agents[p.agent_id] || {}), ...p, _etaSnapshotMs: Date.now() };
       renderSidebar();
-      renderMentionBar();
       if (state.activeChannel === `agent:${p.agent_id}`) renderMessages();
       syncLiveClock();
     });
@@ -2222,6 +2261,24 @@
     }
   }
 
+  async function refreshWorkspaceAfterProjectSwitch(nextState) {
+    state.liveStreams = {};
+    state.liveReasoningByAgent = {};
+    state.expandedActivityByAgent = {};
+    state.runStripExpanded = false;
+    state.activeChannel = "team";
+    state.unreadByChannel = { team: 0 };
+    if (nextState) {
+      applyState(nextState);
+    } else {
+      await fetchState();
+    }
+    connectSSE();
+    if (els.projectModal && !els.projectModal.classList.contains("hidden")) {
+      refreshProjectLists().catch(() => {});
+    }
+  }
+
   async function selectProject(path) {
     hideProjectError();
     try {
@@ -2233,17 +2290,44 @@
       const data = await res.json();
       if (!res.ok) { showProjectError(data.error); return; }
       els.projectModal.classList.add("hidden");
-      state.liveStreams = {};
-      state.liveReasoningByAgent = {};
-      state.expandedActivityByAgent = {};
-      state.runStripExpanded = false;
-      state.activeChannel = "team";
-      state.unreadByChannel = { team: 0 };
-      if (data.state) applyState(data.state);
-      connectSSE();
+      await refreshWorkspaceAfterProjectSwitch(data.state);
     } catch (err) {
       showProjectError(`Error de red: ${err}`);
     }
+  }
+
+  // ---------------------------------------------------------------- GitHub Repo Modal
+  let githubRepoSubmitting = false;
+
+  function showGithubRepoError(msg) {
+    if (!els.githubRepoError) return;
+    els.githubRepoError.textContent = msg || "No se pudo clonar el repositorio.";
+    els.githubRepoError.classList.remove("hidden");
+    els.githubRepoError.hidden = false;
+  }
+
+  function hideGithubRepoError() {
+    if (!els.githubRepoError) return;
+    els.githubRepoError.textContent = "";
+    els.githubRepoError.classList.add("hidden");
+    els.githubRepoError.hidden = true;
+  }
+
+  function openGithubRepoModal() {
+    hideGithubRepoError();
+    if (els.githubRepoModal) {
+      els.githubRepoModal.classList.remove("hidden");
+      els.githubRepoModal.hidden = false;
+    }
+    if (els.githubRepoInput) els.githubRepoInput.focus();
+  }
+
+  function closeGithubRepoModal() {
+    if (els.githubRepoModal) {
+      els.githubRepoModal.classList.add("hidden");
+      els.githubRepoModal.hidden = true;
+    }
+    hideGithubRepoError();
   }
 
   // ---------------------------------------------------------------- Wiring
@@ -2359,7 +2443,7 @@
         ? {
             content,
             attachments: readyAttachments.map((a) => a.meta.id),
-            allow_delegation: Boolean(els.delegationToggle && els.delegationToggle.checked),
+            allow_delegation: true,
             auto_execute: true,
           }
         : { content, attachments: readyAttachments.map((a) => a.meta.id) };
@@ -2399,6 +2483,60 @@
   on(els.browseUpBtn, "click", () => { if (projectView.browseParent) browseTo(projectView.browseParent); });
   on(els.useBrowsePathBtn, "click", () => { if (projectView.browsePath) selectProject(projectView.browsePath); });
   on(els.manualPathForm, "submit", (ev) => { ev.preventDefault(); const p = els.manualPathInput.value.trim(); if (p) browseTo(p); });
+
+  on(els.closeGithubRepoModalBtn, "click", closeGithubRepoModal);
+  on(els.cancelGithubRepoModalBtn, "click", closeGithubRepoModal);
+  on(els.githubRepoModal, "click", (ev) => { if (ev.target === els.githubRepoModal) closeGithubRepoModal(); });
+  on(els.githubRepoForm, "submit", async (ev) => {
+    ev.preventDefault();
+    if (githubRepoSubmitting) return;
+    const repo = (els.githubRepoInput ? els.githubRepoInput.value : "").trim();
+    const branch = (els.githubRepoBranchInput ? els.githubRepoBranchInput.value : "").trim();
+    if (!repo) {
+      showGithubRepoError("Introduce un repositorio de GitHub (URL o owner/repo).");
+      if (els.githubRepoInput) els.githubRepoInput.focus();
+      return;
+    }
+
+    hideGithubRepoError();
+    githubRepoSubmitting = true;
+    const submitBtn = els.githubRepoSubmitBtn;
+    const prevLabel = submitBtn ? submitBtn.textContent : "";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Clonando…";
+    }
+
+    try {
+      const res = await fetch("/api/projects/github", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo, branch, switch: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showGithubRepoError(data.error || `No se pudo clonar el repositorio (HTTP ${res.status}).`);
+        return;
+      }
+      closeGithubRepoModal();
+      if (els.githubRepoForm) els.githubRepoForm.reset();
+      await refreshWorkspaceAfterProjectSwitch(data.state);
+      const repoLabel =
+        (data.project && (data.project.name || data.project.path)) ||
+        data.repo_name ||
+        data.name ||
+        repo;
+      toast(`Repositorio listo: ${repoLabel}`, "success");
+    } catch (err) {
+      showGithubRepoError(`Error de red: ${err && err.message ? err.message : err}`);
+    } finally {
+      githubRepoSubmitting = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = prevLabel;
+      }
+    }
+  });
 
   // ---------------------------------------------------------------- OpenBot-style Models & Accounts Panel
   function cleanModelDisplayName(modelId) {
@@ -3677,10 +3815,12 @@
   on(document, "keydown", (ev) => {
     if (ev.key !== "Escape") return;
     hideMentionPopover();
+    closeComposerAddMenu();
     closeLightbox();
     closeDrawers();
     closeDiffModal();
     closeModelPopover();
+    closeGithubRepoModal();
     els.projectModal.classList.add("hidden");
   });
 

@@ -467,6 +467,10 @@ class WebAndChatHubTests(unittest.TestCase):
             "changesDiffBtn",
             "changesMergeBtn",
             "themeToggleBtn",
+            "delegationToggle",
+            "photoBtn",
+            "photoInput",
+            "attachBtn",
         ]
         for old_id in removed_ids:
             with self.subTest(removed_id=old_id):
@@ -498,6 +502,11 @@ class WebAndChatHubTests(unittest.TestCase):
             "memberModelPickerBtn",
             "memberTriggerModel",
             "memberTriggerEffort",
+            "composerAddBtn",
+            "composerAddMenu",
+            "menuAttachLocalBtn",
+            "menuAddGithubRepoBtn",
+            "githubRepoModal",
         ]
         for control in required_controls:
             with self.subTest(control=control):
@@ -1386,6 +1395,168 @@ class WebAndChatHubTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     server.server_close()
+
+    def test_web_server_open_github_project_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp).resolve()
+            repo_a = _init_git_repo(base_dir / "repo-a")
+            _write_team_toml(repo_a, "Hola desde A")
+
+            hub_a = ChatHub(repo_root=repo_a, config=load_config(repo_a / "team.toml"))
+            server = create_web_server(
+                hub_a,
+                host="127.0.0.1",
+                port=0,
+                recent_projects_file=base_dir / "recent-projects.json",
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            real_run = subprocess.run
+            clone_calls: list[list[str]] = []
+
+            def _fake_clone(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if len(cmd) >= 2 and cmd[0] == "git" and cmd[1] == "clone":
+                    clone_calls.append(list(cmd))
+                    dest = Path(cmd[-1])
+                    dest.mkdir(parents=True, exist_ok=True)
+                    real_run(["git", "init", "-b", "main"], cwd=str(dest), check=True, capture_output=True)
+                    real_run(["git", "config", "user.name", "UI Test"], cwd=str(dest), check=True)
+                    real_run(["git", "config", "user.email", "ui@example.com"], cwd=str(dest), check=True)
+                    (dest / "README.md").write_text("# Cloned\n", encoding="utf-8")
+                    real_run(["git", "add", "-A"], cwd=str(dest), check=True)
+                    real_run(["git", "commit", "-m", "init"], cwd=str(dest), check=True, capture_output=True)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return real_run(cmd, **kwargs)
+
+            try:
+                # 1. Valid 'owner/repo' spec with optional branch clones offline and switches workspace.
+                clone_calls.clear()
+                with mock.patch("agent_team.web_server.subprocess.run", side_effect=_fake_clone):
+                    status, payload = _post_json(
+                        base_url,
+                        "/api/projects/github",
+                        {"repo": "acme/demo-repo", "branch": "main"},
+                    )
+                self.assertEqual(status, 201, payload)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["owner"], "acme")
+                self.assertEqual(payload["repo"], "demo-repo")
+                self.assertTrue(payload["cloned"])
+                self.assertTrue(payload["switched"])
+                expected_demo = base_dir / "demo-repo"
+                self.assertEqual(Path(payload["path"]), expected_demo)
+                self.assertEqual(Path(payload["state"]["repo_root"]), expected_demo)
+                self.assertEqual(Path(_get_json(base_url, "/api/state")["repo_root"]), expected_demo)
+                self.assertEqual(len(clone_calls), 1)
+                self.assertEqual(
+                    clone_calls[0],
+                    [
+                        "git",
+                        "clone",
+                        "--depth",
+                        "1",
+                        "-b",
+                        "main",
+                        "--",
+                        "https://github.com/acme/demo-repo.git",
+                        str(expected_demo),
+                    ],
+                )
+
+                # 2. Valid 'https://github.com/owner/repo.git' spec clones offline and switches workspace.
+                clone_calls.clear()
+                with mock.patch("agent_team.web_server.subprocess.run", side_effect=_fake_clone):
+                    status, payload = _post_json(
+                        base_url,
+                        "/api/projects/github",
+                        {"repo": "https://github.com/octocat/hello-world.git"},
+                    )
+                self.assertEqual(status, 201, payload)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["owner"], "octocat")
+                self.assertEqual(payload["repo"], "hello-world")
+                self.assertTrue(payload["cloned"])
+                self.assertTrue(payload["switched"])
+                expected_hello = base_dir / "hello-world"
+                self.assertEqual(Path(payload["path"]), expected_hello)
+                self.assertEqual(Path(payload["state"]["repo_root"]), expected_hello)
+                self.assertEqual(Path(_get_json(base_url, "/api/state")["repo_root"]), expected_hello)
+                self.assertEqual(len(clone_calls), 1)
+                self.assertEqual(
+                    clone_calls[0],
+                    [
+                        "git",
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--",
+                        "https://github.com/octocat/hello-world.git",
+                        str(expected_hello),
+                    ],
+                )
+
+                # 3. Invalid/unsafe inputs return 400 and never invoke subprocess.run.
+                invalid_payloads: list[dict[str, Any]] = [
+                    {"repo": "../evil/repo"},
+                    {"repo": "owner/.."},
+                    {"repo": "owner/foo..bar"},
+                    {"repo": "-owner/repo"},
+                    {"repo": "owner/-repo"},
+                    {"repo": "acme/valid-repo", "branch": "--upload-pack=evil"},
+                    {"repo": "https://gitlab.com/owner/repo.git"},
+                    {"repo": "http://github.com/owner/repo"},
+                    {"repo": "file:///etc/passwd"},
+                    {"repo": "git@evil.com:owner/repo.git"},
+                    {"repo": "owner/repo?token=1"},
+                    {"repo": ""},
+                ]
+                clone_calls.clear()
+                with mock.patch("agent_team.web_server.subprocess.run", side_effect=_fake_clone):
+                    for bad_body in invalid_payloads:
+                        with self.subTest(bad_body=bad_body):
+                            status, err = _post_json(base_url, "/api/projects/github", bad_body)
+                            self.assertEqual(status, 400, err)
+                            self.assertIn("error", err)
+                self.assertEqual(clone_calls, [])
+
+                # 4. Existing non-git target directory returns 409 without invoking git clone.
+                non_git_dir = base_dir / "plain-dir"
+                non_git_dir.mkdir()
+                clone_calls.clear()
+                with mock.patch("agent_team.web_server.subprocess.run", side_effect=_fake_clone):
+                    status, err = _post_json(
+                        base_url,
+                        "/api/projects/github",
+                        {"repo": "acme/plain-dir"},
+                    )
+                self.assertEqual(status, 409, err)
+                self.assertIn("error", err)
+                self.assertEqual(clone_calls, [])
+
+                # 5. Existing git clone is reused (cloned=False, HTTP 200) and switches workspace.
+                existing_repo = _init_git_repo(base_dir / "existing-clone")
+                clone_calls.clear()
+                with mock.patch("agent_team.web_server.subprocess.run", side_effect=_fake_clone):
+                    status, reused = _post_json(
+                        base_url,
+                        "/api/projects/github",
+                        {"repo": "acme/existing-clone"},
+                    )
+                self.assertEqual(status, 200, reused)
+                self.assertTrue(reused["ok"])
+                self.assertFalse(reused["cloned"])
+                self.assertTrue(reused["switched"])
+                self.assertEqual(Path(reused["path"]), existing_repo)
+                self.assertEqual(Path(reused["project"]["path"]), existing_repo)
+                self.assertEqual(Path(reused["state"]["repo_root"]), existing_repo)
+                self.assertEqual(Path(_get_json(base_url, "/api/state")["repo_root"]), existing_repo)
+                self.assertEqual(clone_calls, [])
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":
