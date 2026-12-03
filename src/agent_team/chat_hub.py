@@ -16,6 +16,13 @@ from typing import Any
 from agent_team import git_ops
 from agent_team.accounts import AccountStore, default_account_id_for
 from agent_team.adapters import AgentRequest, create_adapter
+from agent_team.attachments import (
+    build_image_data_uris,
+    format_attachments_for_prompt,
+    resolve_attachments,
+    uploads_dir,
+)
+from agent_team.chat_storage import load_workspace_chat, save_workspace_chat
 from agent_team.config import (
     CLI_PRESETS,
     HTTP_PRESETS,
@@ -107,6 +114,53 @@ def parse_team_mentions(
     return "lead", ([first] if first else [])
 
 
+def _format_attachment_indicator(attachments: Any) -> str:
+    """Return a compact ``[adjuntos: name (path)]`` suffix for history lines."""
+    if not isinstance(attachments, list) or not attachments:
+        return ""
+    parts: list[str] = []
+    for item in attachments:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        rel_path = str(item.get("rel_path") or "").strip()
+        if name and rel_path:
+            parts.append(f"{name} ({rel_path})")
+        elif name or rel_path:
+            parts.append(name or rel_path)
+        else:
+            fallback = str(item.get("url") or item.get("id") or "").strip()
+            if fallback:
+                parts.append(fallback)
+    if not parts:
+        return ""
+    return f" [adjuntos: {', '.join(parts)}]"
+
+
+def _history_message_text(message: dict[str, Any]) -> str:
+    """Render one historical message, keeping attachment names/paths visible."""
+    text = str(message.get("content", "")).strip()
+    indicator = _format_attachment_indicator(message.get("attachments"))
+    if text:
+        return f"{text}{indicator}"
+    return indicator.strip()
+
+
+def _attachment_user_text(
+    content: str, attachments: list[dict[str, Any]] | None
+) -> str:
+    """Return user text, or a clear note when only attachments were sent."""
+    text = str(content or "").strip()
+    if text:
+        return text
+    if attachments:
+        return (
+            "(El usuario adjuntó archivos sin texto adicional; "
+            "consulta la sección «Adjuntos del usuario».)"
+        )
+    return text
+
+
 def _format_compact_transcript(
     messages: list[dict[str, Any]],
     *,
@@ -120,14 +174,19 @@ def _format_compact_transcript(
     total = 0
     for msg in reversed(filtered[-max_messages:]):
         text = str(msg.get("content", "")).strip()
-        if not text:
+        indicator = _format_attachment_indicator(msg.get("attachments"))
+        if not text and not indicator:
             continue
-        # Strip bulky fenced code blocks from old turns
-        text = re.sub(r"```[\s\S]*?```", "[código omitido]", text)
-        text = re.sub(r"\s+", " ", text).strip()
-        if len(text) > max_chars_per_msg:
-            text = text[: max_chars_per_msg - 1].rstrip() + "…"
-        entry = f"[{msg.get('sender_label', '?')} (@{msg.get('sender_id', '?')})]: {text}"
+        if text:
+            # Strip bulky fenced code blocks from old turns
+            text = re.sub(r"```[\s\S]*?```", "[código omitido]", text)
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) > max_chars_per_msg:
+                text = text[: max_chars_per_msg - 1].rstrip() + "…"
+            body = f"{text}{indicator}"
+        else:
+            body = indicator.strip()
+        entry = f"[{msg.get('sender_label', '?')} (@{msg.get('sender_id', '?')})]: {body}"
         if total + len(entry) > max_total_chars and lines:
             break
         lines.append(entry)
@@ -313,35 +372,16 @@ class ChatHub:
 
     def _save_persisted_chat(self) -> None:
         with self._lock:
-            path = self._chat_state_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "active_run_id": self.active_run_id,
-                "team_messages": self.team_messages[-300:],
-                "agents": {
-                    aid: {
-                        "session_id": ag.session_id,
-                        "direct_messages": ag.direct_messages[-200:],
-                        "reasoning_log": ag.reasoning_log[-80:],
-                        "tool_log": ag.tool_log[-100:],
-                        "usage": ag.usage,
-                        "context_brief": ag.context_brief,
-                        "scope_files": ag.scope_files,
-                    }
-                    for aid, ag in self.agents.items()
-                },
-            }
-            tmp = path.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp, path)
+            save_workspace_chat(
+                self._chat_state_path(),
+                active_run_id=self.active_run_id,
+                team_messages=self.team_messages,
+                agents=self.agents,
+            )
 
     def _load_persisted_chat(self) -> None:
-        path = self._chat_state_path()
-        if not path.is_file():
-            return
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        data = load_workspace_chat(self._chat_state_path())
+        if data is None:
             return
         self.team_messages = list(data.get("team_messages", []))
         saved_agents = data.get("agents", {})
@@ -464,6 +504,7 @@ class ChatHub:
         tools: list[dict[str, Any]] | None = None,
         usage: dict[str, Any] | None = None,
         mentions: list[str] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         msg = {
             "id": uuid.uuid4().hex[:12],
@@ -476,6 +517,7 @@ class ChatHub:
             "tools": list(tools or []),
             "usage": dict(usage or {}),
             "mentions": list(mentions or []),
+            "attachments": list(attachments or []),
             "timestamp": utc_now_iso(),
         }
         with self._lock:
@@ -489,7 +531,61 @@ class ChatHub:
         self._save_persisted_chat()
         return msg
 
-    def _build_team_prompt(self, agent: LiveAgent, user_content: str, *, mode: str) -> str:
+    def _append_attachment_section(
+        self,
+        prompt: str,
+        attachments: list[dict[str, Any]] | None,
+    ) -> str:
+        """Append the formatted attachment brief once, if attachments exist."""
+        block = format_attachments_for_prompt(self.repo_root, list(attachments or []))
+        if not block.strip():
+            return prompt
+        if block.strip() in prompt:
+            return prompt
+        return f"{prompt.rstrip()}\n\n{block}"
+
+    def _attachments_context_summary(
+        self,
+        attachments: list[dict[str, Any]] | None,
+    ) -> str:
+        """Render a compact attachment list with absolute paths for delegated goals."""
+        items = [att for att in (attachments or []) if isinstance(att, dict)]
+        if not items:
+            return ""
+        lines = ["## Adjuntos del usuario"]
+        for att in items:
+            name = str(att.get("name") or "adjunto").strip() or "adjunto"
+            kind = str(att.get("kind") or "file").strip() or "file"
+            mime_type = str(att.get("mime_type") or "application/octet-stream").strip()
+            try:
+                size = int(att.get("size", 0) or 0)
+            except (TypeError, ValueError):
+                size = 0
+            rel_path = str(att.get("rel_path") or "").strip()
+            path = ""
+            if rel_path:
+                candidate = (self.repo_root / rel_path).resolve()
+                try:
+                    candidate.relative_to(uploads_dir(self.repo_root).resolve())
+                except ValueError:
+                    candidate = None
+                if candidate is not None and candidate.is_file():
+                    path = str(candidate)
+            lines.append(
+                f"- {name} ({kind}, {mime_type}, {size} bytes): "
+                f"{path or '(ruta no disponible)'}"
+            )
+        return "\n".join(lines)
+
+    def _build_team_prompt(
+        self,
+        agent: LiveAgent,
+        user_content: str,
+        *,
+        mode: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
+        attachments = list(attachments or [])
         roster_lines = [
             f"- @{aid} ({ag.label}, rol={ag.role}, estado={ag.status})"
             for aid, ag in self.agents.items()
@@ -501,7 +597,8 @@ class ChatHub:
         else:
             recent = self.team_messages[-10:]
             transcript = "\n".join(
-                f"[{m['sender_label']} (@{m['sender_id']})]: {m['content']}" for m in recent
+                f"[{m['sender_label']} (@{m['sender_id']})]: {_history_message_text(m)}"
+                for m in recent
             )
             snapshot = collect_repo_snapshot(workdir, scope_files=agent.scope_files[:6], max_total_bytes=10_000)
 
@@ -511,14 +608,15 @@ class ChatHub:
             else f"Eres @{agent.agent_id} ({agent.label}, rol={agent.role}) respondiendo en #equipo."
         )
 
-        return (
+        prompt = (
             f"{role_instruction}\n\n"
             f"# Equipo en {self.repo_root.name}\n"
             + "\n".join(roster_lines)
             + f"\n\n# Historial reciente\n{transcript}\n\n"
-            f"# Mensaje actual\n{user_content}\n\n"
+            f"# Mensaje actual\n{_attachment_user_text(user_content, attachments)}\n\n"
             f"{snapshot}\n"
         )
+        return self._append_attachment_section(prompt, attachments)
 
     def _build_team_router_prompt(
         self,
@@ -526,8 +624,10 @@ class ChatHub:
         user_content: str,
         *,
         scout_brief: str = "",
+        attachments: list[dict[str, Any]] | None = None,
     ) -> str:
         """Build a token-minimal Lead router prompt: chat vs cheap scout vs parallel dynamic workers."""
+        attachments = list(attachments or [])
         lead_rules = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
         transcript = _format_compact_transcript(self.team_messages, max_messages=6)
         compact_tree = collect_compact_tree(self.repo_root)
@@ -566,7 +666,7 @@ class ChatHub:
             else ""
         )
 
-        return (
+        prompt = (
             f"{lead_rules}\n\n"
             f"# Coordinador en #equipo ({self.repo_root.name})\n"
             f"Pool dinámico de workers baratos: `{worker_model or worker_spec_name or 'worker'}` "
@@ -578,7 +678,7 @@ class ChatHub:
             "Crea tantos workers dinámicos independientes como convenga (con `worker_role` y `scope_files` disjuntos) "
             'y elige `review_mode`: `"none"` (trivial/docs), `"final"` (defecto, 1 revisión final), o `"per_task"` (crítico).\n\n'
             f"# Historial reciente\n{transcript}\n\n"
-            f"# Mensaje actual del usuario\n{user_content}\n\n"
+            f"# Mensaje actual del usuario\n{_attachment_user_text(user_content, attachments)}\n\n"
             f"{compact_tree}{scout_block}\n\n"
             "# Salida (SOLO JSON válido)\n"
             'Chat:\n```json\n{"mode": "chat", "reply": "Respuesta breve en español"}\n```\n'
@@ -605,8 +705,15 @@ class ChatHub:
             "}\n"
             "```\n"
         )
+        return self._append_attachment_section(prompt, attachments)
 
-    def _build_direct_prompt(self, agent: LiveAgent, user_content: str) -> str:
+    def _build_direct_prompt(
+        self,
+        agent: LiveAgent,
+        user_content: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
+        attachments = list(attachments or [])
         workdir = Path(agent.worktree) if agent.worktree else self.repo_root
         parts = [
             f"Eres el agente @{agent.agent_id} ({agent.label}, rol={agent.role}) trabajando en `{workdir}` (rama `{agent.branch or 'HEAD'}`).",
@@ -615,10 +722,15 @@ class ChatHub:
             parts.append(f"# Contexto / tarea asignada\n{agent.context_brief[:4000]}")
         if not agent.session_id and len(agent.direct_messages) > 1:
             recent = agent.direct_messages[-10:]
-            history_txt = "\n".join(f"[{m['sender_label']}]: {m['content']}" for m in recent)
+            history_txt = "\n".join(
+                f"[{m['sender_label']}]: {_history_message_text(m)}" for m in recent
+            )
             parts.append(f"# Conversación previa 1-a-1\n{history_txt}")
-        parts.append(f"# Mensaje del usuario\n{user_content}")
-        return "\n\n".join(parts) + "\n"
+        parts.append(
+            f"# Mensaje del usuario\n{_attachment_user_text(user_content, attachments)}"
+        )
+        prompt = "\n\n".join(parts) + "\n"
+        return self._append_attachment_section(prompt, attachments)
 
     def _invoke_agent_turn(
         self,
@@ -627,7 +739,10 @@ class ChatHub:
         channel: str,
         prompt: str,
         user_content: str,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
+        attachments = list(attachments or [])
+        prompt = self._append_attachment_section(prompt, attachments)
         lock = self._lock_for_agent(agent_id)
         with lock:
             agent = self.agents.get(agent_id)
@@ -724,9 +839,25 @@ class ChatHub:
                                 ),
                             }
                         )
-                    agent.http_history.append({"role": "user", "content": prompt if channel == "team" else user_content})
+                    if channel == "team":
+                        http_user_content = prompt
+                    else:
+                        http_user_content = _attachment_user_text(user_content, attachments)
+                        attachment_block = format_attachments_for_prompt(
+                            self.repo_root, attachments
+                        )
+                        if attachment_block:
+                            http_user_content = f"{http_user_content}\n\n{attachment_block}"
+                    agent.http_history.append(
+                        {"role": "user", "content": http_user_content}
+                    )
                     http_messages = list(agent.http_history[-20:])
 
+            image_attachments = (
+                build_image_data_uris(self.repo_root, attachments)
+                if attachments
+                else []
+            )
             req = AgentRequest(
                 role="chat",
                 prompt=prompt,
@@ -738,6 +869,7 @@ class ChatHub:
                 session_id=agent.session_id or None,
                 messages=http_messages,
                 on_event=_on_event,
+                attachments=image_attachments,
             )
             resp = adapter.invoke(req)
 
@@ -777,10 +909,18 @@ class ChatHub:
                 usage=agent.usage,
             )
 
-    def send_direct_message(self, agent_id: str, content: str, *, async_exec: bool = True) -> dict[str, Any]:
+    def send_direct_message(
+        self,
+        agent_id: str,
+        content: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        async_exec: bool = True,
+    ) -> dict[str, Any]:
         """Post a user message to an agent's 1-on-1 chat and trigger its reply."""
+        resolved_attachments = resolve_attachments(self.repo_root, attachments)
         content = content.strip()
-        if not content:
+        if not content and not resolved_attachments:
             raise ValueError("El mensaje no puede estar vacío.")
         if agent_id not in self.agents:
             raise KeyError(f"Agente desconocido: {agent_id}")
@@ -791,8 +931,11 @@ class ChatHub:
             sender_label="Tú",
             sender_role="user",
             content=content,
+            attachments=resolved_attachments,
         )
-        prompt = self._build_direct_prompt(self.agents[agent_id], content)
+        prompt = self._build_direct_prompt(
+            self.agents[agent_id], content, attachments=resolved_attachments
+        )
 
         def _work() -> None:
             self._invoke_agent_turn(
@@ -800,6 +943,7 @@ class ChatHub:
                 channel=f"agent:{agent_id}",
                 prompt=prompt,
                 user_content=content,
+                attachments=resolved_attachments,
             )
 
         if async_exec:
@@ -815,8 +959,10 @@ class ChatHub:
         questions: list[str],
         paths: list[str],
         answer_directly: bool,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Run a cheap read-only Scout worker so the frontier Lead never reads bulky files."""
+        attachments = list(attachments or [])
         worker_spec_name = self.config.roles.get("worker") or next(iter(self.config.agents))
         spec = self.config.agents[worker_spec_name]
         adapter = create_adapter(spec)
@@ -838,12 +984,13 @@ class ChatHub:
         compact_tree = collect_compact_tree(self.repo_root)
         prompt = build_scout_brief(
             role_prompt=role_prompt,
-            goal=user_content,
+            goal=_attachment_user_text(user_content, attachments),
             questions=questions,
             paths=paths,
             repo_tree=compact_tree,
             answer_directly=answer_directly,
         )
+        prompt = self._append_attachment_section(prompt, attachments)
         prompt_dir = self.repo_root / ".agent-team" / "chat-prompts"
         prompt_dir.mkdir(parents=True, exist_ok=True)
         prompt_file = prompt_dir / f"scout-{turn_id}.md"
@@ -880,6 +1027,11 @@ class ChatHub:
                 attempt=1,
                 allow_file_edits=False,
                 on_event=_on_event,
+                attachments=(
+                    build_image_data_uris(self.repo_root, attachments)
+                    if attachments
+                    else []
+                ),
             )
         )
         final_reasoning = resp.reasoning or "".join(stream_reasoning)
@@ -908,10 +1060,12 @@ class ChatHub:
         user_content: str,
         *,
         allow_delegation: bool,
+        attachments: list[dict[str, Any]] | None = None,
         scout_brief: str = "",
         prior_lead_usage: dict[str, Any] | None = None,
     ) -> None:
         """Let the Lead decide seamlessly between chat, cheap scout offload, or parallel dynamic workers."""
+        attachments = list(attachments or [])
         lock = self._lock_for_agent(lead_id)
         plan_to_execute: tuple[str, list[TaskSpec]] | None = None
         review_mode_choice: str | None = None
@@ -926,7 +1080,12 @@ class ChatHub:
             spec = self._resolve_spec(agent)
             adapter = create_adapter(spec)
             turn_id = uuid.uuid4().hex[:10]
-            prompt = self._build_team_router_prompt(agent, user_content, scout_brief=scout_brief)
+            prompt = self._build_team_router_prompt(
+                agent,
+                user_content,
+                scout_brief=scout_brief,
+                attachments=attachments,
+            )
 
             prompt_dir = self.repo_root / ".agent-team" / "chat-prompts"
             prompt_dir.mkdir(parents=True, exist_ok=True)
@@ -968,6 +1127,11 @@ class ChatHub:
                 attempt=1,
                 allow_file_edits=False,
                 on_event=_on_event,
+                attachments=(
+                    build_image_data_uris(self.repo_root, attachments)
+                    if attachments
+                    else []
+                ),
             )
             resp = adapter.invoke(req)
 
@@ -1082,12 +1246,14 @@ class ChatHub:
                 questions=scout_request["questions"],
                 paths=scout_request["paths"],
                 answer_directly=answer_directly,
+                attachments=attachments,
             )
             if not answer_directly and findings:
                 self._run_team_router_turn(
                     lead_id,
                     user_content,
                     allow_delegation=allow_delegation,
+                    attachments=attachments,
                     scout_brief=findings,
                     prior_lead_usage=combined_lead_usage,
                 )
@@ -1095,8 +1261,12 @@ class ChatHub:
 
         if plan_to_execute is not None:
             try:
+                goal = _attachment_user_text(user_content, attachments)
+                attachment_summary = self._attachments_context_summary(attachments)
+                if attachment_summary:
+                    goal = f"{goal}\n\n{attachment_summary}"
                 self.start_run(
-                    user_content,
+                    goal,
                     preset="lead-workers",
                     dry_run=self.dry_run,
                     async_exec=False,
@@ -1126,6 +1296,7 @@ class ChatHub:
                         self.agents[dt],
                         f"El líder (@{lead_id}) te delegó en #equipo:\n{chat_reply_msg['content']}",
                         mode="mention",
+                        attachments=attachments,
                     )
                     futs.append(
                         self._pool.submit(
@@ -1134,6 +1305,7 @@ class ChatHub:
                             channel="team",
                             prompt=sub_prompt,
                             user_content=str(chat_reply_msg["content"]),
+                            attachments=attachments,
                         )
                     )
                 for f in futs:
@@ -1143,13 +1315,15 @@ class ChatHub:
         self,
         content: str,
         *,
+        attachments: list[dict[str, Any]] | None = None,
         allow_delegation: bool = True,
         auto_execute: bool = True,
         async_exec: bool = True,
     ) -> dict[str, Any]:
         """Post a message to `#equipo`; auto-orchestrates worktrees when changes are requested."""
+        resolved_attachments = resolve_attachments(self.repo_root, attachments)
         content = content.strip()
-        if not content:
+        if not content and not resolved_attachments:
             raise ValueError("El mensaje no puede estar vacío.")
 
         lead_id = "lead" if "lead" in self.agents else next(iter(self.agents), "")
@@ -1173,6 +1347,7 @@ class ChatHub:
             sender_role="user",
             content=content,
             mentions=targets,
+            attachments=resolved_attachments,
         )
 
         def _dispatch() -> None:
@@ -1183,15 +1358,22 @@ class ChatHub:
                         lead_target,
                         content,
                         allow_delegation=allow_delegation,
+                        attachments=resolved_attachments,
                     )
                     return
 
-                prompt = self._build_team_prompt(self.agents[lead_target], content, mode="lead")
+                prompt = self._build_team_prompt(
+                    self.agents[lead_target],
+                    content,
+                    mode="lead",
+                    attachments=resolved_attachments,
+                )
                 reply = self._invoke_agent_turn(
                     lead_target,
                     channel="team",
                     prompt=prompt,
                     user_content=content,
+                    attachments=resolved_attachments,
                 )
                 if allow_delegation and reply and reply.get("content"):
                     sub_mode, sub_targets = parse_team_mentions(
@@ -1205,6 +1387,7 @@ class ChatHub:
                                 self.agents[dt],
                                 f"El líder (@{lead_target}) te delegó en #equipo:\n{reply['content']}",
                                 mode="mention",
+                                attachments=resolved_attachments,
                             )
                             futs.append(
                                 self._pool.submit(
@@ -1213,6 +1396,7 @@ class ChatHub:
                                     channel="team",
                                     prompt=sub_prompt,
                                     user_content=str(reply["content"]),
+                                    attachments=resolved_attachments,
                                 )
                             )
                         for f in futs:
@@ -1221,7 +1405,12 @@ class ChatHub:
 
             futs = []
             for tid in targets:
-                prompt = self._build_team_prompt(self.agents[tid], content, mode=mode)
+                prompt = self._build_team_prompt(
+                    self.agents[tid],
+                    content,
+                    mode=mode,
+                    attachments=resolved_attachments,
+                )
                 futs.append(
                     self._pool.submit(
                         self._invoke_agent_turn,
@@ -1229,6 +1418,7 @@ class ChatHub:
                         channel="team",
                         prompt=prompt,
                         user_content=content,
+                        attachments=resolved_attachments,
                     )
                 )
             for f in futs:
