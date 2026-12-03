@@ -1118,7 +1118,6 @@ class WebUIAttachmentContractTests(unittest.TestCase):
             "composerAttachments",
             "dropOverlay",
             "voiceBtn",
-            "voiceLang",
             "voiceStatus",
             "imageLightbox",
             "lightboxImg",
@@ -1127,13 +1126,13 @@ class WebUIAttachmentContractTests(unittest.TestCase):
             "lightboxClose",
         }
         self.assertEqual(sorted(required_ids - html_ids), [])
-        for removed_id in ("delegationToggle", "photoBtn", "photoInput", "attachBtn"):
+        for removed_id in ("delegationToggle", "photoBtn", "photoInput", "attachBtn", "voiceLang"):
             with self.subTest(removed_id=removed_id):
                 self.assertNotIn(removed_id, html_ids)
         self.assertRegex(html, r'<input[^>]*id="attachmentInput"[^>]*multiple')
         self.assertIn('id="voiceBtn"', html)
         self.assertIn('aria-pressed="false"', html)
-        self.assertIn('<option value="es-ES" selected>', html)
+        self.assertNotIn("voice-lang-select", html)
         self.assertIn('id="imageLightbox"', html)
         self.assertIn('role="dialog"', html)
         self.assertIn("<script src=\"/ui_helpers.js\"></script>", html)
@@ -1169,8 +1168,8 @@ class WebUIAttachmentContractTests(unittest.TestCase):
             "stopDictation",
             "appendDictationText",
             "voiceStatus",
-            "voiceLang",
-            "VOICE_LANG_STORAGE_KEY",
+            "getVoiceLang",
+            "navigator.language",
             "attachments: readyAttachments.map((a) => a.meta.id)",
             "renderAttachmentsHtml",
             "isSafeAttachmentUrl",
@@ -1178,6 +1177,8 @@ class WebUIAttachmentContractTests(unittest.TestCase):
         for token in required_tokens:
             with self.subTest(token=token):
                 self.assertIn(token, app_js)
+        self.assertNotIn("voiceLang", app_js)
+        self.assertNotIn("VOICE_LANG_STORAGE_KEY", app_js)
 
         # Attachment IDs, not raw files, must be sent to the chat endpoints.
         self.assertIn('"/api/chat/team"', app_js)
@@ -1220,7 +1221,6 @@ class WebUIAttachmentContractTests(unittest.TestCase):
             ".voice-status",
             ".voice-pulse",
             "#voiceBtn.is-recording",
-            ".voice-lang-select",
             ".msg-attachments",
             ".msg-attachment-image",
             ".attachment-image-btn",
@@ -1233,6 +1233,7 @@ class WebUIAttachmentContractTests(unittest.TestCase):
         for token in required_tokens:
             with self.subTest(token=token):
                 self.assertIn(token, css)
+        self.assertNotIn(".voice-lang-select", css)
         self.assertIn("@keyframes voice-recording-pulse", css)
         self.assertIn("@media", css)
 

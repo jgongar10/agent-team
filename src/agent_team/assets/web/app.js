@@ -36,7 +36,6 @@
   const AUTO_RELOAD_TOAST_MS = 4500;
   const MAX_ATTACHMENTS = 10;
   const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-  const VOICE_LANG_STORAGE_KEY = "agent_team_voice_lang";
   const DEFAULT_VOICE_LANG = "es-ES";
 
   const state = {
@@ -134,7 +133,6 @@
     menuAddGithubRepoBtn: document.getElementById("menuAddGithubRepoBtn"),
     attachmentInput: document.getElementById("attachmentInput"),
     voiceBtn: document.getElementById("voiceBtn"),
-    voiceLang: document.getElementById("voiceLang"),
     voiceStatus: document.getElementById("voiceStatus"),
     sendBtn: document.getElementById("sendBtn"),
     imageLightbox: document.getElementById("imageLightbox"),
@@ -1547,8 +1545,12 @@
   }
 
   function getVoiceLang() {
-    const value = els.voiceLang && els.voiceLang.value ? String(els.voiceLang.value) : "";
-    return value || DEFAULT_VOICE_LANG;
+    const browserLang = typeof navigator !== "undefined" && navigator.language ? String(navigator.language) : "";
+    const docLang =
+      typeof document !== "undefined" && document.documentElement && document.documentElement.lang
+        ? String(document.documentElement.lang)
+        : "";
+    return browserLang || docLang || DEFAULT_VOICE_LANG;
   }
 
   function showVoiceStatus(message, options = {}) {
@@ -1692,24 +1694,6 @@
     }
   }
 
-  function initVoiceLanguage() {
-    if (!els.voiceLang) return;
-    let stored = "";
-    try {
-      stored = window.localStorage.getItem(VOICE_LANG_STORAGE_KEY) || "";
-    } catch (_err) {
-      stored = "";
-    }
-    const options = Array.from(els.voiceLang.options || []).map((option) => option.value);
-    const initial = options.includes(stored) ? stored : DEFAULT_VOICE_LANG;
-    if (options.includes(initial)) els.voiceLang.value = initial;
-    try {
-      window.localStorage.setItem(VOICE_LANG_STORAGE_KEY, els.voiceLang.value || initial);
-    } catch (_err) {
-      // Private browsing may reject localStorage writes.
-    }
-  }
-
   function isComposerAddMenuOpen() {
     return Boolean(
       els.composerAddMenu &&
@@ -1739,7 +1723,6 @@
   }
 
   function initMultimodalComposer() {
-    initVoiceLanguage();
     renderComposerAttachments();
 
     on(els.composerAddBtn, "click", (ev) => {
@@ -1794,20 +1777,6 @@
     on(els.voiceBtn, "click", () => {
       if (voice.listening) stopDictation();
       else startDictation();
-    });
-    on(els.voiceLang, "change", () => {
-      try {
-        window.localStorage.setItem(VOICE_LANG_STORAGE_KEY, getVoiceLang());
-      } catch (_err) {
-        // Private browsing may reject localStorage writes.
-      }
-      if (voice.recognition) {
-        try {
-          voice.recognition.lang = getVoiceLang();
-        } catch (_err) {
-          // Some browsers expose a read-only lang implementation.
-        }
-      }
     });
 
     on(els.messageStream, "click", (ev) => {
