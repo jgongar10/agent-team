@@ -3,6 +3,8 @@
 
   const NEAR_BOTTOM_PX = 80;
   const COMPOSER_MAX_HEIGHT = 180;
+  const AUTO_RELOAD_DELAY_MS = 1500;
+  const AUTO_RELOAD_TOAST_MS = 4500;
 
   const state = {
     repoName: "",
@@ -24,6 +26,8 @@
     forceScroll: false,
     suppressScrollButtonUntil: 0,
     eventSource: null,
+    autoReloadTimer: null,
+    autoReloadNoticeEl: null,
   };
 
   const els = {
@@ -159,13 +163,33 @@
   }
 
   // ---------------------------------------------------------------- Toasts
-  function toast(message, tone = "info") {
-    if (!els.toastContainer) return;
+  function toast(message, tone = "info", opts = {}) {
+    if (!els.toastContainer) return null;
+    const options = opts && typeof opts === "object" ? opts : {};
     const node = document.createElement("div");
     node.className = `toast toast-${tone}`;
-    node.textContent = String(message ?? "");
+    const text = document.createElement("span");
+    text.className = "toast-text";
+    text.textContent = String(message ?? "");
+    node.appendChild(text);
+
+    if (options.actionLabel && typeof options.onAction === "function") {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = "btn-ghost btn-compact toast-action";
+      action.textContent = String(options.actionLabel);
+      action.addEventListener("click", () => {
+        node.remove();
+        options.onAction();
+      });
+      node.appendChild(action);
+    }
+
     els.toastContainer.appendChild(node);
-    window.setTimeout(() => node.remove(), 3800);
+    const duration = Number(options.duration);
+    const ttl = Number.isFinite(duration) ? duration : 3800;
+    if (ttl > 0) window.setTimeout(() => node.remove(), ttl);
+    return node;
   }
 
   async function copyText(text, okMessage) {
@@ -779,6 +803,139 @@
     input.style.height = `${Math.max(24, Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT))}px`;
   }
 
+  // ---------------------------------------------------------------- Auto-apply & live reload
+  function composerHasUnsentDraft() {
+    return Boolean(els.composerInput && String(els.composerInput.value || "").trim());
+  }
+
+  function shortCommitSha(value) {
+    const sha = String(value || "").trim();
+    return sha ? sha.slice(0, 7) : "";
+  }
+
+  function autoMergeBranch(payload) {
+    const p = payload || {};
+    return String(p.target_branch || p.merged_to_branch || p.branch || p.branch_to_push || "").trim();
+  }
+
+  function autoMergeSha(payload) {
+    const p = payload || {};
+    return shortCommitSha(p.commit_sha || p.merge_commit_sha || p.commit);
+  }
+
+  function autoApplyError(payload) {
+    const raw = String((payload && (payload.error || payload.message)) || "").trim();
+    if (!raw) return "";
+    return raw.length > 160 ? `${raw.slice(0, 159)}…` : raw;
+  }
+
+  function cancelAutoReload() {
+    if (state.autoReloadTimer) {
+      window.clearTimeout(state.autoReloadTimer);
+      state.autoReloadTimer = null;
+    }
+  }
+
+  function clearAutoReloadNotice() {
+    if (state.autoReloadNoticeEl) {
+      state.autoReloadNoticeEl.remove();
+      state.autoReloadNoticeEl = null;
+    }
+  }
+
+  function showManualReloadNotice(payload, reason) {
+    const branch = autoMergeBranch(payload);
+    const sha = autoMergeSha(payload);
+    const target = branch ? ` en ${branch}` : "";
+    const suffix = sha ? ` (${sha})` : "";
+    const detail =
+      reason === "draft"
+        ? "Tienes texto sin enviar; recarga cuando quieras para ver la interfaz actualizada."
+        : "Recarga cuando quieras para ver la interfaz actualizada.";
+    cancelAutoReload();
+    clearAutoReloadNotice();
+    state.autoReloadNoticeEl = toast(`Cambios aplicados${target}${suffix}. ${detail}`, "warning", {
+      duration: 0,
+      actionLabel: "Recargar ahora",
+      onAction: () => {
+        state.autoReloadNoticeEl = null;
+        window.location.reload();
+      },
+    });
+  }
+
+  function scheduleAutoReload(payload) {
+    if (state.autoReloadTimer) return;
+    if (composerHasUnsentDraft()) {
+      showManualReloadNotice(payload, "draft");
+      return;
+    }
+    state.autoReloadTimer = window.setTimeout(() => {
+      state.autoReloadTimer = null;
+      if (composerHasUnsentDraft()) {
+        showManualReloadNotice(payload, "draft");
+        return;
+      }
+      window.location.reload();
+    }, AUTO_RELOAD_DELAY_MS);
+  }
+
+  function handleRunAutoMerged(payload) {
+    const p = payload || {};
+    const branch = autoMergeBranch(p);
+    const sha = autoMergeSha(p);
+    const target = branch ? ` en ${branch}` : "";
+    const suffix = sha ? ` (${sha})` : "";
+    fetchState().catch(() => {});
+    if (composerHasUnsentDraft()) {
+      showManualReloadNotice(p, "draft");
+      return;
+    }
+    if (p.reload_recommended === false) {
+      showManualReloadNotice(p, "manual");
+      return;
+    }
+    if (state.autoReloadTimer) return;
+    clearAutoReloadNotice();
+    toast(`Cambios aplicados${target}${suffix}. Actualizando interfaz…`, "success", {
+      duration: AUTO_RELOAD_TOAST_MS,
+    });
+    scheduleAutoReload(p);
+  }
+
+  function handleRunAutoMergeFailed(payload) {
+    const p = payload || {};
+    const branch = String(p.target_branch || p.integration_branch || "").trim();
+    const where = branch ? ` en ${branch}` : "";
+    const detail = autoApplyError(p);
+    const message = detail
+      ? `No se pudieron aplicar los cambios automáticamente${where}. ${detail}`
+      : `No se pudieron aplicar los cambios automáticamente${where}. La rama de integración queda disponible para fusionarla manualmente.`;
+    toast(message, "error", { duration: 6500 });
+    fetchState().catch(() => {});
+  }
+
+  function handleRunAutoPushed(payload) {
+    const p = payload || {};
+    const branch = String(p.branch || p.branch_to_push || p.target_branch || "").trim();
+    const remote = String(p.remote || "origin").trim() || "origin";
+    toast(branch ? `Rama ${branch} publicada en ${remote}.` : `Rama publicada en ${remote}.`, "success");
+    fetchState().catch(() => {});
+  }
+
+  function handleRunAutoPushFailed(payload) {
+    const p = payload || {};
+    const branch = String(p.branch || p.branch_to_push || p.target_branch || "").trim();
+    const remote = String(p.remote || "").trim();
+    const detail = autoApplyError(p);
+    const remoteText = remote ? ` en ${remote}` : "";
+    const message = detail
+      ? `No se pudo publicar la rama${branch ? ` ${branch}` : ""}${remoteText}. ${detail}`
+      : `No se pudo publicar la rama${branch ? ` ${branch}` : ""}${remoteText}.`;
+    toast(message, "error", { duration: 6500 });
+    fetchState().catch(() => {});
+  }
+
   // ---------------------------------------------------------------- SSE
   function connectSSE() {
     if (state.eventSource) {
@@ -860,6 +1017,11 @@
       }
       fetchState().catch(() => {});
     });
+
+    handle("run_auto_merged", handleRunAutoMerged);
+    handle("run_auto_merge_failed", handleRunAutoMergeFailed);
+    handle("run_auto_pushed", handleRunAutoPushed);
+    handle("run_auto_push_failed", handleRunAutoPushFailed);
 
     handle("config_updated", () => {
       modelsState.configView = null;
