@@ -160,20 +160,6 @@
     copyDiffBtn: document.getElementById("copyDiffBtn"),
     refreshDiffBtn: document.getElementById("refreshDiffBtn"),
     closeDiffModalBtn: document.getElementById("closeDiffModalBtn"),
-    projectPickerBtn: document.getElementById("projectPickerBtn"),
-    projectModal: document.getElementById("projectModal"),
-    closeProjectModalBtn: document.getElementById("closeProjectModalBtn"),
-    cancelProjectModalBtn: document.getElementById("cancelProjectModalBtn"),
-    activeProjectRow: document.getElementById("activeProjectRow"),
-    recentProjectsList: document.getElementById("recentProjectsList"),
-    siblingProjectsList: document.getElementById("siblingProjectsList"),
-    browseUpBtn: document.getElementById("browseUpBtn"),
-    browsePathLabel: document.getElementById("browsePathLabel"),
-    browseList: document.getElementById("browseList"),
-    manualPathForm: document.getElementById("manualPathForm"),
-    manualPathInput: document.getElementById("manualPathInput"),
-    useBrowsePathBtn: document.getElementById("useBrowsePathBtn"),
-    projectModalError: document.getElementById("projectModalError"),
     toastContainer: document.getElementById("toastContainer"),
   };
 
@@ -1153,8 +1139,10 @@
     state.teamMessages = data.team_messages || [];
     if (!state.unreadByChannel.team) state.unreadByChannel.team = 0;
 
-    els.repoName.textContent = state.repoName;
-    els.projectPickerBtn.title = state.repoRoot ? `Cambiar proyecto · ${state.repoRoot}` : "Cambiar proyecto";
+    if (els.repoName) {
+      els.repoName.textContent = state.repoName || "…";
+      els.repoName.title = state.repoRoot || "";
+    }
 
     if (state.activeChannel.startsWith("agent:")) {
       const aid = state.activeChannel.slice("agent:".length);
@@ -2147,88 +2135,7 @@
     });
   }
 
-  // ---------------------------------------------------------------- Project switcher
-  const projectView = { browsePath: "", browseParent: "" };
-  const showProjectError = (msg) => {
-    els.projectModalError.textContent = msg || "No se pudo cambiar de proyecto.";
-    els.projectModalError.classList.remove("hidden");
-  };
-  const hideProjectError = () => els.projectModalError.classList.add("hidden");
-
-  function projectBadges(p) {
-    const out = [];
-    if (p.is_git) out.push('<span class="badge badge-git">git</span>');
-    if (p.has_team_config) out.push('<span class="badge badge-team">team.toml</span>');
-    return out.join("");
-  }
-
-  function renderProjectRows(container, list, emptyText) {
-    if (!list || !list.length) {
-      container.innerHTML = `<div class="empty-inline">${esc(emptyText)}</div>`;
-      return;
-    }
-    container.innerHTML = list.map((p) => {
-      const current = p.path === state.repoRoot;
-      return `
-        <button class="project-row ${current ? "current" : ""}" data-select="${esc(p.path)}" type="button" ${current ? "disabled" : ""}>
-          <span class="project-row-main">
-            <span class="project-row-name">${esc(p.name || p.path)}</span>
-            <span class="project-row-path">${esc(p.path)}</span>
-          </span>
-          <span class="project-row-badges">${projectBadges(p)}${current ? '<span class="badge badge-current">activo</span>' : ""}</span>
-        </button>`;
-    }).join("");
-    container.querySelectorAll("[data-select]").forEach((btn) => {
-      btn.addEventListener("click", () => selectProject(btn.dataset.select));
-    });
-  }
-
-  async function refreshProjectLists() {
-    const res = await fetch("/api/projects");
-    const data = await res.json();
-    if (!res.ok) { showProjectError(data.error); return; }
-    const active = data.active || {};
-    els.activeProjectRow.innerHTML = `
-      <div class="project-active-card">
-        <span class="project-row-name">${esc(active.name || state.repoName)}</span>
-        <span class="project-row-path">${esc(active.path || state.repoRoot)}</span>
-        <span class="project-row-badges">${projectBadges(active)}</span>
-      </div>`;
-    renderProjectRows(els.recentProjectsList, data.recent || [], "Todavía no has abierto otros proyectos.");
-    renderProjectRows(els.siblingProjectsList, data.siblings || [], "No se detectaron repos git hermanos.");
-  }
-
-  async function browseTo(path) {
-    hideProjectError();
-    els.browseList.innerHTML = '<div class="empty-inline">Cargando…</div>';
-    try {
-      const res = await fetch(`/api/projects/browse?path=${encodeURIComponent(path)}`);
-      const data = await res.json();
-      if (!res.ok) { showProjectError(data.error); return; }
-      projectView.browsePath = data.path || path;
-      projectView.browseParent = data.parent || "";
-      els.browsePathLabel.textContent = data.path || path;
-      els.browseUpBtn.disabled = !data.parent || data.parent === data.path;
-      els.useBrowsePathBtn.disabled = !data.is_git || data.path === state.repoRoot;
-      const entries = data.entries || [];
-      els.browseList.innerHTML = entries.length
-        ? entries.map((e) => `
-          <div class="project-row browse-row">
-            <button class="project-row-main" data-browse="${esc(e.path)}" type="button">
-              <span class="project-row-name">${esc(e.name)}</span>
-              <span class="project-row-path">${esc(e.path)}</span>
-            </button>
-            <span class="project-row-badges">${projectBadges(e)}</span>
-            ${e.is_git ? `<button class="btn-ghost project-row-action" data-select="${esc(e.path)}" type="button">Usar</button>` : ""}
-          </div>`).join("")
-        : '<div class="empty-inline">Sin subcarpetas visibles.</div>';
-      els.browseList.querySelectorAll("[data-browse]").forEach((b) => b.addEventListener("click", () => browseTo(b.dataset.browse)));
-      els.browseList.querySelectorAll("[data-select]").forEach((b) => b.addEventListener("click", () => selectProject(b.dataset.select)));
-    } catch (err) {
-      showProjectError(`Error de red: ${err}`);
-    }
-  }
-
+  // ---------------------------------------------------------------- Workspace refresh
   async function refreshWorkspaceAfterProjectSwitch(nextState) {
     state.liveStreams = {};
     state.liveReasoningByAgent = {};
@@ -2242,26 +2149,6 @@
       await fetchState();
     }
     connectSSE();
-    if (els.projectModal && !els.projectModal.classList.contains("hidden")) {
-      refreshProjectLists().catch(() => {});
-    }
-  }
-
-  async function selectProject(path) {
-    hideProjectError();
-    try {
-      const res = await fetch("/api/projects/select", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path }),
-      });
-      const data = await res.json();
-      if (!res.ok) { showProjectError(data.error); return; }
-      els.projectModal.classList.add("hidden");
-      await refreshWorkspaceAfterProjectSwitch(data.state);
-    } catch (err) {
-      showProjectError(`Error de red: ${err}`);
-    }
   }
 
   // ---------------------------------------------------------------- GitHub Repo Modal
@@ -2437,20 +2324,6 @@
       updateComposerControls();
     }
   });
-
-  on(els.projectPickerBtn, "click", () => {
-    els.projectModal.classList.remove("hidden");
-    hideProjectError();
-    els.manualPathInput.value = "";
-    refreshProjectLists().catch((e) => showProjectError(String(e)));
-    browseTo(state.repoRoot || ".");
-  });
-  on(els.closeProjectModalBtn, "click", () => els.projectModal.classList.add("hidden"));
-  on(els.cancelProjectModalBtn, "click", () => els.projectModal.classList.add("hidden"));
-  on(els.projectModal, "click", (ev) => { if (ev.target === els.projectModal) els.projectModal.classList.add("hidden"); });
-  on(els.browseUpBtn, "click", () => { if (projectView.browseParent) browseTo(projectView.browseParent); });
-  on(els.useBrowsePathBtn, "click", () => { if (projectView.browsePath) selectProject(projectView.browsePath); });
-  on(els.manualPathForm, "submit", (ev) => { ev.preventDefault(); const p = els.manualPathInput.value.trim(); if (p) browseTo(p); });
 
   on(els.closeGithubRepoModalBtn, "click", closeGithubRepoModal);
   on(els.cancelGithubRepoModalBtn, "click", closeGithubRepoModal);
@@ -3787,7 +3660,6 @@
     closeDiffModal();
     closeModelPopover();
     closeGithubRepoModal();
-    els.projectModal.classList.add("hidden");
   });
 
   on(els.relayPill, "click", () => {
