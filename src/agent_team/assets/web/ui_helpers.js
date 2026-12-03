@@ -353,6 +353,282 @@
     return PROVIDER_ICONS[k] || PROVIDER_ICONS.mock;
   }
 
+  const USAGE_LEVELS = ["ok", "warn", "critical", "muted"];
+
+  function usagePercent(value) {
+    if (value == null || value === "") return null;
+    const raw = typeof value === "string" ? value.replace(/[%\s]/g, "") : value;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return null;
+    return Math.min(100, Math.max(0, num));
+  }
+
+  function usageLevelFromRemaining(remaining) {
+    const pct = usagePercent(remaining);
+    if (pct == null) return "muted";
+    if (pct <= 15) return "critical";
+    if (pct <= 35) return "warn";
+    return "ok";
+  }
+
+  function normalizeUsageLevel(level, remaining) {
+    const key = String(level || "").trim().toLowerCase();
+    return USAGE_LEVELS.includes(key) ? key : usageLevelFromRemaining(remaining);
+  }
+
+  function formatUsageWindowLabel(rawWindow) {
+    const raw = String(rawWindow ?? "").trim();
+    if (!raw) return "";
+    const key = raw.toLowerCase().replace(/\s+/g, " ").replace(/\*+$/g, "").trim();
+    if (/^5\s*(h|hr|hrs|hour|hours)$/.test(key) || /^5\s*horas?$/.test(key)) return "5 horas";
+    if (/^weekly\b/.test(key) || /^7\s*(d|day|days)$/.test(key) || /^7\s*d[ií]as?$/.test(key)) return "Semanal";
+    return raw;
+  }
+
+  function formatUsagePercent(value) {
+    const pct = usagePercent(value);
+    if (pct == null) return "";
+    const rounded = Math.round(pct * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  }
+
+  function formatUsageCompact(value) {
+    const num = Math.max(0, Number(value) || 0);
+    if (num >= 1e6) return `${Math.round((num / 1e6) * 10) / 10}M`.replace(".0M", "M");
+    if (num >= 1000) return `${Math.round((num / 1000) * 10) / 10}k`.replace(".0k", "k");
+    return String(Math.round(num));
+  }
+
+  function formatSvgNumber(value) {
+    return String(Math.round(Number(value) * 100) / 100);
+  }
+
+  function renderProviderIconSvg(icon, size = 14) {
+    const numeric = Number(size);
+    const px = Number.isFinite(numeric) && numeric > 0 ? Math.round(numeric * 10) / 10 : 14;
+    const key = String(icon || "").trim().toLowerCase();
+    const common = `width="${px}" height="${px}" aria-hidden="true" focusable="false"`;
+
+    if (key === "gemini" || key === "antigravity") {
+      return `<svg ${common} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-gemini"><path d="M12 1.8c.55 5.55 4.65 9.65 10.2 10.2-5.55.55-9.65 4.65-10.2 10.2-.55-5.55-4.65-9.65-10.2-10.2C7.35 11.45 11.45 7.35 12 1.8Z" fill="#9b72cb"/></svg>`;
+    }
+    if (key === "opencode" || key === "open-code" || key === "open code") {
+      return `<svg ${common} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><rect x="3.4" y="2.4" width="17.2" height="19.2" rx="2.6" stroke="#e4e4e7" stroke-width="1.9"/><rect x="8.1" y="7" width="7.8" height="10" rx="1.1" fill="#71717a"/><rect x="10.15" y="9.35" width="3.7" height="5.3" rx="0.6" fill="#e4e4e7"/></svg>`;
+    }
+    if (key === "gauge" || key === "usage" || key === "dial") {
+      return `<svg ${common} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="provider-icon-svg provider-icon-gauge"><path d="M4.2 18.2a8.9 8.9 0 1 1 15.6 0"/><path d="M12 13.6l3.6-3.6"/><circle cx="12" cy="14.2" r="1.3" fill="currentColor" stroke="none"/></svg>`;
+    }
+
+    const base = iconForProvider(key);
+    return base.replace("<svg ", `<svg ${common} `);
+  }
+
+  function usageAccountIcon(account) {
+    const icon = String((account && account.icon) || "").trim().toLowerCase();
+    if (icon) return icon;
+    const provider = String((account && account.provider) || "").trim().toLowerCase();
+    return provider === "opencode" ? "opencode" : "gemini";
+  }
+
+  function usageProviderLabel(provider) {
+    const key = String(provider || "").trim().toLowerCase();
+    const map = {
+      antigravity: "Gemini",
+      gemini: "Gemini",
+      opencode: "OpenCode",
+      claude: "Claude",
+      anthropic: "Claude",
+      codex: "OpenAI",
+      openai: "OpenAI",
+      ollama: "Ollama",
+      openrouter: "OpenRouter",
+      aider: "Aider",
+    };
+    return map[key] || (key ? key.charAt(0).toUpperCase() + key.slice(1) : "Cuenta");
+  }
+
+  function usageAccountTitle(account) {
+    const acc = account && typeof account === "object" ? account : {};
+    const explicit = String(acc.label || "").trim();
+    if (explicit) return explicit;
+    const providerLabel = usageProviderLabel(acc.provider);
+    const name = String(acc.account_name || acc.account_label || "").trim();
+    if (name) {
+      return name.toLowerCase().includes(providerLabel.toLowerCase()) ? name : `${providerLabel} · ${name}`;
+    }
+    const title = String(acc.title || "").trim();
+    return title || providerLabel;
+  }
+
+  function usageRingCircle(ring, radius, strokeWidth) {
+    const entry = ring && typeof ring === "object" ? ring : {};
+    const pct = usagePercent(entry.remaining);
+    const level = normalizeUsageLevel(entry.level, pct);
+    const circumference = 2 * Math.PI * radius;
+    const visible = pct == null ? 0 : pct;
+    const offset = circumference * (1 - visible / 100);
+    const hidden = pct == null || pct <= 0;
+    const ringId = entry.id ? ` data-ring-id="${esc(entry.id)}"` : "";
+    return (
+      `<circle class="usage-ring-track" cx="18" cy="18" r="${radius}" fill="none" stroke-width="${strokeWidth}"${ringId}/>` +
+      `<circle class="usage-ring-arc level-${level}" cx="18" cy="18" r="${radius}" fill="none" stroke-width="${strokeWidth}" stroke-linecap="round" transform="rotate(-90 18 18)" stroke-dasharray="${formatSvgNumber(circumference)}" stroke-dashoffset="${formatSvgNumber(offset)}"${ringId}${hidden ? ' opacity="0"' : ""}/>`
+    );
+  }
+
+  function renderUsageRingSvg(account) {
+    const acc = account && typeof account === "object" ? account : {};
+    const rings = Array.isArray(acc.rings) ? acc.rings : [];
+    const dual = rings.length >= 2;
+    const specs = dual
+      ? [
+          { ring: rings[0], radius: 15.5, strokeWidth: 2.6 },
+          { ring: rings[1], radius: 11.5, strokeWidth: 2.6 },
+        ]
+      : [{ ring: rings[0] || null, radius: 14.5, strokeWidth: 2.8 }];
+    const iconSize = dual ? 12 : 14;
+    const iconOffset = (36 - iconSize) / 2;
+    const circles = specs
+      .map((spec) => usageRingCircle(spec.ring, spec.radius, spec.strokeWidth))
+      .join("");
+    return `<svg class="usage-ring-svg" width="32" height="32" viewBox="0 0 36 36" fill="none" aria-hidden="true" focusable="false">${circles}<g transform="translate(${iconOffset} ${iconOffset})">${renderProviderIconSvg(usageAccountIcon(acc), iconSize)}</g></svg>`;
+  }
+
+  function usageRingAriaLabel(account) {
+    const acc = account && typeof account === "object" ? account : {};
+    const title = usageAccountTitle(acc);
+    const rings = Array.isArray(acc.rings) ? acc.rings : [];
+    const details = [];
+    for (const ring of rings) {
+      if (!ring || typeof ring !== "object") continue;
+      const pct = usagePercent(ring.remaining);
+      if (pct == null) continue;
+      const label = formatUsageWindowLabel(ring.label || ring.raw_window || "");
+      details.push(`${label ? `${label} ` : ""}${formatUsagePercent(pct)} % restante`);
+    }
+    if (details.length) return `Uso de ${title}: ${details.join(", ")}`;
+    const status = String(acc.status_label || acc.detail || "").trim();
+    return status ? `Uso de ${title}: ${status}` : `Uso de ${title}`;
+  }
+
+  function renderUsageRingsHtml(accounts) {
+    if (!Array.isArray(accounts) || accounts.length === 0) return "";
+    const buttons = [];
+    for (const account of accounts) {
+      if (!account || typeof account !== "object") continue;
+      const classes = ["usage-ring-btn"];
+      if (account.live && account.live.active) classes.push("is-active");
+      if (!account.authenticated) classes.push("is-muted");
+      const accountId = String(account.id || "");
+      const provider = String(account.provider || "");
+      buttons.push(
+        `<button type="button" class="${classes.join(" ")}" data-account-id="${esc(accountId)}" data-provider="${esc(provider)}" aria-label="${esc(usageRingAriaLabel(account))}">${renderUsageRingSvg(account)}</button>`
+      );
+    }
+    return buttons.join("");
+  }
+
+  function usageGroupWindows(group) {
+    if (!group || typeof group !== "object") return [];
+    if (Array.isArray(group.windows)) return group.windows;
+    if (Array.isArray(group.rows)) return group.rows;
+    if (Array.isArray(group.items)) return group.items;
+    return [];
+  }
+
+  function usageGroupTitle(group) {
+    const grp = group && typeof group === "object" ? group : {};
+    return String(grp.name || grp.title || grp.label || grp.group || "").trim() || "Uso";
+  }
+
+  function usageWindowStatus(account, win) {
+    const w = win && typeof win === "object" ? win : {};
+    const acc = account && typeof account === "object" ? account : {};
+    return String(w.status || w.status_label || w.detail || acc.status_label || acc.detail || "Sin datos").trim() || "Sin datos";
+  }
+
+  function usageLiveTokens(live) {
+    if (!live || typeof live !== "object") return 0;
+    const explicit = Number(live.total_tokens ?? live.tokens);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    return ["input_tokens", "output_tokens", "thinking_tokens"].reduce((sum, key) => {
+      const value = Number(live[key]);
+      return sum + (Number.isFinite(value) && value > 0 ? value : 0);
+    }, 0);
+  }
+
+  function hasUsageLiveInfo(live) {
+    if (!live || typeof live !== "object") return false;
+    const requests = Number(live.requests);
+    if (Number.isFinite(requests) && requests > 0) return true;
+    if (usageLiveTokens(live) > 0) return true;
+    if (String(live.relay_session || "").trim()) return true;
+    if (live.relay_used != null && Number.isFinite(Number(live.relay_used))) return true;
+    if (live.relay_remaining != null && Number.isFinite(Number(live.relay_remaining))) return true;
+    return Boolean(live.active);
+  }
+
+  function usageLiveSummary(live) {
+    const parts = [];
+    const requests = Number(live && live.requests);
+    if (Number.isFinite(requests) && requests > 0) parts.push(`${formatUsageCompact(requests)} req`);
+    const tokens = usageLiveTokens(live);
+    if (tokens > 0) parts.push(`${formatUsageCompact(tokens)} tok`);
+    const session = String((live && live.relay_session) || "").trim();
+    if (session) parts.push(`sesión ${session}`);
+    const used = live && live.relay_used != null && Number.isFinite(Number(live.relay_used)) ? Number(live.relay_used) : null;
+    const limit = live && live.relay_limit != null && Number.isFinite(Number(live.relay_limit)) ? Number(live.relay_limit) : null;
+    if (used != null && limit != null) parts.push(`relay ${used}/${limit}`);
+    else if (used != null) parts.push(`relay ${used}`);
+    if (!parts.length) parts.push("sesión activa");
+    return `En vivo: ${parts.join(" · ")}`;
+  }
+
+  function renderUsagePopoverHtml(account) {
+    const acc = account && typeof account === "object" ? account : {};
+    const icon = usageAccountIcon(acc);
+    const title = usageAccountTitle(acc);
+    const groups = Array.isArray(acc.groups) ? acc.groups : [];
+    const rows = [];
+
+    for (const group of groups) {
+      const windows = usageGroupWindows(group);
+      const items = [];
+      for (const rawWindow of windows) {
+        const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
+        const label = formatUsageWindowLabel(win.label || win.raw_window || win.window || "");
+        const pct = usagePercent(win.remaining);
+        const level = normalizeUsageLevel(win.level, pct);
+        const pctText = pct == null ? usageWindowStatus(acc, win) : `${formatUsagePercent(pct)} % restante`;
+        const width = pct == null ? 0 : pct;
+        const reset = String(win.resets_at || win.reset || "").trim();
+        items.push(
+          `<div class="usage-popover-row"><span class="usage-popover-window">${esc(label)}</span><div class="usage-bar-track"><div class="usage-bar-fill level-${level}" style="width: ${formatUsagePercent(width)}%"></div></div><span class="usage-popover-pct level-${level}">${esc(pctText)}</span><span class="usage-popover-reset">${esc(reset)}</span></div>`
+        );
+      }
+      rows.push(
+        `<div class="usage-popover-group"><div class="usage-popover-group-title">${esc(usageGroupTitle(group))}</div>${items.join("")}</div>`
+      );
+    }
+
+    const body = rows.length
+      ? rows.join("")
+      : `<div class="usage-popover-empty">${esc(acc.detail || acc.status_label || "Sin datos de uso disponibles.")}</div>`;
+
+    let live = "";
+    if (hasUsageLiveInfo(acc.live)) {
+      live =
+        `<div class="usage-popover-live">${esc(usageLiveSummary(acc.live))}</div>` +
+        '<div class="usage-popover-hint">Clic para gestionar cuentas</div>';
+    }
+
+    return (
+      `<div class="usage-popover-head">${renderProviderIconSvg("gauge", 14)}<span>Uso</span></div>` +
+      `<div class="usage-popover-account">${renderProviderIconSvg(icon, 16)}<span class="usage-popover-account-title">${esc(title)}</span></div>` +
+      body +
+      live
+    );
+  }
+
   function effortFromSpec(modelId, effortVal) {
     const eff = String(effortVal || "").trim().toLowerCase();
     if (eff) return eff;
@@ -488,6 +764,12 @@
     PLUS_SVG,
     ARROW_LEFT_SVG,
     iconForProvider,
+    usageLevelFromRemaining,
+    formatUsageWindowLabel,
+    renderProviderIconSvg,
+    renderUsageRingSvg,
+    renderUsageRingsHtml,
+    renderUsagePopoverHtml,
     effortFromSpec,
     formatFileSize,
     formatBytes: formatFileSize,
