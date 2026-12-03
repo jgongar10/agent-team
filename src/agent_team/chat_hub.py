@@ -55,6 +55,7 @@ from agent_team.prompts import (
 )
 from agent_team.scheduler import DAGError, validate_dag
 from agent_team.state import RunStore, validate_run_id
+from agent_team.task_queue import ChatTaskQueue
 
 MENTION_RE = re.compile(r"@([a-zA-Z0-9._-]+)")
 BROADCAST_TOKENS = {"todos", "all", "equipo", "team"}
@@ -315,6 +316,10 @@ class ChatHub:
         self.active_run_id: str = ""
         self.active_run: RunState | None = None
         self._run_in_progress = False
+        self._task_queue = ChatTaskQueue()
+        self._queue_lock = threading.RLock()
+        self._team_dispatch_active = False
+        self._active_direct_agents: set[str] = set()
         self._active_cancel_events: set[threading.Event] = set()
         self._duration_stats: DurationStats | None = None
         self._live_run_meta: dict[str, Any] | None = None
@@ -497,13 +502,78 @@ class ChatHub:
         with self._lock:
             return bool(self._run_in_progress or self._active_cancel_events)
 
-    def cancel_active(self, *, run_id: str | None = None) -> dict[str, Any]:
+    def is_team_busy(self) -> bool:
+        """Return True while a #equipo run or team chat dispatch is active."""
+        return bool(self._run_in_progress or self._team_dispatch_active)
+
+    def _emit_queue_update(self) -> None:
+        """Broadcast the current pending queue snapshot to SSE/UI clients."""
+        self.bus.emit("queue_update", {"queue": self._task_queue.snapshot()})
+
+    def list_pending_queue(self, channel: str | None = None) -> list[dict[str, Any]]:
+        """Return queued chat tasks in FIFO order, optionally scoped to a channel."""
+        return self._task_queue.snapshot(channel)
+
+    def remove_queued_task(self, item_id: str) -> bool:
+        """Remove one queued task by id, returning whether it existed."""
+        removed = self._task_queue.remove(str(item_id or "").strip())
+        self._emit_queue_update()
+        return removed is not None
+
+    def clear_pending_queue(self, channel: str | None = None) -> int:
+        """Drop every queued task (or just one channel) and return how many were removed."""
+        removed = self._task_queue.clear(channel)
+        self._emit_queue_update()
+        return len(removed)
+
+    def _maybe_drain_team_queue(self) -> None:
+        """Start the next queued #equipo task when no run/dispatch is active."""
+        with self._queue_lock:
+            if self._run_in_progress or self._team_dispatch_active:
+                return
+            item = self._task_queue.pop_next("team")
+            if item is None:
+                return
+            self._team_dispatch_active = True
+        self._emit_queue_update()
+        self._pool.submit(
+            self._dispatch_team_task,
+            item.content,
+            item.attachments,
+            item.allow_delegation,
+            item.auto_execute,
+        )
+
+    def _maybe_drain_direct_queue(self, agent_id: str) -> None:
+        """Start the next queued 1-on-1 message for an idle agent."""
+        channel = f"agent:{agent_id}"
+        with self._queue_lock:
+            if agent_id in self._active_direct_agents:
+                return
+            item = self._task_queue.pop_next(channel)
+            if item is None:
+                return
+            self._active_direct_agents.add(agent_id)
+        self._emit_queue_update()
+        self._pool.submit(
+            self._dispatch_direct_task,
+            agent_id,
+            item.content,
+            item.attachments,
+        )
+
+    def cancel_active(
+        self, run_id: str | None = None, clear_queue: bool = False
+    ) -> dict[str, Any]:
         """Cancel any active orchestrated run, scout, router, or direct chat turn."""
         with self._lock:
             events = list(self._active_cancel_events)
             target_run = run_id or self.active_run_id
         for ev in events:
             ev.set()
+        cleared = 0
+        if clear_queue:
+            cleared = self.clear_pending_queue()
         if events:
             with self._lock:
                 if self._live_run_meta is not None:
@@ -525,7 +595,15 @@ class ChatHub:
                 sender_role="system",
                 content="Cancelación solicitada por el usuario; deteniendo agentes en curso.",
             )
-        return {"ok": True, "cancelled": bool(events), "count": len(events), "run_id": target_run}
+        result: dict[str, Any] = {
+            "ok": True,
+            "cancelled": bool(events),
+            "count": len(events),
+            "run_id": target_run,
+        }
+        if clear_queue:
+            result["cleared"] = cleared
+        return result
 
     def _chat_state_path(self) -> Path:
         return self.repo_root / ".agent-team" / "workspace-chat.json"
@@ -897,6 +975,7 @@ class ChatHub:
         usage: dict[str, Any] | None = None,
         mentions: list[str] | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         msg = {
             "id": uuid.uuid4().hex[:12],
@@ -910,6 +989,7 @@ class ChatHub:
             "usage": dict(usage or {}),
             "mentions": list(mentions or []),
             "attachments": list(attachments or []),
+            "meta": dict(meta or {}),
             "timestamp": utc_now_iso(),
         }
         with self._lock:
@@ -1325,6 +1405,39 @@ class ChatHub:
                 usage=agent.usage,
             )
 
+    def _perform_direct_turn(
+        self,
+        agent_id: str,
+        content: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Build the 1-on-1 prompt and execute one agent turn."""
+        agent = self.agents.get(agent_id)
+        if agent is None:
+            return None
+        prompt = self._build_direct_prompt(agent, content, attachments=attachments)
+        return self._invoke_agent_turn(
+            agent_id,
+            channel=f"agent:{agent_id}",
+            prompt=prompt,
+            user_content=content,
+            attachments=attachments,
+        )
+
+    def _dispatch_direct_task(
+        self,
+        agent_id: str,
+        content: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Run one direct turn, then drain that agent's FIFO queue when idle."""
+        try:
+            self._perform_direct_turn(agent_id, content, attachments)
+        finally:
+            with self._queue_lock:
+                self._active_direct_agents.discard(agent_id)
+            self._maybe_drain_direct_queue(agent_id)
+
     def send_direct_message(
         self,
         agent_id: str,
@@ -1341,31 +1454,55 @@ class ChatHub:
         if agent_id not in self.agents:
             raise KeyError(f"Agente desconocido: {agent_id}")
 
-        user_msg = self._append_message(
-            channel=f"agent:{agent_id}",
-            sender_id="user",
-            sender_label="Tú",
-            sender_role="user",
-            content=content,
-            attachments=resolved_attachments,
-        )
-        prompt = self._build_direct_prompt(
-            self.agents[agent_id], content, attachments=resolved_attachments
-        )
+        channel = f"agent:{agent_id}"
 
-        def _work() -> None:
-            self._invoke_agent_turn(
-                agent_id,
-                channel=f"agent:{agent_id}",
-                prompt=prompt,
-                user_content=content,
+        def _append_user_message(meta: dict[str, Any] | None = None) -> dict[str, Any]:
+            return self._append_message(
+                channel=channel,
+                sender_id="user",
+                sender_label="Tú",
+                sender_role="user",
+                content=content,
                 attachments=resolved_attachments,
+                meta=meta,
             )
 
-        if async_exec:
-            self._pool.submit(_work)
-        else:
-            _work()
+        if not async_exec:
+            user_msg = _append_user_message()
+            self._perform_direct_turn(agent_id, content, resolved_attachments)
+            return user_msg
+
+        with self._queue_lock:
+            should_queue = (
+                agent_id in self._active_direct_agents
+                or self._task_queue.size(channel) > 0
+            )
+            if should_queue:
+                queued = self._task_queue.enqueue(
+                    channel,
+                    content,
+                    attachments=resolved_attachments,
+                    agent_id=agent_id,
+                )
+                user_msg = _append_user_message(
+                    {"queued": True, "queue_id": queued.id}
+                )
+                queued.message_id = user_msg["id"]
+            else:
+                self._active_direct_agents.add(agent_id)
+                try:
+                    user_msg = _append_user_message()
+                except Exception:
+                    self._active_direct_agents.discard(agent_id)
+                    raise
+
+        if should_queue:
+            self._emit_queue_update()
+            return user_msg
+
+        self._pool.submit(
+            self._dispatch_direct_task, agent_id, content, resolved_attachments
+        )
         return user_msg
 
     def _run_scout_worker(
@@ -1801,24 +1938,15 @@ class ChatHub:
                 for f in futs:
                     f.result()
 
-    def send_team_message(
-        self,
-        content: str,
-        *,
-        attachments: list[dict[str, Any]] | None = None,
-        allow_delegation: bool = True,
-        auto_execute: bool = True,
-        async_exec: bool = True,
-    ) -> dict[str, Any]:
-        """Post a message to `#equipo`; auto-orchestrates worktrees when changes are requested."""
-        resolved_attachments = resolve_attachments(self.repo_root, attachments)
-        content = content.strip()
-        if not content and not resolved_attachments:
-            raise ValueError("El mensaje no puede estar vacío.")
-
+    def _prepare_team_routing(self, content: str) -> tuple[str, str, list[str]]:
+        """Register ad-hoc workers and resolve who should answer a #equipo message."""
         lead_id = "lead" if "lead" in self.agents else next(iter(self.agents), "")
         raw_mentions = [m.lower() for m in MENTION_RE.findall(content)]
-        if "worker" in raw_mentions and "worker" not in self.agents and "worker" in self.config.roles:
+        if (
+            "worker" in raw_mentions
+            and "worker" not in self.agents
+            and "worker" in self.config.roles
+        ):
             self.register_or_update_agent(
                 "task:worker",
                 label="worker · ad-hoc",
@@ -1829,95 +1957,187 @@ class ChatHub:
                 status_detail="Worker dinámico",
             )
         mode, targets = parse_team_mentions(content, self.agents, lead_id)
+        return lead_id, mode, targets
 
-        user_msg = self._append_message(
-            channel="team",
-            sender_id="user",
-            sender_label="Tú",
-            sender_role="user",
-            content=content,
-            mentions=targets,
-            attachments=resolved_attachments,
-        )
+    def _perform_team_dispatch(
+        self,
+        content: str,
+        attachments: list[dict[str, Any]] | None,
+        *,
+        allow_delegation: bool,
+        auto_execute: bool,
+    ) -> None:
+        """Route one already-appended #equipo message to the right agent(s)."""
+        attachments = list(attachments or [])
+        lead_id, mode, targets = self._prepare_team_routing(content)
 
-        def _dispatch() -> None:
-            if mode == "lead" and targets:
-                lead_target = targets[0]
-                if auto_execute and not self._run_in_progress:
-                    self._run_team_router_turn(
-                        lead_target,
-                        content,
-                        allow_delegation=allow_delegation,
-                        attachments=resolved_attachments,
-                    )
-                    return
-
-                prompt = self._build_team_prompt(
-                    self.agents[lead_target],
-                    content,
-                    mode="lead",
-                    attachments=resolved_attachments,
-                )
-                reply = self._invoke_agent_turn(
+        if mode == "lead" and targets:
+            lead_target = targets[0]
+            if auto_execute and not self._run_in_progress:
+                self._run_team_router_turn(
                     lead_target,
+                    content,
+                    allow_delegation=allow_delegation,
+                    attachments=attachments,
+                )
+                return
+
+            prompt = self._build_team_prompt(
+                self.agents[lead_target],
+                content,
+                mode="lead",
+                attachments=attachments,
+            )
+            reply = self._invoke_agent_turn(
+                lead_target,
+                channel="team",
+                prompt=prompt,
+                user_content=content,
+                attachments=attachments,
+            )
+            if allow_delegation and reply and reply.get("content"):
+                sub_mode, sub_targets = parse_team_mentions(
+                    str(reply["content"]), self.agents, lead_id
+                )
+                delegates = [t for t in sub_targets if t != lead_target]
+                if sub_mode in ("mention", "broadcast") and delegates:
+                    futs = []
+                    for dt in delegates:
+                        sub_prompt = self._build_team_prompt(
+                            self.agents[dt],
+                            f"El líder (@{lead_target}) te delegó en #equipo:\n{reply['content']}",
+                            mode="mention",
+                            attachments=attachments,
+                        )
+                        futs.append(
+                            self._pool.submit(
+                                self._invoke_agent_turn,
+                                dt,
+                                channel="team",
+                                prompt=sub_prompt,
+                                user_content=str(reply["content"]),
+                                attachments=attachments,
+                            )
+                        )
+                    for f in futs:
+                        f.result()
+            return
+
+        futs = []
+        for tid in targets:
+            prompt = self._build_team_prompt(
+                self.agents[tid],
+                content,
+                mode=mode,
+                attachments=attachments,
+            )
+            futs.append(
+                self._pool.submit(
+                    self._invoke_agent_turn,
+                    tid,
                     channel="team",
                     prompt=prompt,
                     user_content=content,
-                    attachments=resolved_attachments,
+                    attachments=attachments,
                 )
-                if allow_delegation and reply and reply.get("content"):
-                    sub_mode, sub_targets = parse_team_mentions(
-                        str(reply["content"]), self.agents, lead_id
-                    )
-                    delegates = [t for t in sub_targets if t != lead_target]
-                    if sub_mode in ("mention", "broadcast") and delegates:
-                        futs = []
-                        for dt in delegates:
-                            sub_prompt = self._build_team_prompt(
-                                self.agents[dt],
-                                f"El líder (@{lead_target}) te delegó en #equipo:\n{reply['content']}",
-                                mode="mention",
-                                attachments=resolved_attachments,
-                            )
-                            futs.append(
-                                self._pool.submit(
-                                    self._invoke_agent_turn,
-                                    dt,
-                                    channel="team",
-                                    prompt=sub_prompt,
-                                    user_content=str(reply["content"]),
-                                    attachments=resolved_attachments,
-                                )
-                            )
-                        for f in futs:
-                            f.result()
-                return
+            )
+        for f in futs:
+            f.result()
 
-            futs = []
-            for tid in targets:
-                prompt = self._build_team_prompt(
-                    self.agents[tid],
+    def _dispatch_team_task(
+        self,
+        content: str,
+        attachments: list[dict[str, Any]] | None,
+        allow_delegation: bool,
+        auto_execute: bool,
+    ) -> None:
+        """Run one team dispatch and hand the queue to the next task when done."""
+        try:
+            self._perform_team_dispatch(
+                content,
+                attachments,
+                allow_delegation=allow_delegation,
+                auto_execute=auto_execute,
+            )
+        finally:
+            with self._queue_lock:
+                self._team_dispatch_active = False
+            self._maybe_drain_team_queue()
+
+    def send_team_message(
+        self,
+        content: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        allow_delegation: bool = True,
+        auto_execute: bool = True,
+        async_exec: bool = True,
+    ) -> dict[str, Any]:
+        """Post a message to `#equipo`; queue it when another task is still active."""
+        resolved_attachments = resolve_attachments(self.repo_root, attachments)
+        content = content.strip()
+        if not content and not resolved_attachments:
+            raise ValueError("El mensaje no puede estar vacío.")
+
+        _lead_id, _mode, targets = self._prepare_team_routing(content)
+
+        def _append_user_message(meta: dict[str, Any] | None = None) -> dict[str, Any]:
+            return self._append_message(
+                channel="team",
+                sender_id="user",
+                sender_label="Tú",
+                sender_role="user",
+                content=content,
+                mentions=targets,
+                attachments=resolved_attachments,
+                meta=meta,
+            )
+
+        if not async_exec:
+            user_msg = _append_user_message()
+            self._perform_team_dispatch(
+                content,
+                resolved_attachments,
+                allow_delegation=allow_delegation,
+                auto_execute=auto_execute,
+            )
+            return user_msg
+
+        with self._queue_lock:
+            should_queue = (
+                self.is_team_busy() or self._task_queue.size("team") > 0
+            )
+            if should_queue:
+                queued = self._task_queue.enqueue(
+                    "team",
                     content,
-                    mode=mode,
                     attachments=resolved_attachments,
+                    allow_delegation=allow_delegation,
+                    auto_execute=auto_execute,
                 )
-                futs.append(
-                    self._pool.submit(
-                        self._invoke_agent_turn,
-                        tid,
-                        channel="team",
-                        prompt=prompt,
-                        user_content=content,
-                        attachments=resolved_attachments,
-                    )
+                user_msg = _append_user_message(
+                    {"queued": True, "queue_id": queued.id}
                 )
-            for f in futs:
-                f.result()
+                queued.message_id = user_msg["id"]
+            else:
+                self._team_dispatch_active = True
+                try:
+                    user_msg = _append_user_message()
+                except Exception:
+                    self._team_dispatch_active = False
+                    raise
 
-        if async_exec:
-            self._pool.submit(_dispatch)
-        else:
-            _dispatch()
+        if should_queue:
+            self._emit_queue_update()
+            return user_msg
+
+        self._pool.submit(
+            self._dispatch_team_task,
+            content,
+            resolved_attachments,
+            allow_delegation,
+            auto_execute,
+        )
         return user_msg
 
     def handle_orchestrator_event(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -2407,6 +2627,7 @@ class ChatHub:
                 self._end_cancellable(cancel_ev)
                 with self._lock:
                     self._run_in_progress = False
+                self._maybe_drain_team_queue()
 
         if async_exec:
             self._pool.submit(_exec)
@@ -2465,6 +2686,7 @@ class ChatHub:
                 self._end_cancellable(cancel_ev)
                 with self._lock:
                     self._run_in_progress = False
+                self._maybe_drain_team_queue()
 
         if async_exec:
             self._pool.submit(_exec)
@@ -3172,4 +3394,5 @@ class ChatHub:
                     "scout_enabled": self.config.scout_enabled,
                 },
                 "team_messages": list(self.team_messages[-200:]),
+                "pending_queue": self._task_queue.snapshot(),
             }
