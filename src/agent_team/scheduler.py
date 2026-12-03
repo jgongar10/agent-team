@@ -30,7 +30,7 @@ from agent_team.prompts import (
 )
 from agent_team.progress import collect_worktree_file_stats, format_file_stats_brief
 from agent_team.state import RunStore
-from agent_team.verifier import run_verification
+from agent_team.verifier import run_verification, validate_worktree_changes
 
 LogCallback = Callable[[str], None]
 OrchestratorEventCallback = Callable[[str, dict[str, Any]], None]
@@ -337,6 +337,47 @@ class TaskExecutor:
                 self.log(f"[{task_id}] Attempt {attempt} adapter error: {resp.summary}")
                 continue
 
+            # Deterministic 0-token guardrail: verify non-empty changes & scope_files boundary
+            if self.config.enforce_scope and task_spec.scope_files:
+                changed_files = git_ops.list_changed_files(worktree_path, base_ref="HEAD")
+                scope_ok, scope_feedback = validate_worktree_changes(
+                    changed_files,
+                    task_spec.scope_files,
+                    require_changes=True,
+                    enforce_scope=True,
+                )
+                if not scope_ok:
+                    record = AttemptRecord(
+                        attempt=attempt,
+                        role=role,
+                        agent_name=agent_spec.name,
+                        status="scope_failed",
+                        started_at=started_iso,
+                        finished_at=utc_now_iso(),
+                        duration_seconds=round(time.monotonic() - started_mono, 3),
+                        summary=scope_feedback[:200],
+                        verify_passed=False,
+                        review_approved=None,
+                        feedback=scope_feedback,
+                        prompt_file=str(prompt_file),
+                        output_file=str(output_file),
+                    )
+                    task_state.attempts.append(record)
+                    task_state.last_error = scope_feedback
+                    previous_feedback = scope_feedback
+                    self.store.save_state(self.state)
+                    self._emit(
+                        "task_attempt",
+                        {
+                            "task_id": task_id,
+                            "agent_id": task_aid,
+                            "attempt": record.to_dict(),
+                            "file_stats": collect_worktree_file_stats(worktree_path, base_ref=start_ref),
+                        },
+                    )
+                    self.log(f"[{task_id}] Attempt {attempt} failed scope check: {scope_feedback[:160]}")
+                    continue
+
             # Objective verification harness
             self._emit(
                 "agent_status",
@@ -491,11 +532,13 @@ class TaskExecutor:
                             task_id=task_id,
                             attempt=attempt,
                             allow_file_edits=False,
+                            allow_tools=False,
                             on_event=(
                                 (lambda ev: self._emit("agent_stream", {"agent_id": "reviewer", "event": ev}))
                                 if self.on_event is not None
                                 else None
                             ),
+                            cancel_event=self.cancel_event,
                         )
                     )
                     with self.git_lock:

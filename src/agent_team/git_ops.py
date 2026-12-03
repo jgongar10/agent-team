@@ -159,6 +159,36 @@ def delete_branch(repo_root: Path, branch: str) -> None:
         run_git(repo_root, ["branch", "-D", branch], check=False)
 
 
+def list_changed_files(worktree_path: Path, base_ref: str = "HEAD") -> list[str]:
+    """Return sorted POSIX relative paths of tracked edits and untracked files in `worktree_path`."""
+    ignored_prefixes = (".git/", ".agent-team/")
+    changed: set[str] = set()
+
+    tracked = run_git(worktree_path, ["diff", "--name-only", base_ref], check=False)
+    for raw in tracked.stdout.splitlines():
+        rel = raw.strip().replace("\\", "/").lstrip("./")
+        if not rel or rel.startswith(ignored_prefixes):
+            continue
+        if "/__pycache__/" in f"/{rel}" or rel.endswith((".pyc", ".pyo")):
+            continue
+        changed.add(rel)
+
+    untracked = run_git(
+        worktree_path,
+        ["ls-files", "--others", "--exclude-standard"],
+        check=False,
+    )
+    for raw in untracked.stdout.splitlines():
+        rel = raw.strip().replace("\\", "/").lstrip("./")
+        if not rel or rel.startswith(ignored_prefixes):
+            continue
+        if "/__pycache__/" in f"/{rel}" or rel.endswith((".pyc", ".pyo")):
+            continue
+        changed.add(rel)
+
+    return sorted(changed)
+
+
 def get_worktree_diff(worktree_path: Path, base_ref: str = "HEAD") -> str:
     """Return a full diff including untracked files without mutating tracked commits."""
     # Stage intent-to-add for untracked files in a clean inspection? Instead use status + diff

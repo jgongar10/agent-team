@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+import fnmatch
 import os
 import signal
 import subprocess
@@ -14,6 +15,71 @@ from typing import Any, Callable
 from agent_team.models import VerifyCommandResult, VerifyResult
 
 VerifyProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def _normalize_rel_path(path: str) -> str:
+    norm = path.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _matches_scope_entry(rel_path: str, scope_entry: str) -> bool:
+    pat = _normalize_rel_path(scope_entry)
+    if not pat:
+        return False
+    if pat in ("*", "**", "."):
+        return True
+    if pat.endswith("/"):
+        return rel_path.startswith(pat)
+    if rel_path == pat or rel_path.startswith(pat + "/"):
+        return True
+    if any(ch in pat for ch in ("*", "?", "[")):
+        if fnmatch.fnmatch(rel_path, pat):
+            return True
+        if pat.startswith("**/") and fnmatch.fnmatch(rel_path, pat[3:]):
+            return True
+    return False
+
+
+def validate_worktree_changes(
+    changed_files: list[str],
+    scope_files: list[str],
+    *,
+    require_changes: bool = True,
+    enforce_scope: bool = True,
+) -> tuple[bool, str]:
+    """Deterministic 0-token check for empty diffs and out-of-scope file mutations."""
+    normalized_scope = [_normalize_rel_path(p) for p in scope_files if _normalize_rel_path(p)]
+    normalized_changed = [_normalize_rel_path(p) for p in changed_files if _normalize_rel_path(p)]
+
+    if require_changes and normalized_scope and not normalized_changed:
+        targets = ", ".join(normalized_scope[:10])
+        return (
+            False,
+            "No files were modified or created in the worktree, but this task expects changes in "
+            f"scope_files: {targets}. Apply the required changes before finishing.",
+        )
+
+    if enforce_scope and normalized_scope and normalized_changed:
+        out_of_scope = [
+            rel
+            for rel in normalized_changed
+            if not any(_matches_scope_entry(rel, pat) for pat in normalized_scope)
+        ]
+        if out_of_scope:
+            extra_list = ", ".join(out_of_scope[:12])
+            if len(out_of_scope) > 12:
+                extra_list += f" (+{len(out_of_scope) - 12} more)"
+            allowed_list = ", ".join(normalized_scope[:12])
+            return (
+                False,
+                f"Out-of-scope file modification(s) detected: {extra_list}. "
+                f"Allowed scope_files: {allowed_list}. "
+                "Revert unrelated files so your worktree only modifies assigned scope files.",
+            )
+
+    return True, ""
 
 
 def _verification_env(workdir: Path) -> dict[str, str]:

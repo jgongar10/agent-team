@@ -139,6 +139,7 @@ def build_models_config_view(
         "auto_push": cfg.auto_push,
         "push_remote": cfg.push_remote,
         "auto_merge_squash": cfg.auto_merge_squash,
+        "enforce_scope": cfg.enforce_scope,
         "policies": {
             "max_parallel": cfg.max_parallel,
             "max_attempts": cfg.max_attempts,
@@ -151,6 +152,7 @@ def build_models_config_view(
             "auto_push": cfg.auto_push,
             "push_remote": cfg.push_remote,
             "auto_merge_squash": cfg.auto_merge_squash,
+            "enforce_scope": cfg.enforce_scope,
         },
         "tiers": {
             "lead": serialize_tier_spec(lead_spec, lead_name),

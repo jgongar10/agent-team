@@ -115,8 +115,8 @@ class MockAdapter(AgentAdapter):
                         "title": "Implement core module",
                         "description": f"Implement core changes for: {user_msg or 'request'}",
                         "depends_on": [],
-                        "scope_files": ["agent_output_core.txt"],
-                        "acceptance_criteria": ["agent_output_core.txt exists"],
+                        "scope_files": ["agent_output_core-module.txt"],
+                        "acceptance_criteria": ["agent_output_core-module.txt exists"],
                     },
                     {
                         "id": "helper-module",
@@ -124,8 +124,8 @@ class MockAdapter(AgentAdapter):
                         "title": "Implement helper module",
                         "description": f"Implement helper changes for: {user_msg or 'request'}",
                         "depends_on": [],
-                        "scope_files": ["agent_output_helper.txt"],
-                        "acceptance_criteria": ["agent_output_helper.txt exists"],
+                        "scope_files": ["agent_output_helper-module.txt"],
+                        "acceptance_criteria": ["agent_output_helper-module.txt exists"],
                     },
                     {
                         "id": "integration-summary",
@@ -133,8 +133,8 @@ class MockAdapter(AgentAdapter):
                         "title": "Integrate core and helper outputs",
                         "description": "Combine upstream outputs cleanly.",
                         "depends_on": ["core-module", "helper-module"],
-                        "scope_files": ["agent_output_summary.txt"],
-                        "acceptance_criteria": ["agent_output_summary.txt exists"],
+                        "scope_files": ["agent_output_integration-summary.txt"],
+                        "acceptance_criteria": ["agent_output_integration-summary.txt exists"],
                     },
                 ]
                 payload = {
@@ -226,24 +226,24 @@ class MockAdapter(AgentAdapter):
                     "title": "Implement core module",
                     "description": "Create the primary module artifact for the goal.",
                     "depends_on": [],
-                    "scope_files": ["agent_output_core.txt"],
-                    "acceptance_criteria": ["agent_output_core.txt exists"],
+                    "scope_files": ["agent_output_core-module.txt"],
+                    "acceptance_criteria": ["agent_output_core-module.txt exists"],
                 },
                 {
                     "id": "helper-module",
                     "title": "Implement helper module",
                     "description": "Create an independent helper artifact in parallel.",
                     "depends_on": [],
-                    "scope_files": ["agent_output_helper.txt"],
-                    "acceptance_criteria": ["agent_output_helper.txt exists"],
+                    "scope_files": ["agent_output_helper-module.txt"],
+                    "acceptance_criteria": ["agent_output_helper-module.txt exists"],
                 },
                 {
                     "id": "integration-summary",
                     "title": "Integrate core and helper outputs",
                     "description": "Combine both upstream outputs into a final summary file.",
                     "depends_on": ["core-module", "helper-module"],
-                    "scope_files": ["agent_output_summary.txt"],
-                    "acceptance_criteria": ["agent_output_summary.txt references both modules"],
+                    "scope_files": ["agent_output_integration-summary.txt"],
+                    "acceptance_criteria": ["agent_output_integration-summary.txt references both modules"],
                 },
             ]
             payload = {
@@ -270,9 +270,9 @@ class MockAdapter(AgentAdapter):
                     "spec_markdown",
                     "## Mock Specification\n\nImplement the requested feature with deterministic output.",
                 ),
-                "scope_files": script.get("scope_files", ["pipeline_output.txt"]),
+                "scope_files": script.get("scope_files", ["agent_output_implement.txt"]),
                 "acceptance_criteria": script.get(
-                    "acceptance_criteria", ["pipeline_output.txt exists and passes checks"]
+                    "acceptance_criteria", ["agent_output_implement.txt exists and passes checks"]
                 ),
                 "verify_cmds": script.get("verify_cmds", []),
             }

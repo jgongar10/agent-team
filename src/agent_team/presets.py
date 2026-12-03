@@ -473,8 +473,21 @@ class Orchestrator:
             },
         )
 
+    def _collect_integrated_verify_cmds(self, state: RunState) -> list[str]:
+        """Deduplicate global + per-task verification commands for integrated branch checks."""
+        seen: set[str] = set()
+        cmds: list[str] = []
+        for raw in list(self.config.verify_cmds) + [
+            cmd for ts in state.tasks.values() for cmd in ts.spec.verify_cmds
+        ]:
+            cmd = str(raw).strip()
+            if cmd and cmd not in seen:
+                seen.add(cmd)
+                cmds.append(cmd)
+        return cmds
+
     def _run_final_review_loop(self, state: RunState) -> bool:
-        """Run one integrated final review + bounded cheap-worker fixup rounds (zero lead tokens)."""
+        """Run integrated verification + 1-turn tool-less review + bounded cheap-worker fixups."""
         if "reviewer" not in self.config.roles:
             return True
         self._emit("run_phase", {"run_id": state.run_id, "phase": "final_review"})
@@ -494,14 +507,9 @@ class Orchestrator:
             self.log(f"[run:{state.run_id}] Final review skipped (empty diff).")
             return True
 
+        integrated_verify_cmds = self._collect_integrated_verify_cmds(state)
         verify_summary = "All task verifications passed."
-        if self.config.verify_cmds:
-            vres = run_verification(
-                integration_wt,
-                self.config.verify_cmds,
-                timeout_seconds=self.config.verify_timeout_seconds,
-            )
-            verify_summary = vres.summary
+        verify_needs_check = bool(integrated_verify_cmds)
 
         reviewer_spec = self.config.agent_for_role("reviewer")
         reviewer_adapter = create_adapter(reviewer_spec)
@@ -511,125 +519,181 @@ class Orchestrator:
         max_rounds = 3
         last_issues: list[str] = []
         last_fixup_diff = ""
+        reviewer_called = False
 
         for round_idx in range(1, max_rounds + 1):
             if self._is_cancelled():
                 return False
-            if round_idx == 1:
-                review_brief = build_final_reviewer_brief(
-                    role_prompt=reviewer_prompt,
-                    goal=state.goal,
-                    tasks=task_specs,
-                    diff_text=full_diff,
-                    verify_summary=verify_summary,
-                )
-            else:
-                review_brief = build_incremental_reviewer_brief(
-                    role_prompt=reviewer_prompt,
-                    goal=state.goal,
-                    previous_issues=last_issues,
-                    fixup_diff=last_fixup_diff,
-                    verify_summary=verify_summary,
-                )
 
-            rev_key = f"final-review-round-{round_idx}"
-            rev_prompt_file = self.store.write_prompt(state.run_id, rev_key, review_brief)
-            self._emit(
-                "agent_status",
-                {
-                    "agent_id": "reviewer",
-                    "status": "reviewing",
-                    "detail": (
-                        f"Revisión final integrada ({len(task_specs)} tareas)"
-                        if round_idx == 1
-                        else f"Re-revisión incremental (ronda {round_idx})"
-                    ),
-                    "brief": review_brief,
-                },
-            )
-            rev_resp = reviewer_adapter.invoke(
-                AgentRequest(
-                    role="reviewer",
-                    prompt=review_brief,
-                    prompt_file=rev_prompt_file,
-                    workdir=integration_wt,
-                    task_id="final-review",
-                    attempt=round_idx,
-                    allow_file_edits=False,
-                    on_event=(
-                        (lambda ev: self._emit("agent_stream", {"agent_id": "reviewer", "event": ev}))
-                        if self.on_event is not None
-                        else None
-                    ),
+            fix_feedback = ""
+            fix_intro = ""
+            fix_sender = "reviewer"
+            fix_usage: dict[str, Any] | None = None
+
+            # Gate 1 (0 LLM tokens): verify the integrated branch before spending Reviewer tokens.
+            if verify_needs_check and integrated_verify_cmds:
+                vres = run_verification(
+                    integration_wt,
+                    integrated_verify_cmds,
+                    timeout_seconds=self.config.verify_timeout_seconds,
                     cancel_event=self.cancel_event,
                 )
-            )
-            if self._is_cancelled():
-                return False
-            with self.git_lock:
-                state.record_usage("reviewer", rev_resp.usage)
-            self._emit("agent_status", {"agent_id": "reviewer", "status": "idle", "detail": "Listo"})
-            self.store.write_output(
-                state.run_id,
-                rev_key,
-                f"=== STDOUT ===\n{rev_resp.output}\n\n=== STDERR ===\n{rev_resp.stderr}\n",
-            )
+                verify_summary = vres.summary
+                verify_needs_check = False
+                if self._is_cancelled():
+                    return False
+                if not vres.passed:
+                    failure_txt = f"Integrated verification failed:\n{vres.failure_report(3000)}"
+                    last_issues = [failure_txt]
+                    if round_idx >= max_rounds:
+                        state.final_review = {
+                            "approved": False,
+                            "summary": vres.summary,
+                            "issues": last_issues,
+                            "affected_tasks": [],
+                            "round": round_idx,
+                        }
+                        state.error = failure_txt
+                        self.store.save_state(state)
+                        self._emit(
+                            "team_note",
+                            {
+                                "sender_id": "system",
+                                "content": f"Verificación integrada falló tras {max_rounds} rondas:\n{vres.summary}",
+                            },
+                        )
+                        return False
+                    fix_feedback = failure_txt
+                    fix_sender = "system"
+                    fix_intro = (
+                        f"Verificación integrada falló (ronda {round_idx}, 0 tokens de Revisor) — "
+                        "lanzando ajuste con worker barato:"
+                    )
 
-            if not rev_resp.ok:
-                state.final_review = {
-                    "approved": False,
-                    "summary": f"Reviewer error: {rev_resp.stderr or rev_resp.summary}",
-                    "issues": [rev_resp.stderr or rev_resp.summary],
-                    "affected_tasks": [],
-                    "round": round_idx,
-                }
-                state.error = state.final_review["summary"]
-                self.store.save_state(state)
-                return False
+            # Gate 2: invoke tool-less Reviewer only after integrated verification is green.
+            if not fix_feedback:
+                if not reviewer_called:
+                    review_brief = build_final_reviewer_brief(
+                        role_prompt=reviewer_prompt,
+                        goal=state.goal,
+                        tasks=task_specs,
+                        diff_text=full_diff,
+                        verify_summary=verify_summary,
+                    )
+                else:
+                    review_brief = build_incremental_reviewer_brief(
+                        role_prompt=reviewer_prompt,
+                        goal=state.goal,
+                        previous_issues=last_issues,
+                        fixup_diff=last_fixup_diff,
+                        verify_summary=verify_summary,
+                    )
 
-            try:
-                parsed_review = parse_review_result(rev_resp.output)
-            except OutputParseError as exc:
-                state.final_review = {
-                    "approved": False,
-                    "summary": f"Reviewer returned malformed JSON: {exc}",
-                    "issues": [str(exc)],
-                    "affected_tasks": [],
-                    "round": round_idx,
-                }
-                state.error = state.final_review["summary"]
-                self.store.save_state(state)
-                return False
-
-            state.final_review = {**parsed_review.to_dict(), "round": round_idx}
-            self.store.save_state(state)
-
-            if parsed_review.approved:
+                rev_key = f"final-review-round-{round_idx}"
+                rev_prompt_file = self.store.write_prompt(state.run_id, rev_key, review_brief)
                 self._emit(
-                    "team_note",
+                    "agent_status",
                     {
-                        "sender_id": "reviewer",
-                        "content": f"Revisión final aprobada: {parsed_review.summary}",
-                        "reasoning": rev_resp.reasoning,
-                        "usage": rev_resp.usage,
+                        "agent_id": "reviewer",
+                        "status": "reviewing",
+                        "detail": (
+                            f"Revisión final integrada ({len(task_specs)} tareas)"
+                            if not reviewer_called
+                            else f"Re-revisión incremental (ronda {round_idx})"
+                        ),
+                        "brief": review_brief,
                     },
                 )
-                self.log(f"[run:{state.run_id}] Final integrated review approved (round {round_idx}).")
-                return True
-
-            last_issues = list(parsed_review.issues) or [parsed_review.summary]
-            if round_idx >= max_rounds:
-                state.error = parsed_review.feedback_text()
-                self.store.save_state(state)
-                self._emit(
-                    "team_note",
-                    {
-                        "sender_id": "reviewer",
-                        "content": f"Revisión final bloqueada tras {max_rounds} rondas:\n{parsed_review.feedback_text()}",
-                        "usage": rev_resp.usage,
-                    },
+                rev_resp = reviewer_adapter.invoke(
+                    AgentRequest(
+                        role="reviewer",
+                        prompt=review_brief,
+                        prompt_file=rev_prompt_file,
+                        workdir=integration_wt,
+                        task_id="final-review",
+                        attempt=round_idx,
+                        allow_file_edits=False,
+                        allow_tools=False,
+                        on_event=(
+                            (lambda ev: self._emit("agent_stream", {"agent_id": "reviewer", "event": ev}))
+                            if self.on_event is not None
+                            else None
+                        ),
+                        cancel_event=self.cancel_event,
+                    )
                 )
-                return False
+                reviewer_called = True
+                if self._is_cancelled():
+                    return False
+                with self.git_lock:
+                    state.record_usage("reviewer", rev_resp.usage)
+                self._emit("agent_status", {"agent_id": "reviewer", "status": "idle", "detail": "Listo"})
+                self.store.write_output(
+                    state.run_id,
+                    rev_key,
+                    f"=== STDOUT ===\n{rev_resp.output}\n\n=== STDERR ===\n{rev_resp.stderr}\n",
+                )
+
+                if not rev_resp.ok:
+                    state.final_review = {
+                        "approved": False,
+                        "summary": f"Reviewer error: {rev_resp.stderr or rev_resp.summary}",
+                        "issues": [rev_resp.stderr or rev_resp.summary],
+                        "affected_tasks": [],
+                        "round": round_idx,
+                    }
+                    state.error = state.final_review["summary"]
+                    self.store.save_state(state)
+                    return False
+
+                try:
+                    parsed_review = parse_review_result(rev_resp.output)
+                except OutputParseError as exc:
+                    state.final_review = {
+                        "approved": False,
+                        "summary": f"Reviewer returned malformed JSON: {exc}",
+                        "issues": [str(exc)],
+                        "affected_tasks": [],
+                        "round": round_idx,
+                    }
+                    state.error = state.final_review["summary"]
+                    self.store.save_state(state)
+                    return False
+
+                state.final_review = {**parsed_review.to_dict(), "round": round_idx}
+                self.store.save_state(state)
+
+                if parsed_review.approved:
+                    self._emit(
+                        "team_note",
+                        {
+                            "sender_id": "reviewer",
+                            "content": f"Revisión final aprobada: {parsed_review.summary}",
+                            "reasoning": rev_resp.reasoning,
+                            "usage": rev_resp.usage,
+                        },
+                    )
+                    self.log(f"[run:{state.run_id}] Final integrated review approved (round {round_idx}).")
+                    return True
+
+                last_issues = list(parsed_review.issues) or [parsed_review.summary]
+                if round_idx >= max_rounds:
+                    state.error = parsed_review.feedback_text()
+                    self.store.save_state(state)
+                    self._emit(
+                        "team_note",
+                        {
+                            "sender_id": "reviewer",
+                            "content": f"Revisión final bloqueada tras {max_rounds} rondas:\n{parsed_review.feedback_text()}",
+                            "usage": rev_resp.usage,
+                        },
+                    )
+                    return False
+
+                fix_feedback = parsed_review.feedback_text()
+                fix_sender = "reviewer"
+                fix_usage = rev_resp.usage
+                fix_intro = f"Revisión final pidió ajustes (ronda {round_idx}) — lanzando"
 
             # Run a targeted fixup commit (round 1 -> cheap worker; round 2 -> escalator)
             fix_role = (
@@ -648,18 +712,16 @@ class Orchestrator:
                 pre_fix_sha = git_ops.resolve_commit_sha(integration_wt, "HEAD")
                 git_ops.create_worktree(self.repo_root, fix_wt, fix_branch, pre_fix_sha)
 
-            self._emit(
-                "team_note",
-                {
-                    "sender_id": "reviewer",
-                    "content": (
-                        f"Revisión final pidió ajustes (ronda {round_idx}) — "
-                        f"lanzando `{fix_id}` con `{fix_spec.name}`:\n"
-                        + "\n".join(f"- {iss}" for iss in last_issues[:6])
-                    ),
-                    "usage": rev_resp.usage,
-                },
-            )
+            note_payload: dict[str, Any] = {
+                "sender_id": fix_sender,
+                "content": (
+                    f"{fix_intro} `{fix_id}` con `{fix_spec.name}`:\n"
+                    + "\n".join(f"- {iss[:300]}" for iss in last_issues[:6])
+                ),
+            }
+            if fix_usage is not None:
+                note_payload["usage"] = fix_usage
+            self._emit("team_note", note_payload)
             self._emit(
                 "task_registered",
                 {
@@ -668,19 +730,19 @@ class Orchestrator:
                     "spec_name": fix_spec.name,
                     "branch": fix_branch,
                     "worktree": str(fix_wt),
-                    "brief": parsed_review.feedback_text(),
+                    "brief": fix_feedback,
                     "scope_files": [],
                     "status": "working",
-                    "detail": f"Corrigiendo revisión ({fix_spec.name})",
+                    "detail": f"Corrigiendo integración ({fix_spec.name})",
                 },
             )
 
             fix_task = TaskSpec(
                 id=fix_id,
-                title=f"Address final review feedback (round {round_idx})",
+                title=f"Address integration feedback (round {round_idx})",
                 description=(
-                    "Fix every blocking issue raised in final code review cleanly without "
-                    "unrelated edits:\n" + parsed_review.feedback_text()
+                    "Fix every blocking issue raised below cleanly without unrelated edits:\n"
+                    + fix_feedback
                 ),
                 worker_role="fixup",
             )
@@ -694,8 +756,8 @@ class Orchestrator:
                 role_prompt=role_prompt,
                 goal=state.goal,
                 task=fix_task,
-                verify_cmds=self.config.verify_cmds,
-                previous_feedback=parsed_review.feedback_text(),
+                verify_cmds=integrated_verify_cmds,
+                previous_feedback=fix_feedback,
                 include_http_file_protocol=fix_adapter.uses_http_file_protocol,
                 repo_snapshot=snapshot,
             )
@@ -733,20 +795,22 @@ class Orchestrator:
                 self.store.save_state(state)
                 return False
 
-            if self.config.verify_cmds:
+            if integrated_verify_cmds:
                 fix_vres = run_verification(
                     fix_wt,
-                    self.config.verify_cmds,
+                    integrated_verify_cmds,
                     timeout_seconds=self.config.verify_timeout_seconds,
+                    cancel_event=self.cancel_event,
                 )
                 verify_summary = fix_vres.summary
                 if not fix_vres.passed:
                     last_issues = [f"Verification failed after fixup:\n{fix_vres.failure_report(2000)}"]
                     last_fixup_diff = git_ops.get_worktree_diff(fix_wt, base_ref="HEAD")
+                    verify_needs_check = True
                     self._emit("agent_status", {"agent_id": fix_aid, "status": "failed", "detail": fix_vres.summary})
                     continue
 
-            fix_sha = git_ops.commit_all(fix_wt, f"agent-team({fix_id}): Address final review")
+            fix_sha = git_ops.commit_all(fix_wt, f"agent-team({fix_id}): Address integration feedback")
             with self.git_lock:
                 git_ops.merge_branch_into_worktree(
                     integration_wt,
@@ -755,6 +819,9 @@ class Orchestrator:
                 )
                 last_fixup_diff = git_ops.run_git(
                     integration_wt, ["diff", f"{pre_fix_sha}..HEAD"], check=False
+                ).stdout
+                full_diff = git_ops.run_git(
+                    integration_wt, ["diff", f"{state.base_sha}..HEAD"], check=False
                 ).stdout
 
             self._emit("agent_status", {"agent_id": fix_aid, "status": "completed", "detail": f"Corregido ({fix_sha[:8]})"})
@@ -846,11 +913,13 @@ class Orchestrator:
                         prompt_file=prompt_file,
                         workdir=Path(state.integration_worktree),
                         allow_file_edits=False,
+                        allow_tools=False,
                         on_event=(
                             (lambda ev: self._emit("agent_stream", {"agent_id": "lead", "event": ev}))
                             if self.on_event is not None
                             else None
                         ),
+                        cancel_event=self.cancel_event,
                     )
                 )
                 with self.git_lock:
@@ -952,8 +1021,22 @@ class Orchestrator:
             cancel_event=self.cancel_event,
         )
         ok = scheduler.run_all()
-        if ok and not self._is_cancelled() and effective_review_mode == "final":
-            ok = self._run_final_review_loop(state)
+        if ok and not self._is_cancelled():
+            if effective_review_mode == "final":
+                ok = self._run_final_review_loop(state)
+            elif effective_review_mode == "none" and len(state.tasks) > 1:
+                integrated_verify_cmds = self._collect_integrated_verify_cmds(state)
+                if integrated_verify_cmds:
+                    vres = run_verification(
+                        Path(state.integration_worktree),
+                        integrated_verify_cmds,
+                        timeout_seconds=self.config.verify_timeout_seconds,
+                        cancel_event=self.cancel_event,
+                    )
+                    if not vres.passed:
+                        state.error = f"Integrated verification failed:\n{vres.failure_report(3000)}"
+                        self.store.save_state(state)
+                        ok = False
         return ok and not self._is_cancelled()
 
     def _run_pipeline(self, state: RunState) -> bool:
@@ -1143,6 +1226,8 @@ class Orchestrator:
                     prompt_file=prompt_file,
                     workdir=Path(state.integration_worktree),
                     allow_file_edits=False,
+                    allow_tools=False,
+                    cancel_event=self.cancel_event,
                 )
             )
             self.store.write_output(

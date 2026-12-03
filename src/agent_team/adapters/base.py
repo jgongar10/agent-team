@@ -28,6 +28,7 @@ class AgentRequest:
     task_id: str = ""
     attempt: int = 1
     allow_file_edits: bool = False
+    allow_tools: bool = True
     session_id: str | None = None
     messages: list[dict[str, str]] | None = None
     on_event: EventCallback | None = None

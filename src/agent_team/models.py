@@ -62,6 +62,7 @@ class TeamConfig:
     auto_push: bool = False
     push_remote: str = "origin"
     auto_merge_squash: bool = False
+    enforce_scope: bool = True
     cleanup_worktrees: bool = False
     fail_fast: bool = False
     verify_cmds: list[str] = field(default_factory=list)

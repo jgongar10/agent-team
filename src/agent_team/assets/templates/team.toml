@@ -26,6 +26,8 @@ auto_push = false
 push_remote = "origin"
 # Squash commits when auto-merging instead of keeping a merge commit.
 auto_merge_squash = false
+# Deterministically reject empty diffs or out-of-scope file edits before verification/review (0 LLM tokens).
+enforce_scope = true
 cleanup_worktrees = false
 fail_fast = false
 

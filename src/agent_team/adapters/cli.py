@@ -251,11 +251,19 @@ class CLIAdapter(AgentAdapter):
         # Upgrade known presets for reasoning effort, structured streaming & conversation resume
         effort = (self.spec.reasoning_effort or "").strip().lower()
         if self.spec.preset == "antigravity":
-            if (
-                self.spec.env.get("AGENT_TEAM_AGY_MODEL_PROVIDER") == "gemini"
-                and "--settings" not in rendered
-            ):
-                rendered[1:1] = ["--settings", '{"modelProvider":"gemini"}']
+            agy_settings: dict[str, Any] = {}
+            if self.spec.env.get("AGENT_TEAM_AGY_MODEL_PROVIDER") == "gemini":
+                agy_settings["modelProvider"] = "gemini"
+            if not request.allow_tools:
+                agy_settings["permissions"] = {
+                    "deny": ["command(*)", "read_file(*)", "write_file(*)", "mcp(*)"]
+                }
+                if "--mode" in rendered:
+                    mode_idx = rendered.index("--mode")
+                    if mode_idx + 1 < len(rendered) and rendered[mode_idx + 1] == "auto":
+                        rendered[mode_idx + 1] = "plan"
+            if agy_settings and "--settings" not in rendered:
+                rendered[1:1] = ["--settings", json.dumps(agy_settings, separators=(",", ":"))]
             if effort and "--effort" not in rendered:
                 rendered[1:1] = ["--effort", effort]
             if streaming:
@@ -283,6 +291,8 @@ class CLIAdapter(AgentAdapter):
             if request.session_id and "--session" not in rendered:
                 rendered[run_insert_idx:run_insert_idx] = ["--session", request.session_id]
         elif self.spec.preset == "claude":
+            if not request.allow_tools and "--tools" not in rendered:
+                rendered[1:1] = ["--tools", ""]
             if effort and "--effort" not in rendered:
                 mapped = "max" if effort == "xhigh" else effort
                 rendered[1:1] = ["--effort", mapped]

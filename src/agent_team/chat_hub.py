@@ -1739,6 +1739,7 @@ class ChatHub:
                     task_id=lead_id,
                     attempt=1,
                     allow_file_edits=False,
+                    allow_tools=False,
                     session_id=prior_session_id,
                     on_event=_on_event,
                     cancel_event=cancel_ev,
@@ -3040,6 +3041,7 @@ class ChatHub:
                 auto_push=source_cfg.auto_push,
                 push_remote=source_cfg.push_remote,
                 auto_merge_squash=source_cfg.auto_merge_squash,
+                enforce_scope=source_cfg.enforce_scope,
                 cleanup_worktrees=self.config.cleanup_worktrees,
                 fail_fast=self.config.fail_fast,
                 verify_cmds=list(self.config.verify_cmds),
@@ -3150,6 +3152,10 @@ class ChatHub:
                 policies_raw.get("auto_merge_squash", payload.get("auto_merge_squash")),
                 cur.auto_merge_squash,
             )
+            enforce_scope = _coerce_bool(
+                policies_raw.get("enforce_scope", payload.get("enforce_scope")),
+                cur.enforce_scope,
+            )
             push_remote_raw = policies_raw.get("push_remote")
             if push_remote_raw is None:
                 push_remote_raw = payload.get("push_remote")
@@ -3187,6 +3193,7 @@ class ChatHub:
                 auto_push=auto_push,
                 push_remote=push_remote,
                 auto_merge_squash=auto_merge_squash,
+                enforce_scope=enforce_scope,
                 cleanup_worktrees=cur.cleanup_worktrees,
                 fail_fast=cur.fail_fast,
                 verify_cmds=list(cur.verify_cmds),
@@ -3261,6 +3268,7 @@ class ChatHub:
                 "auto_push",
                 "push_remote",
                 "auto_merge_squash",
+                "enforce_scope",
             ):
                 if pkey in payload and payload[pkey] is not None:
                     policies[pkey] = payload[pkey]
