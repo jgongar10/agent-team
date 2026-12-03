@@ -16,6 +16,20 @@ from agent_team.models import VerifyCommandResult, VerifyResult
 VerifyProgressCallback = Callable[[dict[str, Any]], None]
 
 
+def _verification_env(workdir: Path) -> dict[str, str]:
+    """Build subprocess env, prepending `<workdir>/src` to `PYTHONPATH` for src-layout repos."""
+    env = dict(os.environ)
+    src_dir = (workdir / "src").resolve()
+    if src_dir.is_dir():
+        src_str = str(src_dir)
+        existing = env.get("PYTHONPATH", "").strip()
+        parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+        if src_str not in parts:
+            parts.insert(0, src_str)
+            env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
 def _terminate_proc(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -59,6 +73,7 @@ def _run_command_streaming(
         cmd,
         cwd=str(workdir),
         shell=True,
+        env=_verification_env(workdir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -230,6 +245,7 @@ def run_verification(
                     cmd,
                     cwd=str(workdir),
                     shell=True,
+                    env=_verification_env(workdir),
                     text=True,
                     capture_output=True,
                     timeout=timeout_seconds if timeout_seconds > 0 else None,

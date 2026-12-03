@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -1064,7 +1064,8 @@ class ChatHub:
             f"Pool dinámico de workers baratos: `{worker_model or worker_spec_name or 'worker'}` "
             f"(hasta {self.config.max_parallel} en paralelo — crea los workers que sean óptimos).\n"
             "IMPORTANTE: NO abras ni leas archivos grandes tú mismo; decide directamente con el árbol compacto:\n"
-            '- `"mode": "chat"`: saludos o preguntas breves que no requieren leer código ni editar archivos.\n'
+            '- `"mode": "chat"`: saludos, aclaraciones, preguntas breves o seguimientos que ya puedas responder '
+            "con el historial reciente de #equipo o el árbol compacto (sin lanzar scout innecesario).\n"
             f"{scout_option}"
             '- `"mode": "execute"`: cualquier petición de crear/modificar/arreglar/refactorizar código. '
             "Crea tantos workers dinámicos independientes como convenga (con `worker_role` y `scope_files` disjuntos) "
@@ -1380,7 +1381,15 @@ class ChatHub:
         attachments = list(attachments or [])
         worker_spec_name = self.config.roles.get("worker") or next(iter(self.config.agents))
         spec = self.config.agents[worker_spec_name]
-        adapter = create_adapter(spec)
+        scout_spec = spec
+        if spec.adapter in ("cli", "http") and (spec.reasoning_effort or "").strip().lower() in (
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ):
+            scout_spec = replace(spec, reasoning_effort="low")
+        adapter = create_adapter(scout_spec)
         scout_aid = "task:scout"
         turn_id = uuid.uuid4().hex[:10]
 
@@ -1548,7 +1557,10 @@ class ChatHub:
 
             def _on_event(ev: dict[str, Any]) -> None:
                 etype = ev.get("type")
-                if etype == "reasoning_delta" and ev.get("delta"):
+                if etype == "session" and ev.get("session_id"):
+                    with self._lock:
+                        agent.session_id = str(ev["session_id"])
+                elif etype == "reasoning_delta" and ev.get("delta"):
                     delta = str(ev["delta"])
                     stream_reasoning.append(delta)
                     self.bus.emit("agent_reasoning", {"agent_id": lead_id, "turn_id": turn_id, "delta": delta})
@@ -1574,6 +1586,12 @@ class ChatHub:
                         agent.usage = dict(ev["usage"])
                     self.set_agent_status(lead_id, agent.status, agent.status_detail)
 
+            image_attachments = (
+                build_image_data_uris(self.repo_root, attachments)
+                if attachments
+                else []
+            )
+            prior_session_id = agent.session_id or None
             cancel_ev = self._begin_cancellable()
             try:
                 req = AgentRequest(
@@ -1584,17 +1602,28 @@ class ChatHub:
                     task_id=lead_id,
                     attempt=1,
                     allow_file_edits=False,
+                    session_id=prior_session_id,
                     on_event=_on_event,
                     cancel_event=cancel_ev,
-                    attachments=(
-                        build_image_data_uris(self.repo_root, attachments)
-                        if attachments
-                        else []
-                    ),
+                    attachments=image_attachments,
                 )
                 resp = adapter.invoke(req)
+                if (
+                    not resp.ok
+                    and prior_session_id
+                    and resp.exit_code != -2
+                    and not cancel_ev.is_set()
+                ):
+                    with self._lock:
+                        agent.session_id = ""
+                    retry_req = replace(req, session_id=None)
+                    resp = adapter.invoke(retry_req)
             finally:
                 self._end_cancellable(cancel_ev)
+
+            if resp.session_id:
+                with self._lock:
+                    agent.session_id = resp.session_id
 
             final_reasoning = resp.reasoning or "".join(stream_reasoning)
             final_tools = resp.tools or stream_tools
