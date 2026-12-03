@@ -321,6 +321,7 @@ class ChatHub:
         self._team_dispatch_active = False
         self._active_direct_agents: set[str] = set()
         self._active_cancel_events: set[threading.Event] = set()
+        self._execution_version = time.monotonic_ns() // 1000
         self._duration_stats: DurationStats | None = None
         self._live_run_meta: dict[str, Any] | None = None
         self._last_file_stats_mono: dict[str, float] = {}
@@ -488,15 +489,30 @@ class ChatHub:
         self._last_run_progress_mono = now
         self.bus.emit("run_progress", payload)
 
+    def _execution_state_locked(self) -> dict[str, Any]:
+        events = self._active_cancel_events
+        return {
+            "cancellable": bool(events),
+            "cancelling": bool(events) and all(event.is_set() for event in events),
+            "execution_version": self._execution_version,
+        }
+
+    def _emit_execution_state_locked(self) -> None:
+        self._execution_version = max(self._execution_version + 1, time.monotonic_ns() // 1000)
+        self.bus.emit("execution_state", self._execution_state_locked())
+
     def _begin_cancellable(self) -> threading.Event:
         ev = threading.Event()
         with self._lock:
             self._active_cancel_events.add(ev)
+            self._emit_execution_state_locked()
         return ev
 
     def _end_cancellable(self, ev: threading.Event) -> None:
         with self._lock:
-            self._active_cancel_events.discard(ev)
+            if ev in self._active_cancel_events:
+                self._active_cancel_events.remove(ev)
+                self._emit_execution_state_locked()
 
     def has_active_work(self) -> bool:
         with self._lock:
@@ -569,16 +585,17 @@ class ChatHub:
         with self._lock:
             events = list(self._active_cancel_events)
             target_run = run_id or self.active_run_id
-        for ev in events:
-            ev.set()
+            for ev in events:
+                ev.set()
+            if events:
+                if self._live_run_meta is not None:
+                    self._live_run_meta["status"] = "cancelling"
+                    self._live_run_meta["phase"] = "cancelling"
+                self._emit_execution_state_locked()
         cleared = 0
         if clear_queue:
             cleared = self.clear_pending_queue()
         if events:
-            with self._lock:
-                if self._live_run_meta is not None:
-                    self._live_run_meta["status"] = "cancelling"
-                    self._live_run_meta["phase"] = "cancelling"
             self.bus.emit(
                 "run_status",
                 {
@@ -3385,7 +3402,7 @@ class ChatHub:
                 "preset": self.config.preset,
                 "dry_run": self.dry_run,
                 "run_in_progress": self._run_in_progress,
-                "cancellable": bool(self._run_in_progress or self._active_cancel_events),
+                **self._execution_state_locked(),
                 "git_status": git_ops.git_status(self.repo_root),
                 "active_run_id": self.active_run_id,
                 "active_run": self.active_run.to_dict() if self.active_run else None,

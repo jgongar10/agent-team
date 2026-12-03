@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from agent_team.adapters.base import AgentResponse
 from agent_team.chat_hub import ChatHub
 from agent_team.config import build_mock_config
 from agent_team.presets import Orchestrator
@@ -360,6 +361,52 @@ class ChatQueueIntegrationTests(unittest.TestCase):
                 msg["content"] for msg in self.hub.agents["lead"].direct_messages
             ]
             self.assertEqual(direct_contents.count(content), 1)
+
+    def test_stop_direct_chat_emits_idle_after_cancel_request(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        adapter = mock.Mock()
+
+        def reply(request):
+            entered.set()
+            if request.cancel_event.wait(5):
+                release.wait(5)
+            return AgentResponse(ok=False, output="", stderr="Cancelled by user.",
+                                 exit_code=-2, duration_seconds=0.0, summary="Cancelled by user")
+
+        adapter.invoke.side_effect = reply
+        sub = self.hub.bus.subscribe()
+        server = create_web_server(
+            self.hub, host="127.0.0.1", port=0,
+            recent_projects_file=Path(self._tmp.name) / "recent.json",
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with mock.patch("agent_team.chat_hub.create_adapter", return_value=adapter):
+                status, _ = _request_json("POST", base, "/api/chat/agent/lead", {"content": "Hola"})
+                self.assertEqual(status, 202)
+                self.assertTrue(entered.wait(2))
+                status, result = _request_json("POST", base, "/api/cancel", {})
+                self.assertEqual(status, 200)
+                self.assertTrue(result["cancelled"])
+                self.assertTrue(_get_json(base, "/api/state")["cancellable"])
+                release.set()
+                self.assertTrue(_wait_for(lambda: not self.hub.has_active_work(), timeout=2))
+                events = [_next_event(sub, "execution_state").payload for _ in range(3)]
+                self.assertEqual([(e["cancellable"], e["cancelling"]) for e in events],
+                                 [(True, False), (True, True), (False, False)])
+                self.assertEqual([e["execution_version"] for e in events],
+                                 sorted({e["execution_version"] for e in events}))
+                snapshot = _get_json(base, "/api/state")
+                self.assertFalse(snapshot["cancellable"])
+                self.assertFalse(snapshot["cancelling"])
+        finally:
+            release.set()
+            self.hub.bus.unsubscribe(sub)
+            server.shutdown()
+            server.server_close()
 
     def test_cancel_endpoint_clears_active_and_queued_work_by_default(self) -> None:
         cancel_event = self.hub._begin_cancellable()

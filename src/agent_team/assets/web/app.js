@@ -70,6 +70,8 @@
     pendingQueue: [], // queued chat tasks from /api/state + queue_update SSE
     sending: false,
     cancelling: false,
+    cancelRequestPending: false,
+    executionVersion: -1,
     usageAccounts: [],
   };
 
@@ -1281,13 +1283,21 @@
     }
   }
 
+  function applyExecutionState(data) {
+    const version = Number(data.execution_version ?? -1);
+    if (version < state.executionVersion) return;
+    state.executionVersion = version;
+    state.cancellable = Boolean(data.cancellable);
+    state.cancelling = Boolean(data.cancelling);
+  }
+
   function applyState(data) {
     const nowMs = Date.now();
     state.repoName = data.repo_name || "";
     state.repoRoot = data.repo_root || "";
     state.gitStatus = data.git_status || { branch: "", dirty: false, changed_count: 0 };
     state.runInProgress = Boolean(data.run_in_progress);
-    state.cancellable = Boolean(data.cancellable);
+    applyExecutionState(data);
     state.runs = data.runs || [];
     state.activeRunId = data.active_run_id || "";
     state.activeRun = data.active_run || null;
@@ -1544,25 +1554,25 @@
   }
 
   async function cancelActiveExecution() {
-    if (state.cancelling) return;
-    state.cancelling = true;
+    if (!state.cancellable || state.cancelling || state.cancelRequestPending) return;
+    state.cancelRequestPending = true;
     updateComposerControls();
     try {
       const res = await fetch("/api/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: "{}",
+        signal: AbortSignal.timeout(8000),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      if (data.cancelled === false) state.cancelling = false;
       toast(data.cancelled ? "Deteniendo agentes en curso…" : "No había agentes activos", "warning");
-      updateComposerControls();
-      await fetchState().catch(() => {});
     } catch (err) {
-      state.cancelling = false;
-      updateComposerControls();
       toast(`No se pudo detener: ${err && err.message ? err.message : err}`, "error");
+    } finally {
+      state.cancelRequestPending = false;
+      updateComposerControls();
+      fetchState().catch(() => {});
     }
   }
 
@@ -1575,8 +1585,8 @@
       Boolean(els.composerInput && String(els.composerInput.value || "").trim()) ||
       state.pendingAttachments.length > 0;
 
-    if (executionActive) {
-      const cancelling = Boolean(state.cancelling);
+    if (state.cancellable) {
+      const cancelling = state.cancelling || state.cancelRequestPending;
       const stopLabel = cancelling ? "Deteniendo…" : "Detener ejecución";
       els.sendBtn.classList.add("is-stop");
       els.sendBtn.classList.toggle("is-cancelling", cancelling);
@@ -1586,7 +1596,6 @@
       els.sendBtn.title = stopLabel;
       els.sendBtn.setAttribute("aria-label", stopLabel);
     } else {
-      state.cancelling = false;
       els.sendBtn.classList.remove("is-stop", "is-cancelling");
       els.sendBtn.type = "submit";
       els.sendBtn.dataset.mode = "send";
@@ -2262,8 +2271,8 @@
     const es = new EventSource("/api/events");
     state.eventSource = es;
     es.onopen = () => {
-      // Catch up after a reconnect: usage_update events missed while offline would
-      // otherwise leave the rings stale until the next provider probe.
+      // Reconcile messages, execution status and usage after a stream reconnect.
+      fetchState().catch(() => {});
       fetchUsage(false);
     };
     es.onerror = () => {
@@ -2394,6 +2403,11 @@
       syncLiveClock();
     });
 
+    handle("execution_state", (payload) => {
+      applyExecutionState(payload);
+      updateComposerControls();
+    });
+
     handle("queue_update", (payload) => {
       state.pendingQueue = Array.isArray(payload.queue) ? payload.queue : [];
       renderQueueTray();
@@ -2441,9 +2455,6 @@
 
     handle("run_status", (p) => {
       const status = String(p.status || "").toLowerCase();
-      if (status === "cancelling") state.cancelling = true;
-      else if (["done", "completed", "cancelled", "failed", "error", "idle"].includes(status)) state.cancelling = false;
-      updateComposerControls();
       if (!p.action) {
         if (status === "completed") toast("Cambios listos en worktrees", "success");
         else if (status === "cancelled") toast("Ejecución cancelada", "warning");

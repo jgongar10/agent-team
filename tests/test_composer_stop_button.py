@@ -75,7 +75,9 @@ class ComposerStopButtonContractTests(unittest.TestCase):
             "async function cancelActiveExecution()",
             'fetch("/api/cancel"',
             'body: "{}",',
-            "state.cancelling = true;",
+            "state.cancelRequestPending = true;",
+            "state.cancelRequestPending = false;",
+            "AbortSignal.timeout(8000)",
             '"Deteniendo…"',
             '"Detener ejecución"',
             'els.sendBtn.dataset.mode = "stop";',
@@ -98,20 +100,68 @@ class ComposerStopButtonContractTests(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, self.js)
 
-        # run_status drives cancelling state and refreshes the composer immediately.
-        run_status = re.search(r'handle\("run_status", \(p\) => \{.*?\n    \}\);', self.js, flags=re.DOTALL)
-        self.assertIsNotNone(run_status)
-        block = run_status.group(0)
-        self.assertIn('if (status === "cancelling") state.cancelling = true;', block)
-        self.assertIn(
-            '["done", "completed", "cancelled", "failed", "error", "idle"].includes(status)',
-            block,
+        # Chat turns do not have a run_status completion event.
+        execution_state = re.search(
+            r'handle\("execution_state", \(payload\) => \{.*?\n    \}\);', self.js, flags=re.DOTALL
         )
-        self.assertIn("updateComposerControls();", block)
+        self.assertIsNotNone(execution_state)
+        self.assertIn("applyExecutionState(payload);", execution_state.group(0))
+        self.assertIn("updateComposerControls();", execution_state.group(0))
 
 
 @unittest.skipUnless(NODE, "node is required to validate app.js syntax")
 class ComposerStopButtonSyntaxTests(unittest.TestCase):
+    def test_composer_unlocks_after_cancel_completion_even_with_stale_agent_status(self) -> None:
+        script = """
+const assert = require("node:assert/strict");
+const code = require("node:fs").readFileSync(process.argv[1], "utf8");
+const fn = (name, next) => {
+  const start = code.indexOf("  function " + name + "(");
+  assert.notEqual(start, -1);
+  const end = code.indexOf("  function " + next + "(", start + 1);
+  assert.notEqual(end, -1);
+  return code.slice(start, end);
+};
+const state = {
+  cancellable: false, cancelling: false, executionVersion: -1,
+  cancelRequestPending: false, pendingAttachments: [],
+};
+const sendBtn = {
+  dataset: {}, classList: { add() {}, toggle() {}, remove() {} },
+  setAttribute() {},
+};
+const els = { sendBtn };
+const isExecutionActive = () => true;
+const updateComposerPlaceholder = () => {};
+const makeControls = new Function(
+  "state", "els", "isExecutionActive", "updateComposerPlaceholder",
+  fn("applyExecutionState", "applyState") +
+  fn("updateComposerControls", "renderComposerAttachments") +
+  "return {applyExecutionState, updateComposerControls};"
+);
+const controls = makeControls(state, els, isExecutionActive, updateComposerPlaceholder);
+const update = (cancellable, cancelling, execution_version) => {
+  controls.applyExecutionState({cancellable, cancelling, execution_version});
+  controls.updateComposerControls();
+};
+update(true, false, 1);
+assert.equal(sendBtn.dataset.mode, "stop");
+assert.equal(sendBtn.disabled, false);
+update(true, true, 2);
+assert.equal(sendBtn.disabled, true);
+update(false, false, 3);
+assert.equal(sendBtn.dataset.mode, "send");
+assert.equal(sendBtn.disabled, false);
+update(true, true, 2);  // A slow /api/state response must not restore the spinner.
+assert.equal(sendBtn.dataset.mode, "send");
+assert.equal(sendBtn.disabled, false);
+"""
+        proc = subprocess.run(
+            [NODE, "-e", script, str(WEB_DIR / "app.js")],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
     def test_app_js_has_valid_syntax(self) -> None:
         proc = subprocess.run(
             [NODE, "--check", str(WEB_DIR / "app.js")],
