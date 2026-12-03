@@ -17,6 +17,17 @@ from typing import Any, Callable
 
 from agent_team import agy_auth, git_ops
 from agent_team.accounts import AccountStore
+from agent_team.attachments import (
+    ALLOWED_IMAGE_MIMES,
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    AttachmentTooLargeError,
+    parse_base64_upload,
+    parse_multipart_upload,
+    resolve_attachment_path,
+    sanitize_filename,
+    save_attachment,
+)
 from agent_team.chat_hub import ChatHub
 from agent_team.config import (
     HTTP_PRESETS,
@@ -31,6 +42,29 @@ from agent_team.models import utc_now_iso
 RECENT_PROJECTS_LIMIT = 12
 SIBLING_PROJECTS_LIMIT = 50
 BROWSE_MAX_ENTRIES = 500
+MAX_JSON_BODY_BYTES = 2_000_000
+MAX_ATTACHMENT_JSON_BODY_BYTES = 16 * 1024 * 1024
+MAX_ATTACHMENT_MULTIPART_BODY_BYTES = MAX_ATTACHMENT_BYTES * 2 + 2_000_000
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob: data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
+
+SECURITY_HEADERS: dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+}
 
 STATIC_MIME: dict[str, str] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -43,6 +77,13 @@ STATIC_MIME: dict[str, str] = {
 
 def _read_web_asset(filename: str) -> bytes:
     return resources.files("agent_team").joinpath("assets", "web", filename).read_bytes()
+
+
+def _header_safe_filename(name: str) -> str:
+    """Return an ASCII-only, header-safe filename for Content-Disposition."""
+    safe = sanitize_filename(name or "attachment")
+    safe = safe.encode("ascii", "replace").decode("ascii")
+    return safe.replace('"', "_").replace("\\", "_").replace("\r", "_").replace("\n", "_") or "attachment"
 
 
 def recent_projects_path() -> Path:
@@ -477,24 +518,114 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def _send_security_headers(self) -> None:
+        for header, value in SECURITY_HEADERS.items():
+            self.send_header(header, value)
+
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(raw)
 
-    def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0:
+    def _read_raw_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> bytes:
+        raw_length = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_length)
+        except ValueError as exc:
+            raise ValueError(f"Content-Length inválido: {raw_length!r}") from exc
+        if length < 0:
+            raise ValueError("Content-Length no puede ser negativo.")
+        if length > max_bytes:
+            raise AttachmentTooLargeError(
+                f"El cuerpo de la petición supera el límite de {max_bytes} bytes."
+            )
+        if length == 0:
+            return b""
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Cuerpo de la petición incompleto.")
+        return raw
+
+    def _read_json_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
+        raw = self._read_raw_body(max_bytes=max_bytes)
+        if not raw:
             return {}
-        raw = self.rfile.read(min(length, 2_000_000))
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object.")
         return data
+
+    def _handle_attachment_upload(self) -> None:
+        content_type = (self.headers.get("Content-Type") or "").strip()
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        try:
+            if media_type == "multipart/form-data":
+                raw = self._read_raw_body(max_bytes=MAX_ATTACHMENT_MULTIPART_BODY_BYTES)
+                files = parse_multipart_upload(content_type, raw)
+                if not files:
+                    raise ValueError("No se recibió ningún archivo adjunto.")
+                saved = [
+                    save_attachment(
+                        self.server.hub.repo_root,
+                        filename=filename,
+                        content_bytes=content,
+                        mime_type=mime_type,
+                    )
+                    for filename, mime_type, content in files
+                ]
+            elif media_type == "application/json":
+                body = self._read_json_body(max_bytes=MAX_ATTACHMENT_JSON_BODY_BYTES)
+                if "files" in body:
+                    items = body.get("files")
+                    if not isinstance(items, list) or not items:
+                        raise ValueError("La lista de archivos adjuntos está vacía o es inválida.")
+                    if len(items) > MAX_ATTACHMENTS_PER_MESSAGE:
+                        raise ValueError(
+                            f"No se permiten más de {MAX_ATTACHMENTS_PER_MESSAGE} adjuntos por mensaje."
+                        )
+                    saved = []
+                    for item in items:
+                        filename, mime_type, content = parse_base64_upload(item)
+                        saved.append(
+                            save_attachment(
+                                self.server.hub.repo_root,
+                                filename=filename,
+                                content_bytes=content,
+                                mime_type=mime_type,
+                            )
+                        )
+                else:
+                    filename, mime_type, content = parse_base64_upload(body)
+                    saved = [
+                        save_attachment(
+                            self.server.hub.repo_root,
+                            filename=filename,
+                            content_bytes=content,
+                            mime_type=mime_type,
+                        )
+                    ]
+            else:
+                self._send_json(
+                    415,
+                    {"error": f"Content-Type no soportado: {media_type or '(vacío)'}"},
+                )
+                return
+        except AttachmentTooLargeError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"error": f"No se pudo guardar el adjunto: {exc}"})
+            return
+
+        self._send_json(201, {"attachments": saved, "attachment": saved[0]})
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -508,6 +639,40 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(content)
+            return
+
+        if path.startswith("/api/attachments/"):
+            attachment_id = urllib.parse.unquote(path[len("/api/attachments/") :])
+            resolved = resolve_attachment_path(self.server.hub.repo_root, attachment_id)
+            if resolved is None:
+                self._send_json(404, {"error": "Adjunto no encontrado."})
+                return
+            file_path, meta = resolved
+            try:
+                content = file_path.read_bytes()
+            except OSError:
+                self._send_json(404, {"error": "Adjunto no encontrado."})
+                return
+
+            mime_type = str(meta.get("mime_type") or "application/octet-stream")
+            is_inline_image = (
+                str(meta.get("kind") or "").lower() == "image"
+                and mime_type in ALLOWED_IMAGE_MIMES
+            )
+            safe_name = _header_safe_filename(str(meta.get("name") or file_path.name))
+            disposition = "inline" if is_inline_image else "attachment"
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                mime_type if is_inline_image else "application/octet-stream",
+            )
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("Content-Disposition", f'{disposition}; filename="{safe_name}"')
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(content)
             return
@@ -595,16 +760,28 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if path == "/api/attachments":
+            self._handle_attachment_upload()
+            return
+
         try:
             body = self._read_json_body()
+        except AttachmentTooLargeError as exc:
+            self._send_json(413, {"error": str(exc)})
+            return
         except (json.JSONDecodeError, ValueError) as exc:
             self._send_json(400, {"error": f"Invalid JSON: {exc}"})
             return
 
         try:
             if path == "/api/chat/team":
+                attachments = body.get("attachments") or []
+                if not isinstance(attachments, list):
+                    self._send_json(400, {"error": "Los adjuntos deben ser una lista."})
+                    return
                 msg = self.server.hub.send_team_message(
                     str(body.get("content", "")),
+                    attachments=attachments,
                     allow_delegation=bool(body.get("allow_delegation", True)),
                     auto_execute=bool(body.get("auto_execute", True)),
                     async_exec=True,
@@ -614,9 +791,14 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
 
             if path.startswith("/api/chat/agent/"):
                 agent_id = urllib.parse.unquote(path[len("/api/chat/agent/") :])
+                attachments = body.get("attachments") or []
+                if not isinstance(attachments, list):
+                    self._send_json(400, {"error": "Los adjuntos deben ser una lista."})
+                    return
                 msg = self.server.hub.send_direct_message(
                     agent_id,
                     str(body.get("content", "")),
+                    attachments=attachments,
                     async_exec=True,
                 )
                 self._send_json(202, {"ok": True, "message": msg})
@@ -779,6 +961,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.send_header("X-Accel-Buffering", "no")
+        self._send_security_headers()
         self.end_headers()
 
         bus = self.server.hub.bus
