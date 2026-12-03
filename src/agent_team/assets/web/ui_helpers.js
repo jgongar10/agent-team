@@ -379,10 +379,33 @@
   function formatUsageWindowLabel(rawWindow) {
     const raw = String(rawWindow ?? "").trim();
     if (!raw) return "";
-    const key = raw.toLowerCase().replace(/\s+/g, " ").replace(/\*+$/g, "").trim();
-    if (/^5\s*(h|hr|hrs|hour|hours)$/.test(key) || /^5\s*horas?$/.test(key)) return "5 horas";
-    if (/^weekly\b/.test(key) || /^7\s*(d|day|days)$/.test(key) || /^7\s*d[ií]as?$/.test(key)) return "Semanal";
+    const key = raw.toLowerCase().replace(/\s+/g, " ").replace(/[*_]+$/g, "").trim();
+    if (/^(?:5|five)[\s-]*(?:h|hr|hrs|hour|hours|horas?)\b/.test(key)) return "5 horas";
+    if (/^(?:weekly|semanal)\b/.test(key)) return "Semanal";
+    if (/^7[\s-]*(?:d|day|days|d[ií]as?)\b/.test(key)) return "Semanal";
     return raw;
+  }
+
+  const USAGE_ISO_RESET_RE =
+    /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+
+  function formatUsageResetLabel(resetsAt, nowMs = Date.now()) {
+    const raw = String(resetsAt ?? "").trim();
+    if (!raw) return "";
+    if (!USAGE_ISO_RESET_RE.test(raw)) return raw;
+    const targetMs = Date.parse(raw);
+    if (!Number.isFinite(targetMs)) return "";
+    if (new Date(targetMs).getUTCFullYear() <= 1971) return "";
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const diffMs = targetMs - now;
+    if (diffMs <= 0) return "";
+    const totalMin = Math.max(1, Math.ceil(diffMs / 60000));
+    const days = Math.floor(totalMin / 1440);
+    const hours = Math.floor((totalMin % 1440) / 60);
+    const mins = totalMin % 60;
+    if (days > 0) return hours > 0 ? `${days} d ${hours} h` : `${days} d`;
+    if (hours > 0) return mins > 0 ? `${hours} h ${mins} min` : `${hours} h`;
+    return `${mins} min`;
   }
 
   function formatUsagePercent(value) {
@@ -600,7 +623,7 @@
         const level = normalizeUsageLevel(win.level, pct);
         const pctText = pct == null ? usageWindowStatus(acc, win) : `${formatUsagePercent(pct)} % restante`;
         const width = pct == null ? 0 : pct;
-        const reset = String(win.resets_at || win.reset || "").trim();
+        const reset = formatUsageResetLabel(win.resets_at || win.reset || "");
         items.push(
           `<div class="usage-popover-row"><span class="usage-popover-window">${esc(label)}</span><div class="usage-bar-track"><div class="usage-bar-fill level-${level}" style="width: ${formatUsagePercent(width)}%"></div></div><span class="usage-popover-pct level-${level}">${esc(pctText)}</span><span class="usage-popover-reset">${esc(reset)}</span></div>`
         );
@@ -766,6 +789,7 @@
     iconForProvider,
     usageLevelFromRemaining,
     formatUsageWindowLabel,
+    formatUsageResetLabel,
     renderProviderIconSvg,
     renderUsageRingSvg,
     renderUsageRingsHtml,
