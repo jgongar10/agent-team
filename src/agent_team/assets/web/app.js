@@ -143,7 +143,6 @@
     githubRepoModal: document.getElementById("githubRepoModal"),
     githubRepoForm: document.getElementById("githubRepoForm"),
     githubRepoInput: document.getElementById("githubRepoInput"),
-    githubRepoBranchInput: document.getElementById("githubRepoBranchInput"),
     githubRepoError: document.getElementById("githubRepoError"),
     githubRepoSubmitBtn: document.getElementById("githubRepoSubmitBtn"),
     closeGithubRepoModalBtn: document.getElementById("closeGithubRepoModalBtn"),
@@ -2460,7 +2459,6 @@
     ev.preventDefault();
     if (githubRepoSubmitting) return;
     const repo = (els.githubRepoInput ? els.githubRepoInput.value : "").trim();
-    const branch = (els.githubRepoBranchInput ? els.githubRepoBranchInput.value : "").trim();
     if (!repo) {
       showGithubRepoError("Introduce un repositorio de GitHub (URL o owner/repo).");
       if (els.githubRepoInput) els.githubRepoInput.focus();
@@ -2470,7 +2468,6 @@
     hideGithubRepoError();
     githubRepoSubmitting = true;
     const submitBtn = els.githubRepoSubmitBtn;
-    const prevLabel = submitBtn ? submitBtn.textContent : "";
     if (submitBtn) {
       submitBtn.disabled = true;
       submitBtn.textContent = "Clonando…";
@@ -2480,7 +2477,7 @@
       const res = await fetch("/api/projects/github", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repo, branch, switch: true }),
+        body: JSON.stringify({ repo, switch: true }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -2502,7 +2499,7 @@
       githubRepoSubmitting = false;
       if (submitBtn) {
         submitBtn.disabled = false;
-        submitBtn.textContent = prevLabel;
+        submitBtn.textContent = "Añadir";
       }
     }
   });
