@@ -480,17 +480,25 @@ class WebAndChatHubTests(unittest.TestCase):
             "accountsBtn",
             "accountsBtnDot",
             "accountsBtnText",
+            "chatSearchInput",
+            "cleanupRunBtn",
         ]
         for old_id in removed_ids:
             with self.subTest(removed_id=old_id):
                 self.assertNotIn(old_id, html_ids)
+
+        # The chat message search and worktree cleanup controls were removed entirely.
+        self.assertNotIn('aria-label="Buscar mensajes"', html)
+        self.assertNotIn("Limpiar WT", html)
+        self.assertNotIn("chatSearchInput", js)
+        self.assertNotIn("cleanupRunBtn", js)
+        self.assertNotIn("messageQuery", js)
 
         # 3. Chat-first controls, OpenBot-style model/accounts panel, worker template & diff modal are present.
         required_controls = [
             "toggleSidebarBtn",
             "repoName",
             "agentSearchInput",
-            "chatSearchInput",
             "agentDiffBtn",
             "diffModal",
             "diffViewer",
