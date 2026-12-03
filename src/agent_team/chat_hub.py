@@ -171,6 +171,22 @@ def _format_token_breakdown(token_usage: dict[str, dict[str, int]] | None) -> st
     return " · ".join(parts)
 
 
+def _coerce_bool(value: Any, default: bool) -> bool:
+    """Normalize JSON/TOML-ish booleans coming from API or policy payloads."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "si", "sí"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 class ChatHub:
     """Coordinates live agent statuses, 1-on-1 chats, `#equipo` chat, and orchestrated runs."""
 
@@ -1351,6 +1367,74 @@ class ChatHub:
             )
             return
 
+        if event_type in (
+            "run_auto_merged",
+            "run_auto_merge_failed",
+            "run_auto_pushed",
+            "run_auto_push_failed",
+        ):
+            out_payload = dict(payload)
+            if event_type == "run_auto_merged":
+                out_payload["reload_recommended"] = True
+            self.bus.emit(event_type, out_payload)
+
+            run_id = str(payload.get("run_id", self.active_run_id)).strip()
+            integration_branch = str(payload.get("integration_branch", "")).strip()
+            if (
+                not integration_branch
+                and self.active_run is not None
+                and getattr(self.active_run, "run_id", "") == run_id
+            ):
+                integration_branch = str(
+                    getattr(self.active_run, "integration_branch", "") or ""
+                ).strip()
+            if not integration_branch and run_id:
+                try:
+                    integration_branch = self.store.load_state(run_id).integration_branch
+                except FileNotFoundError:
+                    integration_branch = ""
+
+            target_branch = str(payload.get("target_branch", "")).strip()
+            sha = str(payload.get("commit_sha", "")).strip()
+            short_sha = sha[:8] if sha else ""
+            remote = str(payload.get("remote", "origin")).strip() or "origin"
+            branch = str(payload.get("branch", "")).strip()
+            error = str(payload.get("error", "")).strip() or "motivo desconocido"
+
+            if event_type == "run_auto_merged":
+                where = f"`{target_branch}`" if target_branch else "la rama actual"
+                suffix = f" ({short_sha})" if short_sha else ""
+                note = f"✅ Cambios fusionados automáticamente en {where}{suffix}."
+            elif event_type == "run_auto_merge_failed":
+                where = f"`{target_branch}`" if target_branch else "la rama actual"
+                integration = f"`{integration_branch}`" if integration_branch else "la rama de integración"
+                note = (
+                    f"⚠️ No se pudo fusionar automáticamente {integration} en {where}: {error}. "
+                    f"La rama de integración queda disponible para fusionarla manualmente."
+                )
+            elif event_type == "run_auto_pushed":
+                pushed_branch = branch or target_branch or "actual"
+                note = (
+                    f"🚀 Rama `{pushed_branch}` publicada en `{remote}` "
+                    f"(`{remote}/{pushed_branch}`)."
+                )
+            else:
+                pushed_branch = branch or target_branch or "la rama actual"
+                integration = f"`{integration_branch}`" if integration_branch else "la rama de integración"
+                note = (
+                    f"⚠️ No se pudo publicar `{pushed_branch}` en `{remote}`: {error}. "
+                    f"Los cambios siguen en {integration}; puedes fusionarlos o publicarlos manualmente."
+                )
+
+            self._append_message(
+                channel="team",
+                sender_id="system",
+                sender_label="Sistema",
+                sender_role="system",
+                content=note,
+            )
+            return
+
         if event_type == "run_finished":
             self.active_run_id = str(payload.get("run_id", self.active_run_id))
             try:
@@ -1388,6 +1472,8 @@ class ChatHub:
         preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
         review_mode_override: str | None = None,
         lead_usage: dict[str, Any] | None = None,
+        auto_merge: bool | None = None,
+        auto_push: bool | None = None,
     ) -> dict[str, Any]:
         """Launch a full orchestrated run wired into the live EventBus and UI."""
         goal = goal.strip()
@@ -1401,6 +1487,9 @@ class ChatHub:
         from agent_team.presets import Orchestrator  # local import avoids circular dependency
 
         cfg = build_mock_config(preset=preset or self.config.preset) if (dry_run or self.dry_run) else self.config
+        if dry_run or self.dry_run:
+            # A dry run must never apply its integration branch to the user's active branch.
+            cfg.auto_merge_target = False
         orch = Orchestrator(
             repo_root=self.repo_root,
             config=cfg,
@@ -1416,6 +1505,8 @@ class ChatHub:
                     preplanned_tasks=preplanned_tasks,
                     review_mode_override=review_mode_override,
                     lead_usage=lead_usage,
+                    auto_merge=auto_merge,
+                    auto_push=auto_push,
                 )
                 with self._lock:
                     self.active_run_id = state.run_id
@@ -1565,12 +1656,25 @@ class ChatHub:
             self._ensure_run_idle(state.run_id)
             message = f"Merge agent-team run {state.run_id}: {state.goal[:72]}"
             commit = git_ops.merge_branch(
-                self.repo_root, state.integration_branch, squash=squash, message=message
+                self.repo_root,
+                state.integration_branch,
+                squash=squash,
+                message=message,
+                allow_untracked=False,
             )
             status = git_ops.git_status(self.repo_root)
             self.bus.emit(
                 "run_status",
                 {"run_id": state.run_id, "status": state.status, "action": "merged"},
+            )
+            self.bus.emit(
+                "run_auto_merged",
+                {
+                    "run_id": state.run_id,
+                    "target_branch": status["branch"],
+                    "commit_sha": commit,
+                    "reload_recommended": True,
+                },
             )
             return {
                 "ok": True,
@@ -1791,6 +1895,11 @@ class ChatHub:
                 "global_config_path": str(global_cfg_path),
                 "preset": cfg.preset,
                 "dry_run": self.dry_run,
+                "auto_merge_integration": cfg.auto_merge_integration,
+                "auto_merge_target": cfg.auto_merge_target,
+                "auto_push": cfg.auto_push,
+                "push_remote": cfg.push_remote,
+                "auto_merge_squash": cfg.auto_merge_squash,
                 "policies": {
                     "max_parallel": cfg.max_parallel,
                     "max_attempts": cfg.max_attempts,
@@ -1798,6 +1907,11 @@ class ChatHub:
                     "review_enabled": cfg.review_enabled,
                     "review_mode": cfg.review_mode,
                     "scout_enabled": cfg.scout_enabled,
+                    "auto_merge_integration": cfg.auto_merge_integration,
+                    "auto_merge_target": cfg.auto_merge_target,
+                    "auto_push": cfg.auto_push,
+                    "push_remote": cfg.push_remote,
+                    "auto_merge_squash": cfg.auto_merge_squash,
                 },
                 "tiers": {
                     "lead": self._serialize_tier_spec(lead_spec, lead_name),
@@ -1898,6 +2012,10 @@ class ChatHub:
                 review_mode=source_cfg.review_mode,
                 scout_enabled=source_cfg.scout_enabled,
                 auto_merge_integration=self.config.auto_merge_integration,
+                auto_merge_target=source_cfg.auto_merge_target,
+                auto_push=source_cfg.auto_push,
+                push_remote=source_cfg.push_remote,
+                auto_merge_squash=source_cfg.auto_merge_squash,
                 cleanup_worktrees=self.config.cleanup_worktrees,
                 fail_fast=self.config.fail_fast,
                 verify_cmds=list(self.config.verify_cmds),
@@ -1995,6 +2113,24 @@ class ChatHub:
             review_enabled = bool(policies_raw.get("review_enabled", cur.review_enabled))
             review_mode = str(policies_raw.get("review_mode", cur.review_mode)).strip().lower()
             scout_enabled = bool(policies_raw.get("scout_enabled", cur.scout_enabled))
+            auto_merge_target = _coerce_bool(
+                policies_raw.get("auto_merge_target", payload.get("auto_merge_target")),
+                cur.auto_merge_target,
+            )
+            auto_push = _coerce_bool(
+                policies_raw.get("auto_push", payload.get("auto_push")),
+                cur.auto_push,
+            )
+            auto_merge_squash = _coerce_bool(
+                policies_raw.get("auto_merge_squash", payload.get("auto_merge_squash")),
+                cur.auto_merge_squash,
+            )
+            push_remote_raw = policies_raw.get("push_remote")
+            if push_remote_raw is None:
+                push_remote_raw = payload.get("push_remote")
+            push_remote = (
+                str(push_remote_raw).strip() if push_remote_raw is not None else cur.push_remote
+            ) or cur.push_remote
 
             if max_parallel < 1 or max_parallel > 32:
                 raise ValueError("max_parallel debe estar entre 1 y 32.")
@@ -2017,6 +2153,10 @@ class ChatHub:
                 review_mode=review_mode,
                 scout_enabled=scout_enabled,
                 auto_merge_integration=cur.auto_merge_integration,
+                auto_merge_target=auto_merge_target,
+                auto_push=auto_push,
+                push_remote=push_remote,
+                auto_merge_squash=auto_merge_squash,
                 cleanup_worktrees=cur.cleanup_worktrees,
                 fail_fast=cur.fail_fast,
                 verify_cmds=list(cur.verify_cmds),
@@ -2079,7 +2219,18 @@ class ChatHub:
             policies = dict(view["policies"])
             if isinstance(payload.get("policies"), dict):
                 policies.update(payload["policies"])
-            for pkey in ("max_parallel", "max_attempts", "escalate_after", "review_enabled", "review_mode", "scout_enabled"):
+            for pkey in (
+                "max_parallel",
+                "max_attempts",
+                "escalate_after",
+                "review_enabled",
+                "review_mode",
+                "scout_enabled",
+                "auto_merge_target",
+                "auto_push",
+                "push_remote",
+                "auto_merge_squash",
+            ):
                 if pkey in payload and payload[pkey] is not None:
                     policies[pkey] = payload[pkey]
             if "review_mode" in policies and "review_enabled" not in payload:
