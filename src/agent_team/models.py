@@ -58,6 +58,10 @@ class TeamConfig:
     review_mode: str = "auto"  # "auto" | "final" | "per_task" | "none"
     scout_enabled: bool = True
     auto_merge_integration: bool = True
+    auto_merge_target: bool = True
+    auto_push: bool = False
+    push_remote: str = "origin"
+    auto_merge_squash: bool = False
     cleanup_worktrees: bool = False
     fail_fast: bool = False
     verify_cmds: list[str] = field(default_factory=list)
@@ -306,6 +310,10 @@ class RunState:
     final_review: dict[str, Any] | None = None
     token_usage: dict[str, dict[str, int]] = field(default_factory=dict)
     pr_url: str = ""
+    merged_to_branch: str | None = None
+    merge_commit_sha: str | None = None
+    pushed_remote: str | None = None
+    pushed_branch: str | None = None
     error: str = ""
 
     def record_usage(self, tier: str, usage: dict[str, Any] | None) -> None:
@@ -344,6 +352,10 @@ class RunState:
             "final_review": self.final_review,
             "token_usage": self.token_usage,
             "pr_url": self.pr_url,
+            "merged_to_branch": self.merged_to_branch,
+            "merge_commit_sha": self.merge_commit_sha,
+            "pushed_remote": self.pushed_remote,
+            "pushed_branch": self.pushed_branch,
             "error": self.error,
         }
 
@@ -372,5 +384,9 @@ class RunState:
             final_review=data.get("final_review"),
             token_usage=dict(data.get("token_usage", {})),
             pr_url=str(data.get("pr_url", "")),
+            merged_to_branch=data.get("merged_to_branch"),
+            merge_commit_sha=data.get("merge_commit_sha"),
+            pushed_remote=data.get("pushed_remote"),
+            pushed_branch=data.get("pushed_branch"),
             error=str(data.get("error", "")),
         )

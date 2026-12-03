@@ -19,6 +19,13 @@ review_mode = "auto"
 # Allow Lead to offload heavy code reading to cheap read-only Scout workers
 scout_enabled = true
 auto_merge_integration = true
+# Merge the integration branch into the local current branch after a successful run.
+auto_merge_target = true
+# Push the resulting branch to push_remote after a successful run.
+auto_push = false
+push_remote = "origin"
+# Squash commits when auto-merging instead of keeping a merge commit.
+auto_merge_squash = false
 cleanup_worktrees = false
 fail_fast = false
 

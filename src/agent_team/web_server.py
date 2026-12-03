@@ -106,6 +106,22 @@ def _read_web_asset(filename: str) -> bytes:
     return resources.files("agent_team").joinpath("assets", "web", filename).read_bytes()
 
 
+def _optional_bool(value: Any, *, field: str) -> bool | None:
+    """Parse an optional boolean JSON field, rejecting ambiguous values."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "si", "sí"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"El campo '{field}' debe ser booleano.")
+
+
 def recent_projects_path() -> Path:
     """Return the user-wide recent projects file (~/.config/agent-team/recent-projects.json)."""
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
@@ -818,6 +834,8 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                     preset=str(body["preset"]) if body.get("preset") else None,
                     dry_run=bool(body.get("dry_run", False)),
                     async_exec=True,
+                    auto_merge=_optional_bool(body.get("auto_merge"), field="auto_merge"),
+                    auto_push=_optional_bool(body.get("auto_push"), field="auto_push"),
                 )
                 self._send_json(202, res)
                 return
@@ -839,7 +857,12 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, result)
                     return
                 if action == "resume":
-                    result = self.server.hub.resume_run(run_id, async_exec=True)
+                    result = self.server.hub.resume_run(
+                        run_id,
+                        async_exec=True,
+                        auto_merge=_optional_bool(body.get("auto_merge"), field="auto_merge"),
+                        auto_push=_optional_bool(body.get("auto_push"), field="auto_push"),
+                    )
                     self._send_json(202, result)
                     return
                 if action == "merge":

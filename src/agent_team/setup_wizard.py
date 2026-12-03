@@ -79,6 +79,10 @@ class WizardState:
     review_mode: str = "auto"
     scout_enabled: bool = True
     auto_merge_integration: bool = True
+    auto_merge_target: bool = True
+    auto_push: bool = False
+    push_remote: str = "origin"
+    auto_merge_squash: bool = False
     fail_fast: bool = False
     cleanup_worktrees: bool = False
     verify_cmds: list[str] = field(default_factory=list)
@@ -324,6 +328,10 @@ def render_team_toml(state: WizardState) -> str:
         f"review_mode = {_toml_str(state.review_mode)}",
         f"scout_enabled = {_toml_bool(state.scout_enabled)}",
         f"auto_merge_integration = {_toml_bool(state.auto_merge_integration)}",
+        f"auto_merge_target = {_toml_bool(state.auto_merge_target)}",
+        f"auto_push = {_toml_bool(state.auto_push)}",
+        f"push_remote = {_toml_str(state.push_remote)}",
+        f"auto_merge_squash = {_toml_bool(state.auto_merge_squash)}",
         f"cleanup_worktrees = {_toml_bool(state.cleanup_worktrees)}",
         f"fail_fast = {_toml_bool(state.fail_fast)}",
         "",

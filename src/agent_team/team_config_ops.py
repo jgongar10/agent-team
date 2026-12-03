@@ -134,6 +134,11 @@ def build_models_config_view(
         "global_config_path": str(global_cfg_path),
         "preset": cfg.preset,
         "dry_run": dry_run,
+        "auto_merge_integration": cfg.auto_merge_integration,
+        "auto_merge_target": cfg.auto_merge_target,
+        "auto_push": cfg.auto_push,
+        "push_remote": cfg.push_remote,
+        "auto_merge_squash": cfg.auto_merge_squash,
         "policies": {
             "max_parallel": cfg.max_parallel,
             "max_attempts": cfg.max_attempts,
@@ -141,6 +146,11 @@ def build_models_config_view(
             "review_enabled": cfg.review_enabled,
             "review_mode": cfg.review_mode,
             "scout_enabled": cfg.scout_enabled,
+            "auto_merge_integration": cfg.auto_merge_integration,
+            "auto_merge_target": cfg.auto_merge_target,
+            "auto_push": cfg.auto_push,
+            "push_remote": cfg.push_remote,
+            "auto_merge_squash": cfg.auto_merge_squash,
         },
         "tiers": {
             "lead": serialize_tier_spec(lead_spec, lead_name),
