@@ -30,6 +30,7 @@ class AgentRequest:
     session_id: str | None = None
     messages: list[dict[str, str]] | None = None
     on_event: EventCallback | None = None
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
