@@ -5,9 +5,18 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 
 from agent_team.events import EventBus
-from agent_team.usage_monitor import UsageMonitor, build_usage_snapshot, level_for_remaining
+from agent_team.usage_monitor import (
+    UsageMonitor,
+    build_usage_snapshot,
+    format_reset_countdown,
+    level_for_remaining,
+    localize_window,
+)
+
+_NOW = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc).timestamp()
 
 
 def _wait_for(predicate, timeout: float = 2.0, interval: float = 0.01) -> bool:
@@ -34,26 +43,26 @@ def _gemini_account(
         quota.append(
             {
                 "group": "Gemini Models",
-                "window": "Weekly",
+                "window": "Weekly Limit Remaining",
                 "remaining": remaining_weekly,
-                "resets_at": "2026-12-10T09:00",
+                "resets_at": "2026-12-08T18:00:00Z",
             }
         )
     if remaining_five is not None:
         quota.append(
             {
                 "group": "Gemini Models",
-                "window": "5 hours",
+                "window": "Five Hour Limit Remaining",
                 "remaining": remaining_five,
-                "resets_at": "2026-12-03T20:00",
+                "resets_at": "2026-12-03T17:16:00+00:00",
             }
         )
     quota.append(
         {
             "group": "Claude Models",
-            "window": "Weekly",
+            "window": "Weekly Limit Remaining",
             "remaining": "10%",
-            "resets_at": "2026-12-10T09:00",
+            "resets_at": "2026-12-08T18:00:00Z",
         }
     )
     return {
@@ -86,10 +95,10 @@ class UsageSnapshotTests(unittest.TestCase):
             [_opencode_account(), _gemini_account()],
             relay_status={"installed": True, "active": True, "proxy_ok": True},
             live_telemetry={"opencode": {"requests": 2}},
-            now=1234.5,
+            now=_NOW,
         )
 
-        self.assertEqual(snapshot["ts"], 1234.5)
+        self.assertEqual(snapshot["ts"], _NOW)
         self.assertEqual([a["provider"] for a in snapshot["accounts"]], ["antigravity", "opencode"])
 
         gemini = snapshot["accounts"][0]
@@ -100,27 +109,92 @@ class UsageSnapshotTests(unittest.TestCase):
         self.assertEqual([ring["label"] for ring in gemini["rings"]], ["Semanal", "5 horas"])
         self.assertEqual([ring["remaining"] for ring in gemini["rings"]], [74, 18])
         self.assertEqual([ring["level"] for ring in gemini["rings"]], ["ok", "warn"])
-        self.assertEqual(gemini["rings"][0]["id"], "weekly")
-        self.assertEqual(gemini["rings"][1]["id"], "five_hour")
-        self.assertEqual(gemini["rings"][1]["resets_at"], "2026-12-03T20:00")
+        self.assertEqual([ring["id"] for ring in gemini["rings"]], ["weekly", "5h"])
+        self.assertEqual(
+            [ring["resets_at"] for ring in gemini["rings"]],
+            ["5 d 3 h", "2 h 16 min"],
+        )
 
         self.assertEqual([group["name"] for group in gemini["groups"]], ["Gemini", "Claude"])
         self.assertEqual(
             [window["label"] for window in gemini["groups"][0]["windows"]],
-            ["Semanal", "5 horas"],
+            ["5 horas", "Semanal"],
+        )
+        self.assertEqual(
+            [window["raw_window"] for window in gemini["groups"][0]["windows"]],
+            ["Five Hour Limit Remaining", "Weekly Limit Remaining"],
+        )
+        self.assertEqual(
+            [window["resets_at"] for window in gemini["groups"][0]["windows"]],
+            ["2 h 16 min", "5 d 3 h"],
         )
         self.assertEqual(gemini["live"]["requests"], 0)
         self.assertFalse(gemini["live"]["active"])
 
+    def test_localize_window_recognizes_agy_variants(self) -> None:
+        cases = {
+            "Five Hour Limit Remaining": "5 horas",
+            "five-hour": "5 horas",
+            "5 hour": "5 horas",
+            "5h": "5 horas",
+            "Weekly Limit Remaining": "Semanal",
+            "weekly": "Semanal",
+            "7 day": "Semanal",
+            "semanal": "Semanal",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(localize_window(raw), expected)
+
+    def test_format_reset_countdown_handles_iso_epoch_and_relative(self) -> None:
+        self.assertEqual(format_reset_countdown("", now=_NOW), "")
+        self.assertEqual(format_reset_countdown(None, now=_NOW), "")  # type: ignore[arg-type]
+        self.assertEqual(
+            format_reset_countdown("2026-12-08T18:00:00Z", now=_NOW),
+            "5 d 3 h",
+        )
+        self.assertEqual(
+            format_reset_countdown("2026-12-03T17:16:00+00:00", now=_NOW),
+            "2 h 16 min",
+        )
+        self.assertEqual(
+            format_reset_countdown("2026-12-04T15:00:00Z", now=_NOW),
+            "1 d",
+        )
+        self.assertEqual(
+            format_reset_countdown("2026-12-03T16:00:00Z", now=_NOW),
+            "1 h",
+        )
+        self.assertEqual(
+            format_reset_countdown("2026-12-03T15:05:30Z", now=_NOW),
+            "5 min",
+        )
+        self.assertEqual(
+            format_reset_countdown("1970-01-01T00:00:00Z", now=_NOW),
+            "",
+        )
+        self.assertEqual(
+            format_reset_countdown("2026-12-03T14:59:00Z", now=_NOW),
+            "",
+        )
+        self.assertEqual(format_reset_countdown("2 h 16 min", now=_NOW), "2 h 16 min")
+
     def test_gemini_single_ring_fallback_and_level_thresholds(self) -> None:
-        only_five = build_usage_snapshot([_gemini_account(remaining_weekly=None, remaining_five="10%")])
+        only_five = build_usage_snapshot(
+            [_gemini_account(remaining_weekly=None, remaining_five="10%")],
+            now=_NOW,
+        )
         rings = only_five["accounts"][0]["rings"]
         self.assertEqual(len(rings), 1)
         self.assertEqual(rings[0]["label"], "5 horas")
+        self.assertEqual(rings[0]["id"], "5h")
         self.assertEqual(rings[0]["remaining"], 10)
         self.assertEqual(rings[0]["level"], "critical")
 
-        only_weekly = build_usage_snapshot([_gemini_account(remaining_weekly="18%", remaining_five=None)])
+        only_weekly = build_usage_snapshot(
+            [_gemini_account(remaining_weekly="18%", remaining_five=None)],
+            now=_NOW,
+        )
         rings = only_weekly["accounts"][0]["rings"]
         self.assertEqual(len(rings), 1)
         self.assertEqual(rings[0]["label"], "Semanal")
@@ -170,7 +244,7 @@ class UsageSnapshotTests(unittest.TestCase):
                 "thinking_tokens": 60,
             }
         }
-        snapshot = build_usage_snapshot([_opencode_account()], relay, live, now=99.0)
+        snapshot = build_usage_snapshot([_opencode_account()], relay, live, now=_NOW)
         account = snapshot["accounts"][0]
 
         self.assertEqual(account["provider"], "opencode")
@@ -179,7 +253,7 @@ class UsageSnapshotTests(unittest.TestCase):
         self.assertEqual(account["rings"][0]["label"], "Cuota")
         self.assertEqual(account["rings"][0]["remaining"], 73)
         self.assertEqual(account["rings"][0]["level"], "ok")
-        self.assertEqual(account["rings"][0]["resets_at"], "2026-12-03T21:00")
+        self.assertEqual(account["rings"][0]["resets_at"], "6 h")
 
         self.assertTrue(account["live"]["active"])
         self.assertEqual(account["live"]["requests"], 4)
