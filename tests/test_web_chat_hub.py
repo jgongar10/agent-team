@@ -472,6 +472,8 @@ class WebAndChatHubTests(unittest.TestCase):
             "photoInput",
             "attachBtn",
             "githubRepoBranchInput",
+            "projectPickerBtn",
+            "projectModal",
         ]
         for old_id in removed_ids:
             with self.subTest(removed_id=old_id):
@@ -480,7 +482,7 @@ class WebAndChatHubTests(unittest.TestCase):
         # 3. Chat-first controls, OpenBot-style model/accounts panel, worker template & diff modal are present.
         required_controls = [
             "toggleSidebarBtn",
-            "projectPickerBtn",
+            "repoName",
             "agentSearchInput",
             "chatSearchInput",
             "agentDiffBtn",

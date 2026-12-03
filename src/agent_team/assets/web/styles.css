@@ -146,27 +146,18 @@ input[type="search"]::-webkit-search-cancel-button {
   min-width: 0;
 }
 
-.repo-picker {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+.repo-name {
   max-width: min(360px, 48vw);
-  padding: 5px 9px;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  padding: 0 4px;
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.015em;
-  cursor: pointer;
-  transition: background 150ms var(--ease-ui);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.repo-picker:hover { background: var(--bg-shell-hover); }
-.repo-picker-glyph { color: var(--text-secondary); flex-shrink: 0; }
-.repo-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.repo-picker-caret { color: var(--text-muted); flex-shrink: 0; }
 
 .accounts-pill-btn {
   display: inline-flex;
@@ -1393,95 +1384,6 @@ input[type="search"]::-webkit-search-cancel-button {
 .diff-del { color: var(--diff-del-text); background: var(--diff-del-bg); }
 .diff-hunk { color: var(--diff-hunk-text); background: rgba(255, 255, 255, 0.05); padding-top: 1px; padding-bottom: 1px; }
 
-.project-modal-body {
-  padding: 16px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  overflow-y: auto;
-}
-.project-section { display: flex; flex-direction: column; gap: 6px; }
-.section-label {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-muted);
-}
-.project-list, .browse-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  max-height: 204px;
-  padding-bottom: 2px;
-  overflow-y: auto;
-}
-.project-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-primary);
-  font-family: var(--font-sans);
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-  transition: background 140ms var(--ease-ui);
-}
-.project-row:hover { background: var(--bg-elevated-hover); }
-.project-row:disabled { opacity: 0.72; cursor: default; }
-.project-row.current { background: var(--bg-shell-active); }
-.browse-row { cursor: default; }
-.project-row-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 0;
-  background: transparent;
-  border: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: inherit;
-}
-.project-row-name { font-weight: 500; }
-.project-row-path {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.project-row-badges { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
-.badge {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--text-secondary);
-}
-.badge-git { color: var(--text-secondary); background: rgba(255, 255, 255, 0.08); }
-.badge-team { color: var(--text-secondary); background: rgba(255, 255, 255, 0.08); }
-.badge-current { color: var(--text-primary); background: rgba(255, 255, 255, 0.14); }
-.project-row-action { flex-shrink: 0; padding: 3px 9px; font-size: 12px; }
-.project-active-card {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  border: 1px solid var(--shell-border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated-sub);
-}
-.project-active-card .project-row-path { flex: 1; }
-.browse-toolbar { display: flex; align-items: center; gap: 8px; padding: 0 10px; }
 .mono-muted {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1490,7 +1392,6 @@ input[type="search"]::-webkit-search-cancel-button {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.manual-path-row { display: flex; gap: 8px; }
 .field-input {
   flex: 1;
   min-width: 0;
