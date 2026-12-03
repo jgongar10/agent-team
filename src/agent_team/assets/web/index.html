@@ -10,115 +10,154 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="topbar-left">
-        <button id="toggleSidebarBtn" class="btn-icon" type="button" aria-label="Alternar barra lateral" title="Barra lateral">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+        <button id="toggleSidebarBtn" class="btn-icon" type="button" aria-label="Alternar barra lateral" aria-pressed="false" title="Barra lateral">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
         </button>
         <button id="projectPickerBtn" class="repo-picker" type="button" title="Cambiar proyecto">
+          <svg class="repo-picker-glyph" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2A1.2 1.2 0 0 1 3.7 3h3l1.3 1.5h4.3a1.2 1.2 0 0 1 1.2 1.2v6.1a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V4.2z"/></svg>
           <span id="repoName" class="repo-name">…</span>
-          <svg class="repo-picker-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
+          <svg class="repo-picker-caret" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
         </button>
       </div>
 
       <div class="topbar-right">
+        <button id="relayPill" class="relay-pill hidden" type="button" title="Estado de opencode-relay (clic para actualizar)">
+          <span id="relayPillDot" class="dot" aria-hidden="true"></span>
+          <span id="relayPillText">Relay</span>
+        </button>
         <button id="accountsBtn" class="accounts-pill-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="Cuentas y modelos">
-          <span id="accountsBtnDot" class="dot"></span>
+          <span id="accountsBtnDot" class="dot" aria-hidden="true"></span>
           <span id="accountsBtnText">Cuentas</span>
-          <svg class="pill-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
+          <svg class="pill-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
         </button>
         <span id="connPill" class="conn-pill" title="Estado de conexión">
-          <span class="dot"></span>
+          <span class="dot" aria-hidden="true"></span>
           <span id="connText">Conectando</span>
         </span>
       </div>
     </header>
 
     <main class="workbench">
-      <!-- Left sidebar -->
       <aside id="sidebar" class="sidebar" aria-label="Canales y equipo">
         <div class="sidebar-search">
-          <input id="agentSearchInput" class="search-input" type="search" placeholder="Buscar…" aria-label="Filtrar agentes" />
+          <svg class="search-glyph" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.5"/><line x1="10.6" y1="10.6" x2="13.8" y2="13.8"/></svg>
+          <input id="agentSearchInput" class="search-input sidebar-search-input" type="search" placeholder="Filtrar agentes…" aria-label="Filtrar agentes" />
         </div>
 
-        <div class="sidebar-group">
-          <button id="teamChannelBtn" class="channel-row active" data-channel="team" type="button">
-            <span class="nav-icon" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="6" y1="2.5" x2="4.5" y2="13.5"/><line x1="11.5" y1="2.5" x2="10" y2="13.5"/><line x1="2.5" y1="6" x2="13.5" y2="6"/><line x1="2" y1="10.5" x2="13" y2="10.5"/></svg>
-            </span>
-            <span class="channel-main">
-              <span class="channel-name">equipo</span>
-            </span>
-            <span id="teamUnread" class="unread-badge hidden">0</span>
-          </button>
-        </div>
-
-        <div class="sidebar-group">
-          <div class="group-title">Equipo fijo</div>
-          <div id="baseAgentsList" class="agent-list"></div>
-          <button id="workerTemplateBtn" class="channel-row" data-channel="worker_template" type="button">
-            <span class="nav-icon" aria-hidden="true">
-              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2.5" y1="4.5" x2="13.5" y2="4.5"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><line x1="2.5" y1="11.5" x2="13.5" y2="11.5"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="7" cy="11.5" r="1.4" fill="currentColor"/></svg>
-            </span>
-            <span class="channel-main">
-              <span class="channel-name">Plantilla workers</span>
-              <span id="workerTemplateSub" class="channel-sub"></span>
-            </span>
-          </button>
-        </div>
-
-        <div id="taskGroup" class="sidebar-group">
-          <div class="group-title group-title-row">
-            <span>Workers dinámicos</span>
-            <span id="taskAgentsCount" class="group-count hidden">0</span>
+        <nav class="sidebar-nav" aria-label="Directorio del equipo">
+          <div class="sidebar-group">
+            <button id="teamChannelBtn" class="channel-row active" data-channel="team" type="button" aria-current="page">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="6" y1="2.5" x2="4.5" y2="13.5"/><line x1="11.5" y1="2.5" x2="10" y2="13.5"/><line x1="2.5" y1="6" x2="13.5" y2="6"/><line x1="2" y1="10.5" x2="13" y2="10.5"/></svg>
+              </span>
+              <span class="channel-main">
+                <span class="channel-name">equipo</span>
+              </span>
+              <span id="teamUnread" class="unread-badge hidden">0</span>
+            </button>
           </div>
-          <div id="taskAgentsList" class="agent-list"></div>
-        </div>
+
+          <div class="sidebar-group">
+            <div class="group-title">Equipo fijo</div>
+            <div id="baseAgentsList" class="agent-list"></div>
+            <button id="workerTemplateBtn" class="channel-row" data-channel="worker_template" type="button">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2.5" y1="4.5" x2="13.5" y2="4.5"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><line x1="2.5" y1="11.5" x2="13.5" y2="11.5"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="7" cy="11.5" r="1.4" fill="currentColor"/></svg>
+              </span>
+              <span class="channel-main">
+                <span class="channel-name">Plantilla workers</span>
+                <span id="workerTemplateSub" class="channel-sub"></span>
+              </span>
+            </button>
+          </div>
+
+          <div id="taskGroup" class="sidebar-group">
+            <div class="group-title group-title-row">
+              <span>Workers dinámicos</span>
+              <span id="taskAgentsCount" class="group-count hidden">0</span>
+            </div>
+            <div id="taskAgentsList" class="agent-list"></div>
+          </div>
+        </nav>
       </aside>
 
-      <!-- Main pane -->
       <section class="chat-pane" aria-label="Conversación">
         <header class="chat-header">
           <div class="chat-header-left">
             <h1 id="chatTitle" class="chat-title"># equipo</h1>
-            <!-- Unified OpenBot model & account trigger inline inside the single clean header -->
             <div id="memberConfigBar" class="member-config-bar hidden" aria-label="Modelo, cuenta y esfuerzo">
               <button id="memberModelPickerBtn" class="model-trigger-pill" type="button" aria-haspopup="dialog" aria-expanded="false">
                 <span id="memberTriggerIcon" class="model-trigger-icon" aria-hidden="true"></span>
                 <span id="memberTriggerModel" class="model-trigger-model">Modelo</span>
                 <span id="memberTriggerEffort" class="model-trigger-effort hidden"></span>
-                <svg class="model-trigger-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
+                <svg class="model-trigger-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
               </button>
 
-              <select id="memberRevPolicySelect" class="pill-select hidden" aria-label="Modo de revisión" title="Revisión">
-                <option value="auto">Rev: auto</option>
-                <option value="final">Rev: final</option>
-                <option value="per_task">Rev: tarea</option>
-                <option value="none">Rev: off</option>
-              </select>
+              <span class="pill-select-wrap">
+                <select id="memberRevPolicySelect" class="pill-select hidden" aria-label="Modo de revisión" title="Revisión">
+                  <option value="auto">Rev: auto</option>
+                  <option value="final">Rev: final</option>
+                  <option value="per_task">Rev: tarea</option>
+                  <option value="none">Rev: off</option>
+                </select>
+                <svg class="pill-select-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
+              </span>
             </div>
           </div>
 
           <div class="chat-header-tools">
-            <input id="chatSearchInput" class="search-input chat-search" type="search" placeholder="Buscar…" aria-label="Buscar mensajes" />
+            <div class="chat-search-wrap">
+              <svg class="search-glyph" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.5"/><line x1="10.6" y1="10.6" x2="13.8" y2="13.8"/></svg>
+              <input id="chatSearchInput" class="search-input chat-search" type="search" placeholder="Buscar…" aria-label="Buscar mensajes" />
+            </div>
+            <button id="cancelActiveBtn" class="btn-danger btn-compact hidden" type="button" title="Detener agentes activos">Detener</button>
+            <button id="resumeRunBtn" class="btn-ghost btn-compact hidden" type="button" title="Reanudar run fallido o cancelado">Reanudar</button>
+            <button id="cleanupRunBtn" class="btn-ghost btn-compact hidden" type="button" title="Limpiar worktrees del run activo">Limpiar WT</button>
             <button id="agentDiffBtn" class="btn-ghost btn-compact hidden" type="button">Diff</button>
           </div>
         </header>
 
-        <!-- Minimal Worker Template policies surface -->
+        <div id="runProgressStrip" class="run-strip hidden" aria-live="polite">
+          <button id="runProgressToggle" class="run-strip-bar" type="button" aria-expanded="false">
+            <span class="run-strip-left">
+              <span id="runStripDot" class="status-dot working" aria-hidden="true"></span>
+              <span id="runStripText" class="run-strip-text"></span>
+            </span>
+            <span class="run-strip-right">
+              <span id="runStripTime" class="run-strip-time"></span>
+              <span class="run-strip-chev" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
+              </span>
+            </span>
+          </button>
+          <div id="runStripFill" class="run-strip-fill" aria-hidden="true"></div>
+          <div id="runStripTasks" class="run-strip-tasks hidden"></div>
+        </div>
+
         <section id="workerTemplatePane" class="template-pane hidden" aria-label="Plantilla de workers">
           <form id="workerTemplateForm" class="template-settings">
             <div class="setting-row">
-              <label class="setting-label" for="wtMaxParallel">Máximo en paralelo</label>
+              <div class="setting-copy">
+                <label class="setting-label" for="wtMaxParallel">Máximo en paralelo</label>
+                <span class="setting-hint">Workers simultáneos en worktrees aislados</span>
+              </div>
               <input id="wtMaxParallel" class="setting-num" type="number" min="1" max="32" value="6" />
             </div>
             <div class="setting-row">
-              <label class="setting-label" for="wtEscalateAfter">Escalar tras fallos</label>
+              <div class="setting-copy">
+                <label class="setting-label" for="wtEscalateAfter">Escalar tras fallos</label>
+                <span class="setting-hint">Intentos antes de pasar al escalador</span>
+              </div>
               <input id="wtEscalateAfter" class="setting-num" type="number" min="0" max="20" value="3" />
             </div>
             <label class="setting-row setting-row-check">
-              <span class="setting-label">Scout de solo lectura</span>
+              <span class="setting-copy">
+                <span class="setting-label">Scout de solo lectura</span>
+                <span class="setting-hint">Delega exploración de archivos grandes en un worker ligero</span>
+              </span>
               <input id="wtScoutEnabled" class="setting-check" type="checkbox" checked />
             </label>
-            <div id="wtError" class="form-error hidden"></div>
+            <div id="wtError" class="form-error hidden" role="alert"></div>
             <div class="setting-foot">
               <button id="wtSaveBtn" class="btn-primary" type="submit">Guardar</button>
             </div>
@@ -127,7 +166,9 @@
 
         <div id="streamContainer" class="stream-container">
           <div id="messageStream" class="message-stream" role="log" aria-live="polite"></div>
-          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" aria-label="Ir al final">↓</button>
+          <button id="scrollToBottomBtn" class="scroll-bottom-btn hidden" type="button" aria-label="Ir al final" title="Ir al final">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="3.5" x2="8" y2="12.5"/><polyline points="4.5 9 8 12.5 11.5 9"/></svg>
+          </button>
         </div>
 
         <footer id="composerWrap" class="composer-wrap">
@@ -141,12 +182,12 @@
                 placeholder="Escribe al equipo…"
               ></textarea>
               <div class="composer-actions">
-                <label id="delegationToggleWrap" class="checkbox-inline" title="Delegación automática">
+                <label id="delegationToggleWrap" class="checkbox-inline" title="Delegación automática en worktrees">
                   <input id="delegationToggle" type="checkbox" checked />
                   <span>Auto</span>
                 </label>
                 <button id="sendBtn" class="send-btn" type="submit" aria-label="Enviar" title="Enviar">
-                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4 7.5 8 3.5 12 7.5"/></svg>
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4 7.5 8 3.5 12 7.5"/></svg>
                 </button>
               </div>
             </form>
@@ -156,23 +197,21 @@
     </main>
   </div>
 
-  <!-- Floating OpenBot-style Model & Account Picker Popover -->
   <div id="modelAccountPopover" class="ob-popover hidden" role="dialog" aria-label="Cuentas y modelos">
     <div id="popoverTargetBar" class="ob-target-bar hidden">
       <div class="ob-target-tabs" role="tablist">
-        <button class="ob-target-tab active" data-target="lead" type="button">Líder</button>
-        <button class="ob-target-tab" data-target="reviewer" type="button">Revisor</button>
-        <button class="ob-target-tab" data-target="worker_template" type="button">Workers</button>
+        <button class="ob-target-tab active" data-target="lead" type="button" role="tab" aria-selected="true">Líder</button>
+        <button class="ob-target-tab" data-target="reviewer" type="button" role="tab" aria-selected="false">Revisor</button>
+        <button class="ob-target-tab" data-target="worker_template" type="button" role="tab" aria-selected="false">Workers</button>
       </div>
     </div>
     <div id="openbotPopoverMount"></div>
   </div>
 
-  <!-- Modal: Diff viewer -->
   <div id="diffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="diffModalTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-head">
-        <div>
+        <div class="modal-head-copy">
           <h2 id="diffModalTitle">Diff</h2>
           <div id="diffModalSub" class="mono-muted"></div>
         </div>
@@ -180,7 +219,7 @@
           <button id="copyDiffBtn" class="btn-ghost btn-compact" type="button">Copiar</button>
           <button id="refreshDiffBtn" class="btn-ghost btn-compact" type="button">Recargar</button>
           <button id="closeDiffModalBtn" class="btn-icon" type="button" aria-label="Cerrar">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
           </button>
         </div>
       </div>
@@ -190,13 +229,12 @@
     </div>
   </div>
 
-  <!-- Modal: Switch active project -->
   <div id="projectModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-head">
         <h2 id="projectModalTitle">Proyectos</h2>
         <button id="closeProjectModalBtn" class="btn-icon" type="button" aria-label="Cerrar">
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
         </button>
       </div>
       <div class="project-modal-body">
@@ -218,7 +256,9 @@
         <section class="project-section">
           <div class="section-label">Carpetas</div>
           <div class="browse-toolbar">
-            <button id="browseUpBtn" class="btn-ghost btn-compact" type="button">↑</button>
+            <button id="browseUpBtn" class="btn-icon btn-icon-sm" type="button" aria-label="Subir un nivel" title="Subir un nivel">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4.5 7 8 3.5 11.5 7"/></svg>
+            </button>
             <span id="browsePathLabel" class="mono-muted"></span>
           </div>
           <div id="browseList" class="browse-list"></div>
@@ -233,13 +273,13 @@
             />
             <button class="btn-ghost" type="submit">Ir</button>
           </form>
-          <div class="modal-foot">
-            <button id="cancelProjectModalBtn" class="btn-ghost" type="button">Cancelar</button>
-            <button id="useBrowsePathBtn" class="btn-primary" type="button" disabled>Abrir</button>
-          </div>
         </section>
 
-        <div id="projectModalError" class="form-error hidden"></div>
+        <div id="projectModalError" class="form-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="cancelProjectModalBtn" class="btn-ghost" type="button">Cancelar</button>
+        <button id="useBrowsePathBtn" class="btn-primary" type="button" disabled>Abrir</button>
       </div>
     </div>
   </div>
@@ -247,6 +287,7 @@
   <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
   <div id="toastContainer" class="toast-container" role="status" aria-live="polite"></div>
 
+  <script src="/ui_helpers.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

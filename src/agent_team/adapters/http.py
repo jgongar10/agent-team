@@ -181,10 +181,16 @@ class HTTPAdapter(AgentAdapter):
         encoded = json.dumps(body).encode("utf-8")
         last_error: Exception | None = None
 
+        sock_timeout = (
+            self.spec.timeout_seconds
+            if self.spec.timeout_seconds > 0
+            else (self.spec.idle_timeout_seconds if self.spec.idle_timeout_seconds > 0 else None)
+        )
+        open_kwargs = {"timeout": sock_timeout} if sock_timeout else {}
         for attempt in range(3):
             req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.spec.timeout_seconds) as resp:
+                with urllib.request.urlopen(req, **open_kwargs) as resp:
                     raw_bytes = resp.read()
                     return json.loads(raw_bytes.decode("utf-8"))
             except urllib.error.HTTPError as exc:
@@ -218,8 +224,14 @@ class HTTPAdapter(AgentAdapter):
         reasoning_parts: list[str] = []
         usage: dict[str, Any] = {}
 
+        sock_timeout = (
+            self.spec.timeout_seconds
+            if self.spec.timeout_seconds > 0
+            else (self.spec.idle_timeout_seconds if self.spec.idle_timeout_seconds > 0 else None)
+        )
+        open_kwargs = {"timeout": sock_timeout} if sock_timeout else {}
         try:
-            with urllib.request.urlopen(req, timeout=self.spec.timeout_seconds) as resp:
+            with urllib.request.urlopen(req, **open_kwargs) as resp:
                 ctype = resp.headers.get("Content-Type", "")
                 if "application/json" in ctype:
                     raw = json.loads(resp.read().decode("utf-8"))

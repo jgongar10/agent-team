@@ -15,7 +15,10 @@ venv/
 .agent-team/runs/
 .agent-team/worktrees/
 .agent-team/chat-prompts/
+.agent-team/attachments/
 .agent-team/ui-events.jsonl
+.agent-team/ui-events.jsonl.*
+.agent-team/ui-server.log
 .agent-team/workspace-chat.json
 
 # Editors / OS

@@ -48,13 +48,18 @@ class Orchestrator:
         config: TeamConfig,
         log: LogCallback | None = None,
         on_event: OrchestratorEventCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.repo_root = git_ops.resolve_repo_root(repo_root)
         self.config = config
         self.store = RunStore(self.repo_root / config.runs_root)
         self.log: LogCallback = log or (lambda msg: print(msg, flush=True))
         self.on_event = on_event
+        self.cancel_event = cancel_event
         self.git_lock = threading.Lock()
+
+    def _is_cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.on_event is not None:
@@ -149,13 +154,16 @@ class Orchestrator:
         """Resume a previously interrupted or partially completed run."""
         state = self.store.load_state(run_id)
         self.log(f"[run:{run_id}] Resuming preset '{state.preset}' (previous status: {state.status})")
-        # Reset interrupted/blocked tasks (and failed tasks that still have remaining budget)
+        # Reset interrupted/blocked/cancelled tasks (and failed tasks that still have remaining budget)
+        state.error = ""
+        state.status = "running"
         for ts in state.tasks.values():
-            if ts.status in ("running", "blocked"):
+            if ts.status in ("running", "blocked", "cancelled"):
                 ts.status = "pending"
                 ts.last_error = ""
             elif ts.status == "failed" and len(ts.attempts) < self.config.max_attempts:
                 ts.status = "pending"
+                ts.last_error = ""
         self.store.save_state(state)
         # Ensure integration worktree exists
         git_ops.create_worktree(
@@ -219,6 +227,13 @@ class Orchestrator:
             else:
                 raise OrchestrationError(f"Unsupported preset: {state.preset!r}")
 
+            if self._is_cancelled():
+                state.status = "cancelled"
+                state.error = "Cancelled by user."
+                self.store.save_state(state)
+                self._emit("run_status", {"run_id": state.run_id, "status": "cancelled", "error": state.error})
+                return state
+
             state.status = "completed" if ok else "failed"
             self.store.save_state(state)
 
@@ -277,10 +292,36 @@ class Orchestrator:
             return raw
         return "final"
 
+    def _emit_run_plan(self, state: RunState) -> None:
+        self._emit(
+            "run_plan",
+            {
+                "run_id": state.run_id,
+                "goal": state.goal,
+                "preset": state.preset,
+                "review_mode": state.review_mode,
+                "max_parallel": self.config.max_parallel,
+                "started_at": state.created_at,
+                "tasks": [
+                    {
+                        "task_id": tid,
+                        "title": ts.spec.title,
+                        "worker_role": ts.spec.worker_role,
+                        "depends_on": list(ts.spec.depends_on),
+                        "effort": ts.spec.effort,
+                        "status": ts.status,
+                        "has_verify": bool(self.config.verify_cmds or ts.spec.verify_cmds),
+                    }
+                    for tid, ts in state.tasks.items()
+                ],
+            },
+        )
+
     def _run_final_review_loop(self, state: RunState) -> bool:
         """Run one integrated final review + bounded cheap-worker fixup rounds (zero lead tokens)."""
         if "reviewer" not in self.config.roles:
             return True
+        self._emit("run_phase", {"run_id": state.run_id, "phase": "final_review"})
         integration_wt = Path(state.integration_worktree)
         full_diff = git_ops.run_git(
             integration_wt, ["diff", f"{state.base_sha}..HEAD"], check=False
@@ -316,6 +357,8 @@ class Orchestrator:
         last_fixup_diff = ""
 
         for round_idx in range(1, max_rounds + 1):
+            if self._is_cancelled():
+                return False
             if round_idx == 1:
                 review_brief = build_final_reviewer_brief(
                     role_prompt=reviewer_prompt,
@@ -362,8 +405,11 @@ class Orchestrator:
                         if self.on_event is not None
                         else None
                     ),
+                    cancel_event=self.cancel_event,
                 )
             )
+            if self._is_cancelled():
+                return False
             with self.git_lock:
                 state.record_usage("reviewer", rev_resp.usage)
             self._emit("agent_status", {"agent_id": "reviewer", "status": "idle", "detail": "Listo"})
@@ -512,8 +558,12 @@ class Orchestrator:
                         if self.on_event is not None
                         else None
                     ),
+                    cancel_event=self.cancel_event,
                 )
             )
+            if self._is_cancelled():
+                self._emit("agent_status", {"agent_id": fix_aid, "status": "cancelled", "detail": "Cancelado"})
+                return False
             with self.git_lock:
                 state.record_usage(fix_role, fix_resp.usage)
             self.store.write_output(
@@ -587,15 +637,27 @@ class Orchestrator:
                 )
                 for task in tasks:
                     state.tasks[task.id] = TaskState(spec=task)
+                    waiting_detail = (
+                        f"Esperando: {', '.join(task.depends_on)}"
+                        if task.depends_on
+                        else "En cola"
+                    )
                     self._emit(
                         "task_registered",
                         {
                             "task_id": task.id,
+                            "title": task.title,
                             "worker_role": task.worker_role,
+                            "depends_on": list(task.depends_on),
+                            "acceptance_criteria": list(task.acceptance_criteria),
+                            "effort": task.effort,
                             "brief": task.description,
                             "scope_files": task.scope_files,
+                            "has_verify": bool(self.config.verify_cmds or task.verify_cmds),
+                            "max_attempts": self.config.max_attempts,
                             "status": "idle",
-                            "detail": f"Pendiente ({task.title})",
+                            "phase": "pending",
+                            "detail": waiting_detail,
                         },
                     )
                 self.log(
@@ -665,15 +727,27 @@ class Orchestrator:
                 )
                 for task in tasks:
                     state.tasks[task.id] = TaskState(spec=task)
+                    waiting_detail = (
+                        f"Esperando: {', '.join(task.depends_on)}"
+                        if task.depends_on
+                        else "En cola"
+                    )
                     self._emit(
                         "task_registered",
                         {
                             "task_id": task.id,
+                            "title": task.title,
                             "worker_role": task.worker_role,
+                            "depends_on": list(task.depends_on),
+                            "acceptance_criteria": list(task.acceptance_criteria),
+                            "effort": task.effort,
                             "brief": task.description,
                             "scope_files": task.scope_files,
+                            "has_verify": bool(self.config.verify_cmds or task.verify_cmds),
+                            "max_attempts": self.config.max_attempts,
                             "status": "idle",
-                            "detail": f"Pendiente ({task.title})",
+                            "phase": "pending",
+                            "detail": waiting_detail,
                         },
                     )
                 self._emit(
@@ -699,6 +773,7 @@ class Orchestrator:
         state.review_mode = effective_review_mode
         state.status = "running"
         self.store.save_state(state)
+        self._emit_run_plan(state)
 
         executor = TaskExecutor(
             repo_root=self.repo_root,
@@ -708,6 +783,7 @@ class Orchestrator:
             git_lock=self.git_lock,
             log=self.log,
             on_event=self.on_event,
+            cancel_event=self.cancel_event,
         )
         scheduler = DAGScheduler(
             executor=executor,
@@ -717,11 +793,12 @@ class Orchestrator:
             git_lock=self.git_lock,
             log=self.log,
             per_task_review=(effective_review_mode == "per_task"),
+            cancel_event=self.cancel_event,
         )
         ok = scheduler.run_all()
-        if ok and effective_review_mode == "final":
+        if ok and not self._is_cancelled() and effective_review_mode == "final":
             ok = self._run_final_review_loop(state)
-        return ok
+        return ok and not self._is_cancelled()
 
     def _run_pipeline(self, state: RunState) -> bool:
         if not state.tasks:
@@ -769,6 +846,7 @@ class Orchestrator:
 
         state.status = "running"
         self.store.save_state(state)
+        self._emit_run_plan(state)
         self.log(f"[run:{state.run_id}] Stage 2-3/3 (implement -> verify -> review)...")
 
         executor = TaskExecutor(
@@ -779,6 +857,7 @@ class Orchestrator:
             git_lock=self.git_lock,
             log=self.log,
             on_event=self.on_event,
+            cancel_event=self.cancel_event,
         )
         ts = state.tasks["implement"]
         if ts.status == "completed":
@@ -823,6 +902,7 @@ class Orchestrator:
 
         state.status = "running"
         self.store.save_state(state)
+        self._emit_run_plan(state)
         self.log(
             f"[run:{state.run_id}] Running tournament with {len(candidates)} candidate(s) in parallel..."
         )
@@ -835,6 +915,7 @@ class Orchestrator:
             git_lock=self.git_lock,
             log=self.log,
             on_event=self.on_event,
+            cancel_event=self.cancel_event,
         )
 
         agent_by_tid = {

@@ -307,6 +307,7 @@ def build_lead_brief(
         "    {\n"
         '      "id": "slug-id",\n'
         '      "worker_role": "backend",\n'
+        '      "effort": "M",\n'
         '      "title": "Imperative title",\n'
         '      "description": "Self-contained instructions, contracts & edge cases",\n'
         '      "depends_on": [],\n'

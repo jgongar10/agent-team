@@ -98,3 +98,12 @@ timeout_seconds = 180
 # adapter = "cli"
 # command = ["my-agent-cli", "--prompt-file", "{prompt_file}"]
 # input_mode = "file"
+
+# --- Optional opencode-relay integration (IPv6 /64 rotation & session rebind) ---
+# Auto-detected if ~/opencode-relay/config.json exists. Uncomment to override:
+# [opencode_relay]
+# enabled = true
+# dir = "~/opencode-relay"
+# max_retries = 6
+# rebind_after = 2
+# rebind_tag = "auto"

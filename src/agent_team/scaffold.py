@@ -10,6 +10,7 @@ from pathlib import Path
 
 from agent_team import git_ops
 from agent_team.config import ConfigError, find_config_path, load_config
+from agent_team.opencode_relay import OpenCodeRelayClient
 
 ROLE_FILES = ("lead.md", "scout.md", "spec.md", "worker.md", "escalator.md", "reviewer.md", "judge.md")
 GITIGNORE_ENTRIES = (".agent-team/runs/", ".agent-team/worktrees/")
@@ -159,5 +160,42 @@ def run_doctor(target_dir: Path, config_override: str | Path | None = None) -> t
                     f"[OK]   Agent '{name}' (http:{spec.api_style}, model={spec.model}): "
                     f"no API key required ({spec.api_base})"
                 )
+
+    has_opencode_agent = any(
+        spec.adapter == "cli" and spec.preset == "opencode" for spec in cfg.agents.values()
+    )
+    relay = OpenCodeRelayClient.from_config_dict(cfg.opencode_relay)
+    if has_opencode_agent or cfg.opencode_relay:
+        if relay.is_active():
+            shim = relay.shim_path()
+            uses_shim, shim_desc = relay.opencode_uses_shim()
+            proxy_ok, proxy_desc = relay.proxy_reachable()
+            if proxy_ok:
+                lines.append(
+                    f"[OK]   opencode-relay active ({relay.relay_dir}): "
+                    f"local proxy {proxy_desc}, max_retries={relay.max_retries()}, "
+                    f"rebind_after={relay.rebind_after()}"
+                )
+            else:
+                lines.append(
+                    f"[WARN] opencode-relay configured ({relay.relay_dir}) "
+                    f"but local proxy unreachable at {proxy_desc} "
+                    "(run `systemctl --user start opencode-local-proxy`)"
+                )
+            if uses_shim:
+                lines.append(f"[OK]   opencode shim in PATH: {shim_desc}")
+            elif shim is not None:
+                lines.append(
+                    f"[OK]   opencode shim will be enforced by agent-team: {shim}"
+                )
+            else:
+                lines.append(
+                    f"[WARN] opencode-shim.sh not found under {relay.relay_dir}; "
+                    f"PATH resolves to: {shim_desc}"
+                )
+        elif relay.settings.enabled is True:
+            lines.append(
+                f"[WARN] opencode-relay enabled in config but not installed at {relay.relay_dir}"
+            )
 
     return healthy, lines

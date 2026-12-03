@@ -59,7 +59,7 @@ class AgentDraft:
     api_key_env: str | None = None
     api_style: str = "openai"
     temperature: float | None = None
-    timeout_seconds: int = 600
+    timeout_seconds: int = 0
 
 
 @dataclass
@@ -619,7 +619,7 @@ def _prompt_agent_quick(
                 preset=None,
                 command=argv,
                 input_mode=input_mode,
-                timeout_seconds=600,
+                timeout_seconds=0,
             )
 
         model = _pick_model(
@@ -635,7 +635,7 @@ def _prompt_agent_quick(
             adapter="cli",
             preset=preset,
             model=model,
-            timeout_seconds=600,
+            timeout_seconds=0,
         )
 
     # HTTP provider
@@ -677,7 +677,7 @@ def _prompt_agent_quick(
             api_key_env=api_key_env,
             api_style=api_style,
             temperature=0.0,
-            timeout_seconds=240,
+            timeout_seconds=0,
         )
 
     pdef = HTTP_PRESETS[preset]

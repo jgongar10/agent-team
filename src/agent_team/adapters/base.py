@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 from typing import Any, Callable
 
 from agent_team.models import AgentSpec
@@ -30,6 +31,7 @@ class AgentRequest:
     session_id: str | None = None
     messages: list[dict[str, str]] | None = None
     on_event: EventCallback | None = None
+    cancel_event: threading.Event | None = None
 
 
 @dataclass

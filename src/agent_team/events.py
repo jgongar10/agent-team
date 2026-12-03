@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import uuid
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_team.models import utc_now_iso
+
+DEFAULT_MAX_LOG_BYTES = 5_000_000
 
 
 @dataclass
@@ -40,11 +43,17 @@ class LiveEvent:
 class EventBus:
     """In-memory pub/sub event bus with optional append-only JSONL persistence."""
 
-    def __init__(self, log_path: Path | None = None, max_history: int = 2000) -> None:
+    def __init__(
+        self,
+        log_path: Path | None = None,
+        max_history: int = 2000,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    ) -> None:
         self._lock = threading.Lock()
         self._seq = 0
         self._history: list[LiveEvent] = []
         self._max_history = max_history
+        self._max_log_bytes = max(0, int(max_log_bytes))
         self._subscribers: list[queue.Queue[LiveEvent]] = []
         self._log_path = log_path
         if self._log_path is not None:
@@ -72,23 +81,30 @@ class EventBus:
                 self._history = self._history[-self._max_history :]
 
             if self._log_path is not None:
+                if (
+                    self._max_log_bytes > 0
+                    and self._log_path.is_file()
+                    and self._log_path.stat().st_size >= self._max_log_bytes
+                ):
+                    backup = self._log_path.with_name(f"{self._log_path.name}.1")
+                    os.replace(self._log_path, backup)
                 with self._log_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n")
 
-            dead: list[queue.Queue[LiveEvent]] = []
-            for sub in self._subscribers:
+            for sub in list(self._subscribers):
                 try:
                     sub.put_nowait(ev)
                 except queue.Full:
-                    # Drop oldest item if subscriber fell behind
+                    # Drop oldest item if subscriber fell behind; if consumer drained
+                    # between Full and get_nowait, retry put_nowait instead of dropping sub.
                     try:
                         sub.get_nowait()
-                        sub.put_nowait(ev)
                     except queue.Empty:
-                        dead.append(sub)
-            for sub in dead:
-                if sub in self._subscribers:
-                    self._subscribers.remove(sub)
+                        pass
+                    try:
+                        sub.put_nowait(ev)
+                    except queue.Full:
+                        pass
             return ev
 
     def history(self, since_seq: int = 0) -> list[LiveEvent]:

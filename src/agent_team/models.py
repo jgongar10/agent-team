@@ -30,10 +30,12 @@ class AgentSpec:
     api_style: str = "openai"  # "openai" | "anthropic"
     temperature: float | None = None
     max_tokens: int = 4096
-    timeout_seconds: int = 600
+    timeout_seconds: int = 0  # 0 = sin límite total de reloj
+    idle_timeout_seconds: int = 300  # corta solo si no emite salida durante N s (0 = desactivado)
     env: dict[str, str] = field(default_factory=dict)
     extra_headers: dict[str, str] = field(default_factory=dict)
     mock_script: dict[str, Any] = field(default_factory=dict)
+    opencode_relay: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -66,6 +68,7 @@ class TeamConfig:
     roles: dict[str, str] = field(default_factory=dict)
     tournament_candidates: list[str] = field(default_factory=list)
     agents: dict[str, AgentSpec] = field(default_factory=dict)
+    opencode_relay: dict[str, Any] = field(default_factory=dict)
 
     def agent_for_role(self, role: str) -> AgentSpec:
         """Resolve the AgentSpec bound to a logical role."""
@@ -92,12 +95,16 @@ class TaskSpec:
     acceptance_criteria: list[str] = field(default_factory=list)
     verify_cmds: list[str] = field(default_factory=list)
     worker_role: str = ""
+    effort: str = ""  # Optional Lead size hint: "S" | "M" | "L"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TaskSpec:
+        raw_effort = str(data.get("effort", "")).strip().upper()
+        if raw_effort not in ("S", "M", "L"):
+            raw_effort = {"SMALL": "S", "MEDIUM": "M", "LARGE": "L"}.get(raw_effort, "")
         return cls(
             id=str(data["id"]),
             title=str(data.get("title", data["id"])),
@@ -107,6 +114,7 @@ class TaskSpec:
             acceptance_criteria=[str(c) for c in data.get("acceptance_criteria", [])],
             verify_cmds=[str(v) for v in data.get("verify_cmds", [])],
             worker_role=str(data.get("worker_role", "")),
+            effort=raw_effort,
         )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -11,6 +12,24 @@ from pathlib import Path
 from typing import Any
 
 from agent_team.models import RunState
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_run_id(run_id: str) -> str:
+    """Validate that `run_id` is a safe single path segment (no traversal or separators)."""
+    cleaned = str(run_id or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not _SAFE_RUN_ID_RE.match(cleaned)
+    ):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    return cleaned
 
 
 def generate_run_id() -> str:
@@ -28,7 +47,11 @@ class RunStore:
         self._lock = threading.Lock()
 
     def run_dir(self, run_id: str) -> Path:
-        return self.runs_root / run_id
+        safe_id = validate_run_id(run_id)
+        target = (self.runs_root / safe_id).resolve()
+        if target.parent != self.runs_root:
+            raise ValueError(f"run_id escapes runs_root: {run_id!r}")
+        return target
 
     def state_path(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "run.json"

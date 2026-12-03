@@ -13,7 +13,7 @@ import urllib.parse
 import webbrowser
 from importlib import resources
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from agent_team import agy_auth, git_ops
 from agent_team.accounts import AccountStore
@@ -27,15 +27,77 @@ from agent_team.config import (
 )
 from agent_team.model_discovery import ModelOption, discover_models, group_models_for_picker
 from agent_team.models import utc_now_iso
+from agent_team.opencode_relay import OpenCodeRelayClient
+from agent_team.state import validate_run_id
 
 RECENT_PROJECTS_LIMIT = 12
 SIBLING_PROJECTS_LIMIT = 50
 BROWSE_MAX_ENTRIES = 500
+MAX_JSON_BODY_BYTES = 2_000_000
+
+LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+FORBIDDEN_JSON_CONTENT_TYPES = frozenset(
+    {
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+    }
+)
+
+SECURITY_HEADERS: dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "font-src 'self'; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'"
+    ),
+}
+
+
+class _HttpStatusError(Exception):
+    """Internal HTTP error carrying an explicit status code."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _extract_host_name(raw_host: str) -> str:
+    value = (raw_host or "").strip().lower()
+    if not value:
+        return ""
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return ""
+        return value[1:end]
+    if ":" in value:
+        host_part, port_part = value.rsplit(":", 1)
+        if port_part.isdigit():
+            return host_part
+    return value
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 STATIC_MIME: dict[str, str] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/ui_helpers.js": ("ui_helpers.js", "application/javascript; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
 
@@ -76,7 +138,7 @@ def _describe_project(path: Path) -> dict[str, Any]:
     }
 
 
-_RUN_ACTIONS = ("diff", "merge", "pr", "cleanup")
+_RUN_ACTIONS = ("diff", "merge", "pr", "cleanup", "cancel", "resume")
 
 
 def _parse_run_action(path: str) -> tuple[str, str] | None:
@@ -88,7 +150,7 @@ def _parse_run_action(path: str) -> tuple[str, str] | None:
         if path.endswith(suffix):
             run_id = urllib.parse.unquote(path[len("/api/runs/") : -len(suffix)]).strip()
             if run_id:
-                return run_id, action
+                return validate_run_id(run_id), action
     return None
 
 
@@ -110,10 +172,28 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         agy_login_fn: Callable[..., dict[str, Any]] | None = None,
         agy_api_key_fn: Callable[..., dict[str, Any]] | None = None,
         account_store: AccountStore | None = None,
+        allowed_roots: Iterable[Path | str] | None = None,
+        relay_status_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.hub = hub
         self._hubs: dict[Path, ChatHub] = {hub.repo_root: hub}
+        self._bound_host = str(server_address[0] or "127.0.0.1").strip().lower()
+        self._allowed_hosts = set(LOCAL_HOSTNAMES)
+        if self._bound_host and self._bound_host not in ("0.0.0.0", "::"):
+            self._allowed_hosts.add(self._bound_host)
+
+        if allowed_roots is not None:
+            roots = [Path(r).expanduser().resolve() for r in allowed_roots]
+        else:
+            initial = hub.repo_root.resolve()
+            candidates = [initial, initial.parent, Path.home().resolve()]
+            roots = []
+            for cand in candidates:
+                if cand not in roots:
+                    roots.append(cand)
+        self.allowed_roots: tuple[Path, ...] = tuple(roots)
+
         self.recent_projects_file = (
             Path(recent_projects_file).expanduser()
             if recent_projects_file is not None
@@ -124,6 +204,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._agy_status_fn = agy_status_fn or agy_auth.get_agy_status
         self._agy_login_fn = agy_login_fn or agy_auth.launch_agy_login
         self._agy_api_key_fn = agy_api_key_fn or agy_auth.configure_agy_gemini_api_key
+        self._relay_status_fn = relay_status_fn
         if account_store is not None:
             self.account_store = account_store
         elif any(fn is not None for fn in (agy_status_fn, agy_login_fn, agy_api_key_fn)):
@@ -140,7 +221,23 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._models_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
         self._agy_status_cache: tuple[float, dict[str, Any]] | None = None
         self._accounts_cache: tuple[float, dict[str, Any]] | None = None
+        self._relay_status_cache: tuple[float, dict[str, Any]] | None = None
         super().__init__(server_address, _RequestHandler)
+
+    def _is_path_allowed(self, resolved: Path) -> bool:
+        return any(_is_within_root(resolved, root) for root in self.allowed_roots)
+
+    def get_relay_status_payload(self, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not refresh and self._relay_status_cache and (now - self._relay_status_cache[0]) < 8.0:
+            return self._relay_status_cache[1]
+        if self._relay_status_fn is not None:
+            payload = self._relay_status_fn()
+        else:
+            relay = OpenCodeRelayClient.from_config_dict(self.hub.config.opencode_relay)
+            payload = relay.live_status(timeout=1.5)
+        self._relay_status_cache = (now, payload)
+        return payload
 
     def _active_hub_providers(self) -> set[str]:
         active: set[str] = set()
@@ -355,6 +452,8 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             raise ValueError(f"La ruta no es una carpeta: {path}")
 
         resolved = path.resolve()
+        if not self._is_path_allowed(resolved):
+            raise PermissionError(f"Ruta fuera de las carpetas permitidas: {resolved}")
         try:
             children = sorted(resolved.iterdir(), key=lambda p: p.name.lower())
         except OSError as exc:
@@ -371,15 +470,18 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 child_path = child.resolve()
             except OSError:
                 continue
+            if not self._is_path_allowed(child_path):
+                continue
             if len(entries) >= BROWSE_MAX_ENTRIES:
                 truncated = True
                 break
             entries.append(_describe_project(child_path))
 
         payload = _describe_project(resolved)
+        parent_str = str(resolved.parent) if self._is_path_allowed(resolved.parent) else ""
         payload.update(
             {
-                "parent": str(resolved.parent),
+                "parent": parent_str,
                 "entries": entries,
                 "truncated": truncated,
             }
@@ -396,10 +498,15 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             raise FileNotFoundError(f"La ruta no existe: {path}")
         if not path.is_dir():
             raise ValueError(f"La ruta no es una carpeta: {path}")
+        resolved_target = path.resolve()
+        if not self._is_path_allowed(resolved_target):
+            raise PermissionError(f"Ruta fuera de las carpetas permitidas: {resolved_target}")
         try:
-            repo_root = git_ops.resolve_repo_root(path.resolve())
+            repo_root = git_ops.resolve_repo_root(resolved_target)
         except git_ops.GitError as exc:
             raise ValueError(f"La carpeta no es un repositorio git: {path}") from exc
+        if not self._is_path_allowed(repo_root.resolve()):
+            raise PermissionError(f"Repositorio fuera de las carpetas permitidas: {repo_root}")
 
         with self._lock:
             hub = self._hubs.get(repo_root)
@@ -476,26 +583,86 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def _send_security_headers(self) -> None:
+        for hdr, val in SECURITY_HEADERS.items():
+            self.send_header(hdr, val)
+
+    def _validate_request_origin(self, *, mutating: bool) -> bool:
+        host_hdr = self.headers.get("Host", "")
+        if host_hdr:
+            hostname = _extract_host_name(host_hdr)
+            if hostname not in self.server._allowed_hosts:
+                self._send_json(403, {"error": f"Forbidden Host header: {host_hdr}"})
+                return False
+
+        if mutating:
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                if origin.lower() == "null":
+                    self._send_json(403, {"error": "Forbidden null Origin header."})
+                    return False
+                parsed_origin = urllib.parse.urlparse(origin)
+                origin_host = (parsed_origin.hostname or "").lower()
+                if (
+                    parsed_origin.scheme not in ("http", "https")
+                    or origin_host not in self.server._allowed_hosts
+                ):
+                    self._send_json(403, {"error": f"Forbidden cross-origin request: {origin}"})
+                    return False
+
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                self._send_json(
+                    403,
+                    {"error": f"Forbidden Sec-Fetch-Site header: {sec_fetch_site}"},
+                )
+                return False
+        return True
+
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(raw)
 
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0:
+        ctype_raw = (self.headers.get("Content-Type") or "").strip()
+        media_type = ctype_raw.split(";", 1)[0].strip().lower() if ctype_raw else ""
+        if media_type in FORBIDDEN_JSON_CONTENT_TYPES:
+            raise _HttpStatusError(415, f"Unsupported Content-Type: {media_type}")
+
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise _HttpStatusError(400, f"Invalid Content-Length: {raw_len!r}") from exc
+        if length < 0:
+            raise _HttpStatusError(400, "Negative Content-Length is not allowed.")
+        if length > MAX_JSON_BODY_BYTES:
+            raise _HttpStatusError(
+                413,
+                f"Payload too large ({length} bytes > {MAX_JSON_BODY_BYTES} bytes).",
+            )
+        if length == 0:
             return {}
-        raw = self.rfile.read(min(length, 2_000_000))
+        if media_type and media_type != "application/json" and not media_type.endswith("+json"):
+            raise _HttpStatusError(415, f"Unsupported Content-Type: {media_type}")
+
+        raw = self.rfile.read(length)
+        if len(raw) > MAX_JSON_BODY_BYTES:
+            raise _HttpStatusError(413, "Payload too large.")
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object.")
         return data
 
     def do_GET(self) -> None:
+        if not self._validate_request_origin(mutating=False):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -507,6 +674,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(content)
             return
@@ -543,6 +711,12 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, self.server.get_agy_status_payload(refresh=refresh))
             return
 
+        if path == "/api/relay-status":
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(200, self.server.get_relay_status_payload(refresh=refresh))
+            return
+
         if path == "/api/projects":
             self._send_json(200, self.server.list_projects())
             return
@@ -551,6 +725,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 payload = self.server.browse_projects(qs.get("path", [""])[0])
+            except PermissionError as exc:
+                self._send_json(403, {"error": str(exc)})
+                return
             except FileNotFoundError as exc:
                 self._send_json(404, {"error": str(exc)})
                 return
@@ -575,7 +752,11 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"agent_id": agent_id, "diff": diff})
             return
 
-        run_action = _parse_run_action(path)
+        try:
+            run_action = _parse_run_action(path)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
         if run_action is not None and run_action[1] == "diff":
             try:
                 payload = self.server.hub.run_integrated_diff(run_action[0])
@@ -591,11 +772,16 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": f"Not found: {path}"})
 
     def do_POST(self) -> None:
+        if not self._validate_request_origin(mutating=True):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
         try:
             body = self._read_json_body()
+        except _HttpStatusError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+            return
         except (json.JSONDecodeError, ValueError) as exc:
             self._send_json(400, {"error": f"Invalid JSON: {exc}"})
             return
@@ -621,6 +807,11 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(202, {"ok": True, "message": msg})
                 return
 
+            if path == "/api/cancel":
+                result = self.server.hub.cancel_active()
+                self._send_json(200, result)
+                return
+
             if path == "/api/runs/start":
                 res = self.server.hub.start_run(
                     str(body.get("goal", "")),
@@ -643,6 +834,14 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             run_action = _parse_run_action(path)
             if run_action is not None:
                 run_id, action = run_action
+                if action == "cancel":
+                    result = self.server.hub.cancel_active(run_id=run_id)
+                    self._send_json(200, result)
+                    return
+                if action == "resume":
+                    result = self.server.hub.resume_run(run_id, async_exec=True)
+                    self._send_json(202, result)
+                    return
                 if action == "merge":
                     result = self.server.hub.merge_run(
                         run_id, squash=bool(body.get("squash", False))
@@ -721,6 +920,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
             return
+        except PermissionError as exc:
+            self._send_json(403, {"error": str(exc)})
+            return
         except KeyError as exc:
             self._send_json(404, {"error": str(exc)})
             return
@@ -734,6 +936,8 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": f"Not found: {path}"})
 
     def do_DELETE(self) -> None:
+        if not self._validate_request_origin(mutating=True):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/accounts/"):
@@ -778,6 +982,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.send_header("X-Accel-Buffering", "no")
+        self._send_security_headers()
         self.end_headers()
 
         bus = self.server.hub.bus
@@ -829,6 +1034,8 @@ def create_web_server(
     agy_login_fn: Callable[..., dict[str, Any]] | None = None,
     agy_api_key_fn: Callable[..., dict[str, Any]] | None = None,
     account_store: AccountStore | None = None,
+    allowed_roots: Iterable[Path | str] | None = None,
+    relay_status_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> AgentTeamHTTPServer:
     """Create a bound AgentTeamHTTPServer ready to serve."""
     return AgentTeamHTTPServer(
@@ -841,6 +1048,8 @@ def create_web_server(
         agy_login_fn=agy_login_fn,
         agy_api_key_fn=agy_api_key_fn,
         account_store=account_store,
+        allowed_roots=allowed_roots,
+        relay_status_fn=relay_status_fn,
     )
 
 

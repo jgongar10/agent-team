@@ -211,7 +211,8 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
         api_style=api_style,
         temperature=temperature,
         max_tokens=int(raw.get("max_tokens", 4096)),
-        timeout_seconds=int(raw.get("timeout_seconds", 600)),
+        timeout_seconds=max(0, int(raw.get("timeout_seconds", 0))),
+        idle_timeout_seconds=max(0, int(raw.get("idle_timeout_seconds", 300))),
         env=env,
         extra_headers=extra_headers,
         mock_script=dict(raw.get("mock_script", {})),
@@ -259,6 +260,10 @@ def load_config(config_path: Path) -> TeamConfig:
     roles_sec = data.get("roles", {})
     tournament_sec = data.get("tournament", {})
     agents_sec = data.get("agents", {})
+    raw_relay_sec = data.get("opencode_relay", {})
+    if raw_relay_sec and not isinstance(raw_relay_sec, dict):
+        raise ConfigError(f"[opencode_relay] in {config_path} must be a TOML table.")
+    opencode_relay: dict[str, Any] = dict(raw_relay_sec) if isinstance(raw_relay_sec, dict) else {}
 
     preset = str(team_sec.get("preset", "lead-workers")).lower()
     if preset not in VALID_PRESETS:
@@ -273,6 +278,10 @@ def load_config(config_path: Path) -> TeamConfig:
         str(name): _build_agent_spec(str(name), raw_agent)
         for name, raw_agent in agents_sec.items()
     }
+    if opencode_relay:
+        for spec in agents.values():
+            if spec.preset == "opencode" and not spec.opencode_relay:
+                spec.opencode_relay = dict(opencode_relay)
 
     roles = {str(role): str(agent_name) for role, agent_name in roles_sec.items()}
     for role, agent_name in roles.items():
@@ -328,6 +337,7 @@ def load_config(config_path: Path) -> TeamConfig:
         roles=roles,
         tournament_candidates=candidates,
         agents=agents,
+        opencode_relay=opencode_relay,
     )
 
 
@@ -389,6 +399,39 @@ def render_config_toml(config: TeamConfig) -> str:
             ]
         )
 
+    if config.opencode_relay:
+        lines.extend(["", "[opencode_relay]"])
+        ordered_relay_keys = (
+            "enabled",
+            "dir",
+            "max_retries",
+            "rebind_after",
+            "rebind_tag",
+            "rotate_dedup_secs",
+            "backoff_secs",
+            "backoff_max_secs",
+        )
+        emitted_keys: set[str] = set()
+        for key in ordered_relay_keys:
+            if key in config.opencode_relay:
+                val = config.opencode_relay[key]
+                if isinstance(val, bool):
+                    lines.append(f"{key} = {_toml_bool(val)}")
+                elif isinstance(val, (int, float)):
+                    lines.append(f"{key} = {val}")
+                else:
+                    lines.append(f"{key} = {_toml_str(str(val))}")
+                emitted_keys.add(key)
+        for key, val in sorted(config.opencode_relay.items()):
+            if key in emitted_keys:
+                continue
+            if isinstance(val, bool):
+                lines.append(f"{key} = {_toml_bool(val)}")
+            elif isinstance(val, (int, float)):
+                lines.append(f"{key} = {val}")
+            else:
+                lines.append(f"{key} = {_toml_str(str(val))}")
+
     for name, agent in config.agents.items():
         safe_key = (
             name
@@ -429,6 +472,8 @@ def render_config_toml(config: TeamConfig) -> str:
         if agent.adapter == "cli" and agent.api_key_env:
             lines.append(f"api_key_env = {_toml_str(agent.api_key_env)}")
         lines.append(f"timeout_seconds = {agent.timeout_seconds}")
+        if agent.idle_timeout_seconds != 300:
+            lines.append(f"idle_timeout_seconds = {agent.idle_timeout_seconds}")
         if agent.env:
             lines.append(f"[agents.{safe_key}.env]")
             for env_k, env_v in sorted(agent.env.items()):

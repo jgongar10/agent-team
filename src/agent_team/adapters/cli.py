@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+from dataclasses import replace
 import json
 import os
+from pathlib import Path
+import signal
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from agent_team.adapters.base import AgentAdapter, AgentRequest, AgentResponse
+from agent_team.models import AgentSpec
+from agent_team.opencode_relay import OpenCodeRelayClient
+from agent_team.progress import extract_plan_steps
 
 
 def _parse_antigravity_event(
@@ -51,6 +58,9 @@ def _parse_antigravity_event(
             }
             state["tools"].append(tool_entry)
             emit({"type": "tool", "tool": tool_entry})
+            plan_steps = extract_plan_steps(tool_entry)
+            if plan_steps:
+                emit({"type": "plan", "steps": plan_steps})
         elif step_type == "agent_response":
             delta = str(su.get("text_delta", ""))
             if delta:
@@ -108,6 +118,9 @@ def _parse_opencode_event(
         }
         state["tools"].append(tool_entry)
         emit({"type": "tool", "tool": tool_entry})
+        plan_steps = extract_plan_steps(tool_entry)
+        if plan_steps:
+            emit({"type": "plan", "steps": plan_steps})
     elif ev_type == "text":
         delta = str(part.get("text") or obj.get("text") or "")
         if delta:
@@ -123,6 +136,24 @@ def _parse_opencode_event(
             }
             state["usage"] = usage
             emit({"type": "usage", "usage": usage})
+    elif ev_type == "error":
+        err = obj.get("error")
+        err_msg = ""
+        if isinstance(err, dict):
+            data = err.get("data") if isinstance(err.get("data"), dict) else {}
+            name = str(err.get("name") or "").strip()
+            msg = str(data.get("message") or err.get("message") or "").strip()
+            status_code = data.get("statusCode") or err.get("statusCode") or data.get("status")
+            parts = [p for p in (name, msg) if p]
+            err_msg = ": ".join(parts) if parts else json.dumps(err, ensure_ascii=False)
+            if status_code and str(status_code) not in err_msg:
+                err_msg = f"{err_msg} (status={status_code})"
+        elif err:
+            err_msg = str(err)
+        elif obj.get("message"):
+            err_msg = str(obj["message"])
+        if err_msg:
+            state["error_msg"] = err_msg
 
 
 def _parse_claude_event(
@@ -162,6 +193,9 @@ def _parse_claude_event(
                 }
                 state["tools"].append(tool_entry)
                 emit({"type": "tool", "tool": tool_entry})
+                plan_steps = extract_plan_steps(tool_entry)
+                if plan_steps:
+                    emit({"type": "plan", "steps": plan_steps})
             elif btype == "text":
                 delta = str(block.get("text", ""))
                 if delta:
@@ -181,6 +215,25 @@ def _parse_claude_event(
 
 class CLIAdapter(AgentAdapter):
     """Runs a local headless coding agent CLI with optional live NDJSON streaming & sessions."""
+
+    def __init__(
+        self,
+        spec: AgentSpec,
+        *,
+        relay: OpenCodeRelayClient | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        super().__init__(spec)
+        self._relay = (
+            relay
+            if relay is not None
+            else (
+                OpenCodeRelayClient.from_config_dict(spec.opencode_relay)
+                if spec.preset == "opencode"
+                else None
+            )
+        )
+        self._sleep = sleep_fn
 
     def _supports_streaming_preset(self) -> bool:
         return self.spec.preset in ("antigravity", "opencode", "claude")
@@ -252,12 +305,7 @@ class CLIAdapter(AgentAdapter):
             rendered.append(request.prompt)
         return rendered
 
-    def invoke(self, request: AgentRequest) -> AgentResponse:
-        started = time.monotonic()
-        streaming = bool(request.on_event is not None and not self.spec.shell)
-        structured_stream = streaming and self._supports_streaming_preset()
-        argv = self._render_command(request, streaming=structured_stream)
-
+    def _build_env(self, request: AgentRequest) -> dict[str, str]:
         env = dict(os.environ)
         env.update(self.spec.env)
         if (
@@ -272,19 +320,35 @@ class CLIAdapter(AgentAdapter):
         env["AGENT_TEAM_TASK_ID"] = request.task_id
         env["AGENT_TEAM_ATTEMPT"] = str(request.attempt)
         env["AGENT_TEAM_PROMPT_FILE"] = str(request.prompt_file)
+        return env
+
+    def _invoke_once(
+        self,
+        request: AgentRequest,
+        *,
+        streaming: bool,
+        structured_stream: bool,
+        env: dict[str, str],
+        started: float,
+    ) -> AgentResponse:
+        argv = self._render_command(request, streaming=structured_stream)
+        run_env = dict(env)
+        if self.spec.preset == "opencode" and self._relay is not None:
+            argv, run_env = self._relay.prepare_env_and_argv(argv, run_env)
 
         stdin_payload = request.prompt if self.spec.input_mode == "stdin" else None
 
-        if streaming:
+        if not self.spec.shell:
             return self._invoke_streaming(
                 request,
                 argv=argv,
-                env=env,
+                env=run_env,
                 stdin_payload=stdin_payload,
                 structured=structured_stream,
                 started=started,
             )
 
+        sub_timeout = self.spec.timeout_seconds if self.spec.timeout_seconds > 0 else None
         try:
             if self.spec.shell:
                 cmd_str = " ".join(argv)
@@ -294,8 +358,8 @@ class CLIAdapter(AgentAdapter):
                     input=stdin_payload,
                     text=True,
                     capture_output=True,
-                    timeout=self.spec.timeout_seconds,
-                    env=env,
+                    timeout=sub_timeout,
+                    env=run_env,
                     shell=True,
                     check=False,
                 )
@@ -306,8 +370,8 @@ class CLIAdapter(AgentAdapter):
                     input=stdin_payload,
                     text=True,
                     capture_output=True,
-                    timeout=self.spec.timeout_seconds,
-                    env=env,
+                    timeout=sub_timeout,
+                    env=run_env,
                     shell=False,
                     check=False,
                 )
@@ -350,6 +414,168 @@ class CLIAdapter(AgentAdapter):
             metadata={"argv": argv},
         )
 
+    def invoke(self, request: AgentRequest) -> AgentResponse:
+        started = time.monotonic()
+        if request.cancel_event is not None and request.cancel_event.is_set():
+            return AgentResponse(
+                ok=False,
+                output="",
+                stderr="Cancelled by user.",
+                exit_code=-2,
+                duration_seconds=0.0,
+                summary="Cancelled by user",
+                session_id=request.session_id or "",
+            )
+        streaming = bool(request.on_event is not None and not self.spec.shell)
+        structured_stream = streaming and self._supports_streaming_preset()
+        env = self._build_env(request)
+
+        resp = self._invoke_once(
+            request,
+            streaming=streaming,
+            structured_stream=structured_stream,
+            env=env,
+            started=started,
+        )
+
+        if (
+            resp.ok
+            or resp.exit_code == -2
+            or (request.cancel_event is not None and request.cancel_event.is_set())
+            or self.spec.preset != "opencode"
+            or self._relay is None
+            or not self._relay.is_active()
+        ):
+            return resp
+
+        # When opencode executes through opencode-shim.sh with client/run_retry.py,
+        # the relay shim itself already performed rotation, session rebind, retries,
+        # and cleanup rotation universally — do not stack a second retry loop on top.
+        executed_argv = resp.metadata.get("argv") if isinstance(resp.metadata, dict) else None
+        if isinstance(executed_argv, list) and self._relay.shim_handles_run_retry(executed_argv, env):
+            return resp
+
+        if not self._relay.is_quota_text(f"{resp.stderr}\n{resp.output}"):
+            return resp
+
+        max_retries = self._relay.max_retries()
+        if max_retries <= 0:
+            return resp
+
+        rebind_after = self._relay.rebind_after()
+        emit = request.on_event or (lambda _ev: None)
+        session_id = resp.session_id or request.session_id
+        acc_tools = list(resp.tools)
+        acc_reasoning = [resp.reasoning] if resp.reasoning else []
+        last_usage = dict(resp.usage)
+        rotations = 0
+        rebound = False
+        consecutive_failures = 0
+
+        xdg_data = env.get("XDG_DATA_HOME", "").strip()
+        standalone_db = (Path(xdg_data) / "opencode" / "opencode.db") if xdg_data else None
+        # Per-invocation owner so parallel workers deduplicate with each other
+        # (`last["owner"] != owner`), while repeated retries by this same worker
+        # still rotate off its own failed /64 block.
+        owner = f"agent-team:{request.role}:{request.task_id}:{os.getpid()}:{threading.get_ident()}"
+        aborted_on_rotate_fail = False
+
+        for attempt in range(1, max_retries + 1):
+            consecutive_failures += 1
+
+            rebind_note = ""
+            if (
+                rebind_after > 0
+                and consecutive_failures >= rebind_after
+                and not rebound
+                and session_id
+            ):
+                ok_rb, rb_detail = self._relay.rebind_session(session_id, db_path=standalone_db)
+                rebound = True
+                rebind_note = f" | rebind: {'ok' if ok_rb else 'fail'} ({rb_detail})"
+                self._relay.log(
+                    f"quota task={request.task_id}; rebind session={session_id} "
+                    f"ok={ok_rb}: {rb_detail} (attempt {attempt}/{max_retries})"
+                )
+
+            ok_rot, rot_detail, reused = self._relay.coordinated_rotate(owner=owner)
+            if ok_rot:
+                rotations += 1
+            self._relay.log(
+                f"quota task={request.task_id}; rotate ok={ok_rot} reused={reused}: "
+                f"{rot_detail} (attempt {attempt}/{max_retries})"
+            )
+
+            rot_status = "reused" if reused else ("ok" if ok_rot else "fail")
+            notice = (
+                f"\n[opencode-relay] cuota alcanzada; rotación /64 {rot_status} "
+                f"({rot_detail}){rebind_note} — "
+                + (
+                    f"reintentando ({attempt}/{max_retries})...\n"
+                    if ok_rot
+                    else "abortando reintentos (relay inaccesible).\n"
+                )
+            )
+            acc_reasoning.append(notice)
+            if streaming:
+                emit({"type": "reasoning_delta", "delta": notice})
+
+            if not ok_rot:
+                aborted_on_rotate_fail = True
+                break
+
+            delay = self._relay.retry_delay(attempt)
+            if delay > 0:
+                self._sleep(delay)
+
+            retry_req = (
+                replace(request, session_id=session_id, prompt="continue")
+                if session_id
+                else request
+            )
+            resp = self._invoke_once(
+                retry_req,
+                streaming=streaming,
+                structured_stream=structured_stream,
+                env=env,
+                started=started,
+            )
+            if resp.session_id:
+                session_id = resp.session_id
+            if resp.tools:
+                acc_tools.extend(resp.tools)
+            if resp.reasoning:
+                acc_reasoning.append(resp.reasoning)
+            if resp.usage:
+                last_usage = dict(resp.usage)
+
+            if resp.ok or not self._relay.is_quota_text(f"{resp.stderr}\n{resp.output}"):
+                break
+        else:
+            if not aborted_on_rotate_fail:
+                # Exhausted retries on quota errors: perform a cleanup rotation so the
+                # contaminated /64 block is not left active for subsequent runs.
+                ok_clean, clean_detail, clean_reused = self._relay.coordinated_rotate(owner=owner)
+                if ok_clean:
+                    rotations += 1
+                self._relay.log(
+                    f"quota task={request.task_id}; retries exhausted; cleanup rotate "
+                    f"ok={ok_clean} reused={clean_reused}: {clean_detail}"
+                )
+
+        meta = dict(resp.metadata)
+        meta["relay_rotations"] = rotations
+        meta["relay_rebound"] = rebound
+        return replace(
+            resp,
+            duration_seconds=round(time.monotonic() - started, 3),
+            session_id=session_id,
+            reasoning="".join(acc_reasoning),
+            tools=acc_tools,
+            usage=last_usage,
+            metadata=meta,
+        )
+
     def _invoke_streaming(
         self,
         request: AgentRequest,
@@ -371,6 +597,7 @@ class CLIAdapter(AgentAdapter):
                 text=True,
                 env=env,
                 bufsize=1,
+                start_new_session=(os.name == "posix"),
             )
         except FileNotFoundError:
             elapsed = round(time.monotonic() - started, 3)
@@ -387,18 +614,26 @@ class CLIAdapter(AgentAdapter):
                 summary=f"Missing CLI binary '{binary}'",
             )
 
+        stdin_thread: threading.Thread | None = None
         if stdin_payload is not None and proc.stdin is not None:
-            try:
-                proc.stdin.write(stdin_payload)
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass
+            pipe = proc.stdin
+            payload = stdin_payload
 
+            def _feed_stdin() -> None:
+                with suppress(BrokenPipeError, OSError):
+                    pipe.write(payload)
+                    pipe.close()
+
+            stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+            stdin_thread.start()
+
+        last_activity = [time.monotonic()]
         stderr_chunks: list[str] = []
 
         def _drain_stderr() -> None:
             assert proc.stderr is not None
             for line in proc.stderr:
+                last_activity[0] = time.monotonic()
                 stderr_chunks.append(line)
 
         err_thread = threading.Thread(target=_drain_stderr, daemon=True)
@@ -415,17 +650,69 @@ class CLIAdapter(AgentAdapter):
         }
         raw_lines: list[str] = []
 
-        timed_out = False
-        timer = threading.Timer(self.spec.timeout_seconds, proc.kill)
-        timer.daemon = True
-        timer.start()
+        timeout_lock = threading.Lock()
+        timeout_reason = [""]
+
+        def _terminate_proc_tree(reason: str) -> None:
+            with timeout_lock:
+                if proc.poll() is not None:
+                    return
+                if not timeout_reason[0]:
+                    timeout_reason[0] = reason
+            if os.name == "posix":
+                with suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=1.5)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
+                with suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                with suppress(OSError):
+                    proc.kill()
+
+        wall_timer: threading.Timer | None = None
+        if self.spec.timeout_seconds > 0:
+            wall_timer = threading.Timer(
+                self.spec.timeout_seconds,
+                _terminate_proc_tree,
+                args=("wall",),
+            )
+            wall_timer.daemon = True
+            wall_timer.start()
+
+        stop_watchdog = threading.Event()
+        watchdog_thread: threading.Thread | None = None
+        cancel_ev = request.cancel_event
+        if self.spec.idle_timeout_seconds > 0 or cancel_ev is not None:
+            idle_limit = float(self.spec.idle_timeout_seconds) if self.spec.idle_timeout_seconds > 0 else 0.0
+            poll_secs = 0.1 if cancel_ev is not None else min(1.0, max(0.05, idle_limit / 4.0))
+
+            def _watch_idle() -> None:
+                while not stop_watchdog.wait(poll_secs):
+                    if proc.poll() is not None:
+                        return
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        _terminate_proc_tree("cancelled")
+                        return
+                    if idle_limit > 0.0 and (time.monotonic() - last_activity[0]) >= idle_limit:
+                        _terminate_proc_tree("idle")
+                        return
+
+            watchdog_thread = threading.Thread(target=_watch_idle, daemon=True)
+            watchdog_thread.start()
 
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
+                last_activity[0] = time.monotonic()
                 raw_lines.append(line)
                 stripped = line.strip()
                 if not stripped:
+                    if not structured:
+                        state["text_parts"].append(line)
                     continue
                 if structured and stripped.startswith("{"):
                     try:
@@ -444,14 +731,51 @@ class CLIAdapter(AgentAdapter):
                 emit({"type": "text_delta", "delta": line})
             proc.wait()
         finally:
-            if not timer.is_alive() and proc.returncode in (-9, 137):
-                timed_out = True
-            timer.cancel()
+            stop_watchdog.set()
+            if wall_timer is not None:
+                wall_timer.cancel()
+            if watchdog_thread is not None:
+                watchdog_thread.join(timeout=2.0)
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=1.0)
             err_thread.join(timeout=2.0)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with suppress(OSError):
+                        stream.close()
 
         elapsed = round(time.monotonic() - started, 3)
         stderr_text = "".join(stderr_chunks)
-        if timed_out:
+        if timeout_reason[0] == "cancelled":
+            return AgentResponse(
+                ok=False,
+                output=state["final_response"] or "".join(state["text_parts"]),
+                stderr="Cancelled by user.",
+                exit_code=-2,
+                duration_seconds=elapsed,
+                summary="Cancelled by user",
+                session_id=state["session_id"],
+                reasoning="".join(state["reasoning_parts"]),
+                tools=state["tools"],
+                usage=state["usage"],
+            )
+        if timeout_reason[0] == "idle":
+            return AgentResponse(
+                ok=False,
+                output=state["final_response"] or "".join(state["text_parts"]),
+                stderr=(
+                    f"Agent '{self.spec.name}' stalled with no output for "
+                    f"{self.spec.idle_timeout_seconds}s (idle timeout)."
+                ),
+                exit_code=-1,
+                duration_seconds=elapsed,
+                summary=f"Idle timeout after {self.spec.idle_timeout_seconds}s without output",
+                session_id=state["session_id"],
+                reasoning="".join(state["reasoning_parts"]),
+                tools=state["tools"],
+                usage=state["usage"],
+            )
+        if timeout_reason[0] == "wall":
             return AgentResponse(
                 ok=False,
                 output=state["final_response"] or "".join(state["text_parts"]),

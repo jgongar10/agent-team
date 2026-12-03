@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from agent_team.config import HTTP_PRESETS
+from agent_team.opencode_relay import OpenCodeRelayClient
 
 _EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<effort>low|medium|high|xhigh|max)$", re.IGNORECASE)
 _EFFORT_LABEL_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
@@ -230,8 +231,16 @@ def discover_models(
             oc_cmd = ["opencode", "models"]
             if extra_env and extra_env.get("XDG_CONFIG_HOME"):
                 oc_cmd = ["opencode", "--standalone", "models"]
+            oc_env = dict(extra_env) if extra_env else {}
+            relay = OpenCodeRelayClient()
+            if relay.is_active():
+                merged_env = dict(os.environ)
+                merged_env.update(oc_env)
+                oc_cmd, prep_env = relay.prepare_env_and_argv(oc_cmd, merged_env)
+                if "PATH" in prep_env:
+                    oc_env["PATH"] = prep_env["PATH"]
             live = parse_opencode_models_output(
-                _run_quick_cmd(oc_cmd, timeout=8.0, extra_env=extra_env)
+                _run_quick_cmd(oc_cmd, timeout=8.0, extra_env=oc_env or None)
             )
             if live:
                 return live, "opencode models"

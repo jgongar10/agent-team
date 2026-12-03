@@ -28,6 +28,7 @@ from agent_team.prompts import (
     load_role_prompt,
     parse_review_result,
 )
+from agent_team.progress import collect_worktree_file_stats, format_file_stats_brief
 from agent_team.state import RunStore
 from agent_team.verifier import run_verification
 
@@ -94,6 +95,7 @@ class TaskExecutor:
         git_lock: threading.Lock,
         log: LogCallback,
         on_event: OrchestratorEventCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.config = config
@@ -102,6 +104,7 @@ class TaskExecutor:
         self.git_lock = git_lock
         self.log = log
         self.on_event = on_event
+        self.cancel_event = cancel_event
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.on_event is not None:
@@ -146,28 +149,56 @@ class TaskExecutor:
             self.store.save_state(self.state)
 
         task_aid = f"task:{task_id}"
-        self._emit(
-            "task_registered",
-            {
-                "task_id": task_id,
-                "worker_role": task_spec.worker_role,
-                "branch": branch,
-                "worktree": str(worktree_path),
-                "brief": task_spec.description,
-                "scope_files": task_spec.scope_files,
-                "status": "working",
-                "detail": f"Iniciando en {branch}",
-            },
-        )
-
         verify_cmds = _dedupe_preserve_order(self.config.verify_cmds + task_spec.verify_cmds)
         review_enabled = (
             self.config.review_enabled if review_override is None else review_override
         )
+        per_task_review = bool(review_enabled and "reviewer" in self.config.roles)
+        task_started_iso = utc_now_iso()
+        self._emit(
+            "task_registered",
+            {
+                "task_id": task_id,
+                "title": task_spec.title,
+                "worker_role": task_spec.worker_role,
+                "depends_on": list(task_spec.depends_on),
+                "acceptance_criteria": list(task_spec.acceptance_criteria),
+                "effort": task_spec.effort,
+                "branch": branch,
+                "worktree": str(worktree_path),
+                "base_ref": start_ref,
+                "brief": task_spec.description,
+                "scope_files": task_spec.scope_files,
+                "has_verify": bool(verify_cmds),
+                "per_task_review": per_task_review,
+                "max_attempts": self.config.max_attempts,
+                "started_at": task_started_iso,
+                "status": "working",
+                "phase": "implementing",
+                "detail": "Preparando worktree…",
+            },
+        )
+
         previous_feedback = task_state.attempts[-1].feedback if task_state.attempts else ""
         start_attempt = len(task_state.attempts) + 1
 
         for attempt in range(start_attempt, self.config.max_attempts + 1):
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                task_state.status = "cancelled"
+                task_state.last_error = "Cancelled by user."
+                with self.git_lock:
+                    self.store.save_state(self.state)
+                self._emit(
+                    "agent_status",
+                    {
+                        "agent_id": task_aid,
+                        "status": "cancelled",
+                        "phase": "cancelled",
+                        "detail": "Cancelado",
+                        "finished_at": utc_now_iso(),
+                    },
+                )
+                return task_state
             role, agent_spec = self._resolve_agent_for_attempt(attempt, forced_agent=forced_agent)
             adapter = create_adapter(agent_spec)
             started_iso = utc_now_iso()
@@ -211,7 +242,17 @@ class TaskExecutor:
                     "agent_id": task_aid,
                     "spec_name": agent_spec.name,
                     "status": "working",
-                    "detail": f"{role} ({agent_spec.name}) · intento {attempt}/{self.config.max_attempts}",
+                    "phase": "implementing",
+                    "attempt": attempt,
+                    "max_attempts": self.config.max_attempts,
+                    "started_at": started_iso,
+                    "has_verify": bool(verify_cmds),
+                    "per_task_review": per_task_review,
+                    "detail": (
+                        f"Escalado a {agent_spec.name} · intento {attempt}/{self.config.max_attempts}"
+                        if role == "escalator"
+                        else f"Implementando · intento {attempt}/{self.config.max_attempts}"
+                    ),
                     "brief": brief,
                 },
             )
@@ -236,8 +277,25 @@ class TaskExecutor:
                     if self.on_event is not None
                     else None
                 ),
+                cancel_event=self.cancel_event,
             )
             resp = adapter.invoke(req)
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                task_state.status = "cancelled"
+                task_state.last_error = "Cancelled by user."
+                with self.git_lock:
+                    self.store.save_state(self.state)
+                self._emit(
+                    "agent_status",
+                    {
+                        "agent_id": task_aid,
+                        "status": "cancelled",
+                        "phase": "cancelled",
+                        "detail": "Cancelado",
+                        "finished_at": utc_now_iso(),
+                    },
+                )
+                return task_state
             with self.git_lock:
                 self.state.record_usage(role, resp.usage)
             output_file = self.store.write_output(
@@ -267,6 +325,15 @@ class TaskExecutor:
                 task_state.last_error = feedback
                 previous_feedback = feedback
                 self.store.save_state(self.state)
+                self._emit(
+                    "task_attempt",
+                    {
+                        "task_id": task_id,
+                        "agent_id": task_aid,
+                        "attempt": record.to_dict(),
+                        "file_stats": collect_worktree_file_stats(worktree_path, base_ref=start_ref),
+                    },
+                )
                 self.log(f"[{task_id}] Attempt {attempt} adapter error: {resp.summary}")
                 continue
 
@@ -276,13 +343,65 @@ class TaskExecutor:
                 {
                     "agent_id": task_aid,
                     "status": "verifying",
-                    "detail": f"Ejecutando verificación ({len(verify_cmds)} cmd)...",
+                    "phase": "verifying",
+                    "attempt": attempt,
+                    "max_attempts": self.config.max_attempts,
+                    "detail": (
+                        f"Verificando ({len(verify_cmds)} cmd)…"
+                        if verify_cmds
+                        else "Sin verificaciones"
+                    ),
                 },
             )
+
+            def _on_verify_progress(vev: dict[str, Any]) -> None:
+                vtype = vev.get("type")
+                idx = int(vev.get("index", 1))
+                tot = int(vev.get("total", 1))
+                cmd_raw = " ".join(str(vev.get("command", "")).split())
+                short_cmd = (cmd_raw[:36].rstrip() + "…") if len(cmd_raw) > 36 else cmd_raw
+                if vtype == "verify_cmd_start":
+                    self._emit(
+                        "agent_status",
+                        {
+                            "agent_id": task_aid,
+                            "status": "verifying",
+                            "phase": "verifying",
+                            "detail": f"Verificando {idx}/{tot}: {short_cmd}",
+                        },
+                    )
+                elif vtype == "verify_output":
+                    self._emit(
+                        "agent_heartbeat",
+                        {
+                            "agent_id": task_aid,
+                            "detail": str(vev.get("line", ""))[:120],
+                        },
+                    )
+                elif vtype == "verify_cmd_done":
+                    passed_cmd = bool(vev.get("passed"))
+                    dur_cmd = float(vev.get("duration_seconds", 0.0))
+                    self._emit(
+                        "agent_activity",
+                        {
+                            "agent_id": task_aid,
+                            "kind": "verify",
+                            "summary": (
+                                f"Verificación OK: {short_cmd} ({dur_cmd:.1f}s)"
+                                if passed_cmd
+                                else f"Verificación falló: {short_cmd} (exit {vev.get('exit_code')})"
+                            ),
+                            "ok": passed_cmd,
+                            "target": cmd_raw,
+                        },
+                    )
+
             verify_res = run_verification(
                 worktree_path,
                 verify_cmds,
                 timeout_seconds=self.config.verify_timeout_seconds,
+                on_progress=_on_verify_progress if self.on_event is not None else None,
+                cancel_event=self.cancel_event,
             )
             self.store.write_output(
                 self.state.run_id,
@@ -311,6 +430,15 @@ class TaskExecutor:
                 task_state.last_error = verify_res.summary
                 previous_feedback = feedback
                 self.store.save_state(self.state)
+                self._emit(
+                    "task_attempt",
+                    {
+                        "task_id": task_id,
+                        "agent_id": task_aid,
+                        "attempt": record.to_dict(),
+                        "file_stats": collect_worktree_file_stats(worktree_path, base_ref=start_ref),
+                    },
+                )
                 self.log(f"[{task_id}] Attempt {attempt} failed verification: {verify_res.summary}")
                 continue
 
@@ -341,7 +469,8 @@ class TaskExecutor:
                         {
                             "agent_id": task_aid,
                             "status": "reviewing",
-                            "detail": f"En revisión por {reviewer_spec.name}...",
+                            "phase": "reviewing",
+                            "detail": f"En revisión por {reviewer_spec.name}…",
                         },
                     )
                     self._emit(
@@ -410,10 +539,28 @@ class TaskExecutor:
                         task_state.last_error = feedback
                         previous_feedback = feedback
                         self.store.save_state(self.state)
+                        self._emit(
+                            "task_attempt",
+                            {
+                                "task_id": task_id,
+                                "agent_id": task_aid,
+                                "attempt": record.to_dict(),
+                                "file_stats": collect_worktree_file_stats(worktree_path, base_ref=start_ref),
+                            },
+                        )
                         self.log(f"[{task_id}] Attempt {attempt} rejected by reviewer.")
                         continue
 
             # Passed verification and review -> commit & optionally merge into integration branch
+            self._emit(
+                "agent_status",
+                {
+                    "agent_id": task_aid,
+                    "status": "working",
+                    "phase": "merging",
+                    "detail": "Integrando cambios…",
+                },
+            )
             commit_sha = git_ops.commit_all(
                 worktree_path,
                 f"agent-team({task_id}): {task_spec.title}",
@@ -461,16 +608,26 @@ class TaskExecutor:
                     task_state.last_error = feedback
                     previous_feedback = feedback
                     self.store.save_state(self.state)
+                    self._emit(
+                        "task_attempt",
+                        {
+                            "task_id": task_id,
+                            "agent_id": task_aid,
+                            "attempt": record.to_dict(),
+                            "file_stats": collect_worktree_file_stats(worktree_path, base_ref=start_ref),
+                        },
+                    )
                     self.log(f"[{task_id}] Merge conflict on attempt {attempt}; resetting onto integration.")
                     continue
 
+            finished_iso = utc_now_iso()
             record = AttemptRecord(
                 attempt=attempt,
                 role=role,
                 agent_name=agent_spec.name,
                 status="passed",
                 started_at=started_iso,
-                finished_at=utc_now_iso(),
+                finished_at=finished_iso,
                 duration_seconds=round(time.monotonic() - started_mono, 3),
                 summary=resp.summary,
                 verify_passed=True,
@@ -483,12 +640,28 @@ class TaskExecutor:
             task_state.status = "completed"
             task_state.last_error = ""
             self.store.save_state(self.state)
+            file_stats = collect_worktree_file_stats(worktree_path, base_ref=start_ref)
+            total_dur = round(sum(float(a.duration_seconds or 0.0) for a in task_state.attempts), 3)
+            stats_brief = format_file_stats_brief(file_stats)
+            self._emit(
+                "task_attempt",
+                {
+                    "task_id": task_id,
+                    "agent_id": task_aid,
+                    "attempt": record.to_dict(),
+                    "file_stats": file_stats,
+                },
+            )
             self._emit(
                 "agent_status",
                 {
                     "agent_id": task_aid,
                     "status": "completed",
-                    "detail": f"Completada ({commit_sha[:8]})",
+                    "phase": "completed",
+                    "detail": stats_brief or f"Completada ({commit_sha[:8]})",
+                    "finished_at": finished_iso,
+                    "duration_seconds": total_dur,
+                    "file_stats": file_stats,
                 },
             )
             self._emit(
@@ -506,12 +679,16 @@ class TaskExecutor:
 
         task_state.status = "failed"
         self.store.save_state(self.state)
+        total_dur = round(sum(float(a.duration_seconds or 0.0) for a in task_state.attempts), 3)
         self._emit(
             "agent_status",
             {
                 "agent_id": task_aid,
                 "status": "failed",
+                "phase": "failed",
                 "detail": task_state.last_error[:120] or "Falló tras agotar intentos",
+                "finished_at": utc_now_iso(),
+                "duration_seconds": total_dur,
             },
         )
         self._emit(
@@ -538,6 +715,7 @@ class DAGScheduler:
         git_lock: threading.Lock,
         log: LogCallback,
         per_task_review: bool | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.executor = executor
         self.config = config
@@ -546,6 +724,7 @@ class DAGScheduler:
         self.git_lock = git_lock
         self.log = log
         self.per_task_review = per_task_review
+        self.cancel_event = cancel_event
 
     def run_all(self) -> bool:
         """Run all pending tasks in dependency order. Return True iff every task completed."""
@@ -576,10 +755,21 @@ class DAGScheduler:
                         ts.status = "blocked"
                         ts.last_error = f"Blocked by failed dependency: {', '.join(failed_deps)}"
                         self.store.save_state(self.state)
+                        self.executor._emit(
+                            "agent_status",
+                            {
+                                "agent_id": f"task:{tid}",
+                                "status": "blocked",
+                                "phase": "blocked",
+                                "detail": f"Bloqueada por {', '.join(failed_deps)}",
+                                "finished_at": utc_now_iso(),
+                            },
+                        )
                         self.log(f"[{tid}] Marked blocked (deps failed: {', '.join(failed_deps)}).")
 
                 # 2. Dispatch ready tasks up to max_parallel
-                if not (self.config.fail_fast and any_failed):
+                cancelled = self.cancel_event is not None and self.cancel_event.is_set()
+                if not cancelled and not (self.config.fail_fast and any_failed):
                     for tid, ts in self.state.tasks.items():
                         if len(in_flight) >= self.config.max_parallel:
                             break
