@@ -33,6 +33,11 @@ def _print_run_summary(state: RunState) -> None:
     print(f"Goal:               {state.goal}")
     print(f"Base SHA:           {state.base_sha[:10]}")
     print(f"Integration branch: {state.integration_branch}")
+    if state.merged_to_branch:
+        commit = f" ({state.merge_commit_sha[:10]})" if state.merge_commit_sha else ""
+        print(f"Merged to branch:   {state.merged_to_branch}{commit}")
+    if state.pushed_remote or state.pushed_branch:
+        print(f"Pushed to:          {state.pushed_remote or '-'}/{state.pushed_branch or '-'}")
     if state.winner_task_id:
         print(f"Tournament winner:  {state.winner_task_id} ({state.judge_rationale})")
     if state.pr_url:
@@ -108,6 +113,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         open_pr=args.open_pr,
         draft_pr=not args.ready_pr,
         cleanup_override=True if args.cleanup else None,
+        auto_merge=args.auto_merge,
+        auto_push=args.auto_push,
     )
     _print_run_summary(state)
     return 0 if state.status == "completed" else 1
@@ -122,6 +129,8 @@ def _cmd_resume(args: argparse.Namespace) -> int:
         open_pr=args.open_pr,
         draft_pr=not args.ready_pr,
         cleanup_override=True if args.cleanup else None,
+        auto_merge=args.auto_merge,
+        auto_push=args.auto_push,
     )
     _print_run_summary(state)
     return 0 if state.status == "completed" else 1
@@ -266,6 +275,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--open-pr", action="store_true", help="Push integration branch and open GitHub PR")
     p_run.add_argument("--ready-pr", action="store_true", help="Open PR as ready instead of draft")
     p_run.add_argument("--cleanup", action="store_true", help="Remove temporary worktrees after run")
+    p_run.add_argument(
+        "--auto-merge",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Merge the integration branch into the current branch on success",
+    )
+    p_run.add_argument(
+        "--auto-push",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Push the merged branch to the configured remote on success",
+    )
     p_run.set_defaults(func=_cmd_run)
 
     p_res = sub.add_parser("resume", help="Resume an interrupted or failed run")
@@ -276,6 +297,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--open-pr", action="store_true", help="Open GitHub PR upon completion")
     p_res.add_argument("--ready-pr", action="store_true", help="Open PR as ready instead of draft")
     p_res.add_argument("--cleanup", action="store_true", help="Remove temporary worktrees after run")
+    p_res.add_argument(
+        "--auto-merge",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Merge the integration branch into the current branch on success",
+    )
+    p_res.add_argument(
+        "--auto-push",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Push the merged branch to the configured remote on success",
+    )
     p_res.set_defaults(func=_cmd_resume)
 
     p_status = sub.add_parser("status", help="Inspect a run's tasks, attempts, and branches")
