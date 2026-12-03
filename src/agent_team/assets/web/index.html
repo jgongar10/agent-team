@@ -133,7 +133,12 @@
         <footer id="composerWrap" class="composer-wrap">
           <div class="composer-inner">
             <div id="mentionPopover" class="mention-popover hidden" role="listbox" aria-label="Menciones"></div>
+            <div id="dropOverlay" class="drop-overlay" hidden>Suelta fotos o archivos para adjuntar</div>
             <form id="composerForm" class="composer-form">
+              <input type="file" id="photoInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+              <input type="file" id="attachmentInput" multiple hidden>
+              <div id="composerAttachments" class="composer-attachments" hidden aria-live="polite"></div>
+              <div id="voiceStatus" class="voice-status" hidden aria-live="polite"></div>
               <textarea
                 id="composerInput"
                 class="composer-input"
@@ -141,6 +146,23 @@
                 placeholder="Escribe al equipo…"
               ></textarea>
               <div class="composer-actions">
+                <div class="composer-tools" role="toolbar" aria-label="Adjuntos y voz">
+                  <button id="photoBtn" class="composer-tool-btn" type="button" title="Subir fotos" aria-label="Subir fotos">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2"/><circle cx="6" cy="6.5" r="1.2"/><path d="m3.5 11.5 3.2-3 2.1 2 1.7-1.6 2.5 2.6"/></svg>
+                  </button>
+                  <button id="attachBtn" class="composer-tool-btn" type="button" title="Adjuntar archivos" aria-label="Adjuntar archivos">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 5.5 6.8 10.2a1.6 1.6 0 0 0 2.3 2.3l4.7-4.7a3 3 0 0 0-4.2-4.2L4.8 8.4a4.4 4.4 0 0 0 6.2 6.2l3.2-3.2"/></svg>
+                  </button>
+                  <button id="voiceBtn" class="composer-tool-btn" type="button" title="Dictar por voz" aria-label="Dictar por voz" aria-pressed="false">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="4" height="7" rx="2"/><path d="M3.8 8a4.2 4.2 0 0 0 8.4 0"/><line x1="8" y1="12.2" x2="8" y2="14"/></svg>
+                  </button>
+                  <select id="voiceLang" class="voice-lang-select" aria-label="Idioma de dictado">
+                    <option value="es-ES" selected>es-ES</option>
+                    <option value="en-US">en-US</option>
+                    <option value="pt-BR">pt-BR</option>
+                    <option value="fr-FR">fr-FR</option>
+                  </select>
+                </div>
                 <label id="delegationToggleWrap" class="checkbox-inline" title="Delegación automática">
                   <input id="delegationToggle" type="checkbox" checked />
                   <span>Auto</span>
@@ -247,6 +269,22 @@
   <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
   <div id="toastContainer" class="toast-container" role="status" aria-live="polite"></div>
 
+  <!-- Modal: image lightbox -->
+  <div id="imageLightbox" class="image-lightbox" hidden role="dialog" aria-modal="true" aria-label="Vista previa de imagen">
+    <div class="lightbox-backdrop" data-lightbox-close></div>
+    <div class="lightbox-dialog">
+      <div class="lightbox-bar">
+        <span id="lightboxCaption" class="lightbox-caption"></span>
+        <div class="lightbox-actions">
+          <a id="lightboxDownload" class="lightbox-btn" download>Descargar</a>
+          <button type="button" id="lightboxClose" class="lightbox-btn" aria-label="Cerrar">✕</button>
+        </div>
+      </div>
+      <img id="lightboxImg" class="lightbox-img" alt="">
+    </div>
+  </div>
+
+  <script src="/ui_helpers.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
