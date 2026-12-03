@@ -601,6 +601,17 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
+            if path == "/api/chat/cancel":
+                if self.headers.get_content_type() != "application/json":
+                    self._send_json(415, {"error": "Se requiere application/json."})
+                    return
+                channel = body.get("channel")
+                if not isinstance(channel, str) or not (channel == "team" or channel.startswith("agent:")):
+                    self._send_json(400, {"error": "Canal de chat inválido."})
+                    return
+                self._send_json(200, self.server.hub.cancel_chat(channel))
+                return
+
             if path == "/api/chat/team":
                 msg = self.server.hub.send_team_message(
                     str(body.get("content", "")),

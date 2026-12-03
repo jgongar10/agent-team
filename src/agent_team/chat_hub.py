@@ -7,15 +7,17 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from agent_team import git_ops
 from agent_team.accounts import AccountStore, default_account_id_for
 from agent_team.adapters import AgentRequest, create_adapter
+from agent_team.adapters.base import AgentAdapter, AgentResponse
 from agent_team.config import (
     CLI_PRESETS,
     HTTP_PRESETS,
@@ -190,6 +192,8 @@ class ChatHub:
         self.account_store = account_store or AccountStore()
         self.store = RunStore(self.repo_root / self.config.runs_root)
         self._lock = threading.RLock()
+        self._chat_invocations: dict[str, dict[threading.Event, int]] = {}
+        self._chat_execution_version = time.monotonic_ns() // 1000
         self._git_op_lock = threading.Lock()
         self._agent_locks: dict[str, threading.Lock] = {}
         self._pool = ThreadPoolExecutor(max_workers=max(4, self.config.max_parallel + 2))
@@ -620,6 +624,65 @@ class ChatHub:
         parts.append(f"# Mensaje del usuario\n{user_content}")
         return "\n\n".join(parts) + "\n"
 
+    def _chat_execution_state_locked(self) -> dict[str, Any]:
+        return {
+            "chat_execution_version": self._chat_execution_version,
+            "chat_execution": {
+                channel: {"cancelling": all(event.is_set() for event in events)}
+                for channel, events in self._chat_invocations.items()
+            },
+        }
+
+    def _emit_chat_execution_locked(self) -> None:
+        self._chat_execution_version = max(self._chat_execution_version + 1, time.monotonic_ns() // 1000)
+        self.bus.emit("chat_execution", self._chat_execution_state_locked())
+
+    def cancel_chat(self, channel: str) -> dict[str, Any]:
+        with self._lock:
+            events = self._chat_invocations.get(channel, {})
+            for event in events:
+                event.set()
+            if events:
+                self._emit_chat_execution_locked()
+            return {"ok": True, "cancelled": bool(events), **self._chat_execution_state_locked()}
+
+    def _invoke_chat(
+        self, adapter: AgentAdapter, request: AgentRequest, channel: str,
+        cancel_event: threading.Event | None,
+    ) -> AgentResponse:
+        if cancel_event is None:
+            return adapter.invoke(request)
+
+        def cancelled(response: AgentResponse | None = None) -> AgentResponse:
+            if response is None:
+                response = AgentResponse(ok=False, output="")
+            return replace(response, ok=False, exit_code=-2, stderr="Cancelled by user.",
+                           summary="Cancelled by user")
+
+        with self._lock:
+            if cancel_event.is_set():
+                return cancelled()
+            # HTTP requests in this version cannot yet be interrupted.
+            supported = adapter.spec.adapter in {"cli", "mock"}
+            if supported:
+                events = self._chat_invocations.setdefault(channel, {})
+                events[cancel_event] = events.get(cancel_event, 0) + 1
+                self._emit_chat_execution_locked()
+        try:
+            response = adapter.invoke(replace(request, cancel_event=cancel_event))
+            return cancelled(response) if cancel_event.is_set() else response
+        finally:
+            if supported:
+                with self._lock:
+                    events = self._chat_invocations[channel]
+                    if events[cancel_event] == 1:
+                        del events[cancel_event]
+                    else:
+                        events[cancel_event] -= 1
+                    if not events:
+                        del self._chat_invocations[channel]
+                    self._emit_chat_execution_locked()
+
     def _invoke_agent_turn(
         self,
         agent_id: str,
@@ -627,6 +690,7 @@ class ChatHub:
         channel: str,
         prompt: str,
         user_content: str,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any] | None:
         lock = self._lock_for_agent(agent_id)
         with lock:
@@ -739,7 +803,7 @@ class ChatHub:
                 messages=http_messages,
                 on_event=_on_event,
             )
-            resp = adapter.invoke(req)
+            resp = self._invoke_chat(adapter, req, channel, cancel_event)
 
             final_reasoning = resp.reasoning or "".join(stream_reasoning)
             final_tools = resp.tools or stream_tools
@@ -756,7 +820,10 @@ class ChatHub:
                     )
                     agent.reasoning_log = agent.reasoning_log[-80:]
 
-            if resp.ok:
+            if resp.exit_code == -2:
+                reply_text = "Respuesta detenida."
+                self.set_agent_status(agent_id, "idle", "Detenido")
+            elif resp.ok:
                 reply_text = resp.output.strip() or "(Sin respuesta de texto)"
                 if spec.adapter == "http":
                     with self._lock:
@@ -800,6 +867,7 @@ class ChatHub:
                 channel=f"agent:{agent_id}",
                 prompt=prompt,
                 user_content=content,
+                cancel_event=threading.Event(),
             )
 
         if async_exec:
@@ -815,6 +883,7 @@ class ChatHub:
         questions: list[str],
         paths: list[str],
         answer_directly: bool,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Run a cheap read-only Scout worker so the frontier Lead never reads bulky files."""
         worker_spec_name = self.config.roles.get("worker") or next(iter(self.config.agents))
@@ -870,7 +939,8 @@ class ChatHub:
                         ag.usage = dict(ev["usage"])
                     self.set_agent_status(scout_aid, ag.status, ag.status_detail)
 
-        resp = adapter.invoke(
+        resp = self._invoke_chat(
+            adapter,
             AgentRequest(
                 role="scout",
                 prompt=prompt,
@@ -880,8 +950,13 @@ class ChatHub:
                 attempt=1,
                 allow_file_edits=False,
                 on_event=_on_event,
-            )
+            ),
+            "team",
+            cancel_event,
         )
+        if resp.exit_code == -2:
+            self.set_agent_status(scout_aid, "idle", "Detenido")
+            return "", dict(resp.usage or {})
         final_reasoning = resp.reasoning or "".join(stream_reasoning)
         final_tools = resp.tools or stream_tools
         if resp.ok:
@@ -910,6 +985,7 @@ class ChatHub:
         allow_delegation: bool,
         scout_brief: str = "",
         prior_lead_usage: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Let the Lead decide seamlessly between chat, cheap scout offload, or parallel dynamic workers."""
         lock = self._lock_for_agent(lead_id)
@@ -969,7 +1045,7 @@ class ChatHub:
                 allow_file_edits=False,
                 on_event=_on_event,
             )
-            resp = adapter.invoke(req)
+            resp = self._invoke_chat(adapter, req, "team", cancel_event)
 
             final_reasoning = resp.reasoning or "".join(stream_reasoning)
             final_tools = resp.tools or stream_tools
@@ -986,6 +1062,13 @@ class ChatHub:
                     )
                     agent.reasoning_log = agent.reasoning_log[-80:]
 
+            if resp.exit_code == -2:
+                self.set_agent_status(lead_id, "idle", "Detenido")
+                self._append_message(
+                    channel="team", sender_id=lead_id, sender_label=agent.label,
+                    sender_role=agent.role, content="Respuesta detenida.",
+                )
+                return
             if not resp.ok:
                 self.set_agent_status(lead_id, "failed", resp.summary or "Error")
                 self._append_message(
@@ -1075,6 +1158,8 @@ class ChatHub:
                 )
 
         # Outside the lead lock: run cheap scout offload, parallel worktree execution, or 1-hop delegation
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if scout_request is not None:
             answer_directly = scout_request["intent"] == "answer"
             findings, _scout_usage = self._run_scout_worker(
@@ -1082,6 +1167,7 @@ class ChatHub:
                 questions=scout_request["questions"],
                 paths=scout_request["paths"],
                 answer_directly=answer_directly,
+                cancel_event=cancel_event,
             )
             if not answer_directly and findings:
                 self._run_team_router_turn(
@@ -1090,6 +1176,7 @@ class ChatHub:
                     allow_delegation=allow_delegation,
                     scout_brief=findings,
                     prior_lead_usage=combined_lead_usage,
+                    cancel_event=cancel_event,
                 )
             return
 
@@ -1134,6 +1221,7 @@ class ChatHub:
                             channel="team",
                             prompt=sub_prompt,
                             user_content=str(chat_reply_msg["content"]),
+                            cancel_event=cancel_event,
                         )
                     )
                 for f in futs:
@@ -1176,6 +1264,7 @@ class ChatHub:
         )
 
         def _dispatch() -> None:
+            cancel_event = threading.Event()
             if mode == "lead" and targets:
                 lead_target = targets[0]
                 if auto_execute and not self._run_in_progress:
@@ -1183,6 +1272,7 @@ class ChatHub:
                         lead_target,
                         content,
                         allow_delegation=allow_delegation,
+                        cancel_event=cancel_event,
                     )
                     return
 
@@ -1192,8 +1282,9 @@ class ChatHub:
                     channel="team",
                     prompt=prompt,
                     user_content=content,
+                    cancel_event=cancel_event,
                 )
-                if allow_delegation and reply and reply.get("content"):
+                if not cancel_event.is_set() and allow_delegation and reply and reply.get("content"):
                     sub_mode, sub_targets = parse_team_mentions(
                         str(reply["content"]), self.agents, lead_id
                     )
@@ -1213,6 +1304,7 @@ class ChatHub:
                                     channel="team",
                                     prompt=sub_prompt,
                                     user_content=str(reply["content"]),
+                                    cancel_event=cancel_event,
                                 )
                             )
                         for f in futs:
@@ -1229,6 +1321,7 @@ class ChatHub:
                         channel="team",
                         prompt=prompt,
                         user_content=content,
+                        cancel_event=cancel_event,
                     )
                 )
             for f in futs:
@@ -2195,6 +2288,7 @@ class ChatHub:
                 "preset": self.config.preset,
                 "dry_run": self.dry_run,
                 "run_in_progress": self._run_in_progress,
+                **self._chat_execution_state_locked(),
                 "git_status": git_ops.git_status(self.repo_root),
                 "active_run_id": self.active_run_id,
                 "active_run": self.active_run.to_dict() if self.active_run else None,

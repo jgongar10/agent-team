@@ -9,6 +9,10 @@
     repoRoot: "",
     gitStatus: { branch: "", dirty: false, changed_count: 0 },
     runInProgress: false,
+    chatExecutionVersion: -1,
+    chatExecution: {},
+    sendingChats: new Set(),
+    stoppingChats: new Set(),
     runs: [],
     activeRunId: "",
     agents: {},
@@ -65,6 +69,7 @@
     composerWrap: document.getElementById("composerWrap"),
     mentionPopover: document.getElementById("mentionPopover"),
     composerForm: document.getElementById("composerForm"),
+    sendBtn: document.getElementById("sendBtn"),
     composerInput: document.getElementById("composerInput"),
     delegationToggleWrap: document.getElementById("delegationToggleWrap"),
     delegationToggle: document.getElementById("delegationToggle"),
@@ -666,6 +671,7 @@
     renderMessages();
     renderMemberTriggerPill();
     hydrateActiveConfigSurface(false);
+    updateComposerControls();
   }
 
   function applyState(data) {
@@ -673,6 +679,7 @@
     state.repoRoot = data.repo_root || "";
     state.gitStatus = data.git_status || { branch: "", dirty: false, changed_count: 0 };
     state.runInProgress = Boolean(data.run_in_progress);
+    applyChatExecution(data);
     state.runs = data.runs || [];
     state.activeRunId = data.active_run_id || "";
     state.agents = data.agents || {};
@@ -691,6 +698,7 @@
     renderSidebar();
     renderMentionBar();
     renderMessages();
+    updateComposerControls();
   }
 
   async function fetchState() {
@@ -779,6 +787,54 @@
     input.style.height = `${Math.max(24, Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT))}px`;
   }
 
+  function applyChatExecution(data) {
+    const version = Number(data.chat_execution_version ?? -1);
+    if (version < state.chatExecutionVersion) return;
+    state.chatExecutionVersion = version;
+    state.chatExecution = data.chat_execution || {};
+  }
+
+  function updateComposerControls() {
+    const button = els.sendBtn;
+    if (!button) return;
+    const channel = state.activeChannel;
+    const active = state.chatExecution[channel];
+    const stopping = Boolean(active?.cancelling || state.stoppingChats.has(channel));
+    const label = active ? (stopping ? "Deteniendo…" : "Detener respuesta") : "Enviar";
+    button.type = active ? "button" : "submit";
+    button.dataset.mode = active ? "stop" : "send";
+    button.disabled = active ? stopping : state.sendingChats.has(channel);
+    button.classList.toggle("is-stop", Boolean(active));
+    button.classList.toggle("is-cancelling", Boolean(active) && stopping);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  }
+
+  async function stopActiveChat() {
+    const channel = state.activeChannel;
+    const active = state.chatExecution[channel];
+    if (!active || active.cancelling || state.stoppingChats.has(channel)) return;
+    state.stoppingChats.add(channel);
+    updateComposerControls();
+    try {
+      const res = await fetch("/api/chat/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+      applyChatExecution(data);
+    } catch (err) {
+      toast("No se pudo detener: " + (err?.message || err), "error");
+    } finally {
+      state.stoppingChats.delete(channel);
+      updateComposerControls();
+      fetchState().catch(() => {});
+    }
+  }
+
   // ---------------------------------------------------------------- SSE
   function connectSSE() {
     if (state.eventSource) {
@@ -790,6 +846,7 @@
     es.onopen = () => {
       els.connPill.className = "conn-pill connected";
       els.connText.textContent = "En línea";
+      fetchState().catch(() => {});
     };
     es.onerror = () => {
       els.connPill.className = "conn-pill error";
@@ -801,6 +858,11 @@
         try { fn(JSON.parse(ev.data).payload || {}); } catch (_e) {}
       });
     };
+
+    handle("chat_execution", (p) => {
+      applyChatExecution(p);
+      updateComposerControls();
+    });
 
     handle("agent_registered", (p) => {
       state.agents[p.agent_id] = { ...(state.agents[p.agent_id] || {}), ...p };
@@ -1036,11 +1098,20 @@
     if (item) insertMention(item);
   });
 
+  on(els.sendBtn, "click", (ev) => {
+    if (els.sendBtn.dataset.mode !== "stop") return;
+    ev.preventDefault();
+    stopActiveChat();
+  });
+
   on(els.composerForm, "submit", async (ev) => {
     ev.preventDefault();
     const content = els.composerInput.value.trim();
     if (!content) return;
     const channel = state.activeChannel;
+    if (state.chatExecution[channel] || state.sendingChats.has(channel)) return;
+    state.sendingChats.add(channel);
+    updateComposerControls();
     els.composerInput.value = "";
     hideMentionPopover();
     autoGrowComposer();
@@ -1067,6 +1138,10 @@
       els.composerInput.value = content;
       autoGrowComposer();
       toast(`No se pudo enviar: ${err && err.message ? err.message : err}`, "error");
+    } finally {
+      state.sendingChats.delete(channel);
+      updateComposerControls();
+      fetchState().catch(() => {});
     }
   });
 

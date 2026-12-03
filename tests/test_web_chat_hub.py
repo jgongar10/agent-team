@@ -6,6 +6,7 @@ import http.server
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -561,6 +562,76 @@ class WebAndChatHubTests(unittest.TestCase):
         # 6. The UI stays fully offline: no external CDN references in the JS bundle.
         self.assertNotIn("https://cdn", js)
         self.assertNotIn("http://cdn", js)
+
+    def test_stop_chat_cancels_cli_and_publishes_idle_for_direct_and_team(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            cfg = build_mock_config()
+            cfg.agents["mock"] = AgentSpec(
+                name="mock", adapter="cli", input_mode="stdin", timeout_seconds=8,
+                command=[
+                    sys.executable, "-u", "-c",
+                    "import pathlib, time; pathlib.Path('cli-ready').touch(); time.sleep(20)",
+                ],
+            )
+            hub = ChatHub(repo_root=repo, config=cfg, dry_run=False)
+            server = create_web_server(
+                hub, host="127.0.0.1", port=0,
+                recent_projects_file=Path(tmp) / "recent-projects.json",
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def request(path, payload=None):
+                req = urllib.request.Request(
+                    base + path,
+                    data=None if payload is None else json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    return response.status, json.load(response)
+
+            try:
+                for channel, path in (("agent:lead", "/api/chat/agent/lead"),
+                                      ("team", "/api/chat/team")):
+                    with self.subTest(channel=channel):
+                        marker = repo / "cli-ready"
+                        marker.unlink(missing_ok=True)
+                        before = hub.bus.history()[-1].seq if hub.bus.history() else 0
+                        status, _ = request(path, {"content": "Hola"})
+                        self.assertEqual(status, 202)
+                        deadline = time.monotonic() + 3
+                        while not marker.exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(marker.exists(), "CLI must still be running")
+                        _, running = request("/api/state")
+                        self.assertEqual(running["chat_execution"], {channel: {"cancelling": False}})
+                        _, other = request("/api/chat/cancel", {"channel": "agent:reviewer"})
+                        self.assertFalse(other["cancelled"])
+                        self.assertTrue(request("/api/chat/cancel", {"channel": channel})[1]["cancelled"])
+                        deadline = time.monotonic() + 3
+                        done = None
+                        while time.monotonic() < deadline:
+                            _, state = request("/api/state")
+                            messages = (state["agents"]["lead"]["direct_messages"] if channel.startswith("agent:")
+                                        else state["team_messages"])
+                            if not state["chat_execution"] and messages[-1]["content"] == "Respuesta detenida.":
+                                done = state
+                                break
+                            time.sleep(0.02)
+                        self.assertIsNotNone(done, "Stop should finish without waiting for the CLI timeout")
+                        changes = [e.payload["chat_execution"] for e in hub.bus.history(since_seq=before)
+                                   if e.type == "chat_execution"]
+                        self.assertEqual(changes, [
+                            {channel: {"cancelling": False}},
+                            {channel: {"cancelling": True}},
+                            {},
+                        ])
+                        self.assertFalse(done["run_in_progress"])
+            finally:
+                server.shutdown()
+                server.server_close()
 
     def test_web_server_rest_and_sse_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

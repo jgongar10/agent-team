@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ class AgentRequest:
     session_id: str | None = None
     messages: list[dict[str, str]] | None = None
     on_event: EventCallback | None = None
+    cancel_event: threading.Event | None = None
 
 
 @dataclass

@@ -904,6 +904,12 @@ body { overflow: hidden; }
 }
 .send-btn:hover { background: var(--accent-hover); }
 .send-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.send-btn .send-icon-stop { display: none; }
+.send-btn.is-stop .send-icon-arrow { display: none; }
+.send-btn.is-stop .send-icon-stop { display: block; }
+.send-btn.is-stop { background: #1c1c1e; color: #e4e4e7; border-radius: 999px; }
+.send-btn.is-stop:hover:not(:disabled) { background: #2b2b30; }
+.send-btn.is-stop.is-cancelling { opacity: 0.65; cursor: wait; }
 
 /* Modals (Diff + Project Switcher in Obsidian Theme) */
 .modal-backdrop {

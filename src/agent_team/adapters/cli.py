@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from typing import Any
 
 from agent_team.adapters.base import AgentAdapter, AgentRequest, AgentResponse
@@ -254,8 +256,12 @@ class CLIAdapter(AgentAdapter):
 
     def invoke(self, request: AgentRequest) -> AgentResponse:
         started = time.monotonic()
-        streaming = bool(request.on_event is not None and not self.spec.shell)
-        structured_stream = streaming and self._supports_streaming_preset()
+        cancel_event = request.cancel_event
+        if cancel_event is not None and cancel_event.is_set():
+            return AgentResponse(ok=False, output="", stderr="Cancelled by user.",
+                                 exit_code=-2, summary="Cancelled by user")
+        streaming = bool(request.on_event is not None and not self.spec.shell) or cancel_event is not None
+        structured_stream = streaming and not self.spec.shell and self._supports_streaming_preset()
         argv = self._render_command(request, streaming=structured_stream)
 
         env = dict(os.environ)
@@ -363,7 +369,7 @@ class CLIAdapter(AgentAdapter):
         emit = request.on_event or (lambda _ev: None)
         try:
             proc = subprocess.Popen(
-                argv,
+                " ".join(argv) if self.spec.shell else argv,
                 cwd=str(request.workdir),
                 stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -371,6 +377,8 @@ class CLIAdapter(AgentAdapter):
                 text=True,
                 env=env,
                 bufsize=1,
+                shell=self.spec.shell,
+                start_new_session=os.name == "posix",
             )
         except FileNotFoundError:
             elapsed = round(time.monotonic() - started, 3)
@@ -387,12 +395,14 @@ class CLIAdapter(AgentAdapter):
                 summary=f"Missing CLI binary '{binary}'",
             )
 
-        if stdin_payload is not None and proc.stdin is not None:
-            try:
-                proc.stdin.write(stdin_payload)
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass
+        def _write_input() -> None:
+            if stdin_payload is not None and proc.stdin is not None:
+                with suppress(OSError):
+                    proc.stdin.write(stdin_payload)
+                    proc.stdin.close()
+
+        stdin_thread = threading.Thread(target=_write_input, daemon=True)
+        stdin_thread.start()
 
         stderr_chunks: list[str] = []
 
@@ -415,10 +425,39 @@ class CLIAdapter(AgentAdapter):
         }
         raw_lines: list[str] = []
 
-        timed_out = False
-        timer = threading.Timer(self.spec.timeout_seconds, proc.kill)
-        timer.daemon = True
-        timer.start()
+        finished = threading.Event()
+        stop_reason = ""
+        stop_lock = threading.Lock()
+
+        def _terminate(reason: str) -> None:
+            nonlocal stop_reason
+            with stop_lock:
+                if finished.is_set() or stop_reason:
+                    return
+                stop_reason = reason
+                with suppress(OSError):
+                    if os.name == "posix":
+                        # Only the process group created for this invocation.
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    elif proc.poll() is None:
+                        proc.kill()
+
+        timer = None
+        if self.spec.timeout_seconds > 0:
+            timer = threading.Timer(self.spec.timeout_seconds, _terminate, args=("timeout",))
+            timer.daemon = True
+            timer.start()
+
+        def _watch_cancel() -> None:
+            while not finished.wait(0.05):
+                if request.cancel_event is not None and request.cancel_event.is_set():
+                    _terminate("cancelled")
+                    return
+
+        watcher = None
+        if request.cancel_event is not None:
+            watcher = threading.Thread(target=_watch_cancel, daemon=True)
+            watcher.start()
 
         try:
             assert proc.stdout is not None
@@ -444,14 +483,27 @@ class CLIAdapter(AgentAdapter):
                 emit({"type": "text_delta", "delta": line})
             proc.wait()
         finally:
-            if not timer.is_alive() and proc.returncode in (-9, 137):
-                timed_out = True
-            timer.cancel()
+            finished.set()
+            if timer is not None:
+                timer.cancel()
+            if watcher is not None:
+                watcher.join(timeout=1.0)
+            stdin_thread.join(timeout=1.0)
             err_thread.join(timeout=2.0)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with suppress(OSError):
+                        stream.close()
 
         elapsed = round(time.monotonic() - started, 3)
         stderr_text = "".join(stderr_chunks)
-        if timed_out:
+        if stop_reason == "cancelled":
+            return AgentResponse(
+                ok=False, output=state["final_response"] or "".join(state["text_parts"]),
+                stderr="Cancelled by user.", exit_code=-2, duration_seconds=elapsed,
+                summary="Cancelled by user", session_id=state["session_id"],
+            )
+        if stop_reason == "timeout":
             return AgentResponse(
                 ok=False,
                 output=state["final_response"] or "".join(state["text_parts"]),
