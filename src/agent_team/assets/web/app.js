@@ -59,7 +59,6 @@
     expandedActivityByAgent: {}, // agentId -> bool
     clockTimer: null,
     agentQuery: "",
-    messageQuery: "",
     diffTarget: null, // { type: "agent", agentId }
     rawDiff: "",
     forceScroll: false,
@@ -93,10 +92,8 @@
     workerTemplateSub: document.getElementById("workerTemplateSub"),
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
-    chatSearchInput: document.getElementById("chatSearchInput"),
     cancelActiveBtn: document.getElementById("cancelActiveBtn"),
     resumeRunBtn: document.getElementById("resumeRunBtn"),
-    cleanupRunBtn: document.getElementById("cleanupRunBtn"),
     agentDiffBtn: document.getElementById("agentDiffBtn"),
     memberConfigBar: document.getElementById("memberConfigBar"),
     memberModelPickerBtn: document.getElementById("memberModelPickerBtn"),
@@ -934,7 +931,6 @@
     els.workerTemplatePane.classList.toggle("hidden", !isTemplate);
     els.streamContainer.classList.toggle("hidden", isTemplate);
     els.composerWrap.classList.toggle("hidden", isTemplate);
-    els.chatSearchInput.classList.toggle("hidden", isTemplate);
     els.memberConfigBar.classList.toggle("hidden", isTeam);
     renderRunStrip();
 
@@ -972,16 +968,11 @@
       allMsgs = activeAgent ? activeAgent.direct_messages || [] : [];
     }
 
-    const query = state.messageQuery.trim().toLowerCase();
-    const msgs = query
-      ? allMsgs.filter((m) => `${m.content || ""}\n${m.sender_label || ""}\n${m.sender_id || ""}`.toLowerCase().includes(query))
-      : allMsgs;
-
     const parts = [];
-    if (!isTeam && !query && activeAgent && hasWorkerProgress(activeAgent)) {
+    if (!isTeam && activeAgent && hasWorkerProgress(activeAgent)) {
       parts.push(renderWorkerProgressBlock(activeAgent, openDetailsSet));
     }
-    parts.push(...msgs.map(renderMessageRow));
+    parts.push(...allMsgs.map(renderMessageRow));
 
     Object.entries(state.liveStreams).forEach(([key, live]) => {
       if (!key.startsWith(`${state.activeChannel}::`)) return;
@@ -999,11 +990,9 @@
     });
 
     if (!parts.length) {
-      const emptyCopy = query
-        ? `Sin coincidencias para «${state.messageQuery.trim()}».`
-        : isTeam
-          ? "Describe un cambio para lanzar workers en worktrees aislados, o menciona @lead / @reviewer."
-          : `Conversación directa con ${emptyHeading}. Cambia su modelo arriba o consulta su Diff.`;
+      const emptyCopy = isTeam
+        ? "Describe un cambio para lanzar workers en worktrees aislados, o menciona @lead / @reviewer."
+        : `Conversación directa con ${emptyHeading}. Cambia su modelo arriba o consulta su Diff.`;
       parts.push(`
         <div class="empty-state">
           <h3>${esc(emptyHeading)}</h3>
@@ -1092,14 +1081,6 @@
     if (els.resumeRunBtn) {
       els.resumeRunBtn.classList.toggle("hidden", !canResume);
       els.resumeRunBtn.disabled = false;
-    }
-
-    const wtCount = Number((activeRunSummary && activeRunSummary.worktrees_count) || 0);
-    const canCleanup = Boolean(state.activeRunId && !state.runInProgress && wtCount > 0);
-    if (els.cleanupRunBtn) {
-      els.cleanupRunBtn.classList.toggle("hidden", !canCleanup);
-      els.cleanupRunBtn.disabled = false;
-      if (canCleanup) els.cleanupRunBtn.textContent = `Limpiar WT (${wtCount})`;
     }
   }
 
@@ -2377,7 +2358,6 @@
   on(els.teamChannelBtn, "click", () => selectChannel("team"));
 
   on(els.agentSearchInput, "input", () => { state.agentQuery = els.agentSearchInput.value || ""; renderSidebar(); });
-  on(els.chatSearchInput, "input", () => { state.messageQuery = els.chatSearchInput.value || ""; renderMessages(); });
   on(els.messageStream, "scroll", updateScrollButton, { passive: true });
   on(els.scrollToBottomBtn, "click", () => { state.suppressScrollButtonUntil = Date.now() + 700; scrollToBottom(true); });
 
@@ -3939,25 +3919,6 @@
     } catch (err) {
       toast(`No se pudo reanudar: ${err.message || err}`, "error");
       els.resumeRunBtn.disabled = false;
-    }
-  });
-
-  on(els.cleanupRunBtn, "click", async () => {
-    if (!state.activeRunId) return;
-    els.cleanupRunBtn.disabled = true;
-    try {
-      const res = await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/cleanup`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ delete_branches: false }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      toast(`Worktrees limpiados (${data.removed_worktrees || 0})`, "success");
-      await fetchState();
-    } catch (err) {
-      toast(`No se pudo limpiar worktrees: ${err.message || err}`, "error");
-      els.cleanupRunBtn.disabled = false;
     }
   });
 

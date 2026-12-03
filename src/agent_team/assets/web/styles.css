@@ -597,26 +597,6 @@ input[type="search"]::-webkit-search-cancel-button {
   flex-shrink: 0;
 }
 
-.chat-search-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-.chat-search-wrap:has(#chatSearchInput.hidden) { display: none; }
-.chat-search {
-  width: 116px;
-  max-width: 30vw;
-  padding: 5px 9px 5px 28px;
-  background: transparent;
-  border-color: transparent;
-}
-.chat-search:hover { background: var(--bg-surface); border-color: var(--border); }
-.chat-search:focus, .chat-search:not(:placeholder-shown) {
-  width: 192px;
-  background: var(--bg-surface);
-  border-color: var(--border-strong);
-}
-
 /* Inline Model Trigger */
 .member-config-bar {
   display: inline-flex;
@@ -2014,8 +1994,6 @@ input[type="search"]::-webkit-search-cancel-button {
   }
   .sidebar.drawer-open { transform: translateX(0); }
   .chat-header { padding: 8px 14px; flex-wrap: wrap; }
-  .chat-search { width: 106px; max-width: 38vw; }
-  .chat-search:focus, .chat-search:not(:placeholder-shown) { width: 152px; }
   .message-stream { padding: 18px 14px 26px; gap: 22px; }
   .composer-wrap { padding: 8px 12px 14px; }
   .msg-row.user .msg-body { max-width: 90%; }
