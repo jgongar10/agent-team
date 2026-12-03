@@ -32,6 +32,7 @@ class AgentRequest:
     messages: list[dict[str, str]] | None = None
     on_event: EventCallback | None = None
     cancel_event: threading.Event | None = None
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
