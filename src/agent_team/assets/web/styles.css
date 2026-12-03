@@ -3402,3 +3402,14 @@ span.composer-att-thumb {
 .run-summary-card ul { margin: 0; padding-inline-start: 18px; }
 .run-summary-card button { justify-self: start; min-height: 36px; }
 .run-summary-error { margin: 0; color: var(--amber); }
+
+
+.team-config-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}

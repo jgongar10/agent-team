@@ -33,6 +33,7 @@ from agent_team.attachments import (
 from agent_team.chat_hub import ChatHub
 from agent_team.config import (
     HTTP_PRESETS,
+    NoTeamConfig,
     build_mock_config,
     find_config_path,
     global_config_path,
@@ -634,20 +635,30 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             return self._hub_factory(repo_root)
         template = self.hub
         cfg_path: Path | None = None
-        if template.dry_run:
+        config_required = False
+        dry_run = template.dry_run and not template.config_required
+        if dry_run:
             config = build_mock_config(preset=template.config.preset)
         elif template.config_path == global_config_path():
             cfg_path = template.config_path
             config = load_config(cfg_path) if cfg_path.is_file() else template.config
         else:
-            cfg_path = find_config_path(repo_root)
-            config = load_config(cfg_path)
+            try:
+                cfg_path = find_config_path(repo_root)
+            except NoTeamConfig:
+                # The clone is valid even without a team. Don't copy providers,
+                # credentials, or project-specific commands from another repo.
+                config = build_mock_config(preset=template.config.preset)
+                config_required = True
+            else:
+                config = load_config(cfg_path)
         hub = ChatHub(
             repo_root=repo_root,
             config=config,
-            dry_run=template.dry_run,
+            dry_run=dry_run,
             config_path=cfg_path,
             account_store=self.account_store,
+            config_required=config_required,
         )
         if template.config_path == global_config_path():
             hub.sync_shared_team_config(template.config, config_path=template.config_path)
@@ -759,6 +770,14 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
         with self._lock:
             hub = self._hubs.get(repo_root)
+            if hub is not None and hub.config_required and self._hub_factory is None:
+                try:
+                    find_config_path(repo_root)
+                except NoTeamConfig:
+                    pass
+                else:
+                    # Reopening after setup should replace the preview with the configured project.
+                    hub = None
             if hub is None:
                 hub = self._make_hub(repo_root)
                 self._hubs[repo_root] = hub

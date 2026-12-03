@@ -43,6 +43,7 @@
     repoRoot: "",
     gitStatus: { branch: "", dirty: false, changed_count: 0 },
     runInProgress: false,
+    configRequired: false,
     cancellable: false,
     runs: [],
     activeRunId: "",
@@ -135,6 +136,8 @@
     chatPane: document.querySelector(".chat-pane"),
     mentionPopover: document.getElementById("mentionPopover"),
     composerForm: document.getElementById("composerForm"),
+    teamConfigNotice: document.getElementById("teamConfigNotice"),
+    configureTeamBtn: document.getElementById("configureTeamBtn"),
     composerInput: document.getElementById("composerInput"),
     composerAttachments: document.getElementById("composerAttachments"),
     queueTray: document.getElementById("queueTray"),
@@ -1141,7 +1144,7 @@
 
     const activeStatus = String((state.activeRun && state.activeRun.status) || (activeRunSummary && activeRunSummary.status) || "").toLowerCase();
     const canResume = Boolean(
-      state.activeRunId && !state.runInProgress && ["failed", "cancelled", "interrupted"].includes(activeStatus)
+      !state.configRequired && state.activeRunId && !state.runInProgress && ["failed", "cancelled", "interrupted"].includes(activeStatus)
     );
     if (els.resumeRunBtn) {
       els.resumeRunBtn.classList.toggle("hidden", !canResume);
@@ -1368,6 +1371,7 @@
     state.repoRoot = nextRoot;
     state.gitStatus = data.git_status || { branch: "", dirty: false, changed_count: 0 };
     state.runInProgress = Boolean(data.run_in_progress);
+    state.configRequired = Boolean(data.config_required);
     applyExecutionState(data);
     state.runs = data.runs || [];
     state.activeRunId = data.active_run_id || "";
@@ -1654,7 +1658,10 @@
   function updateComposerControls() {
     if (!els.sendBtn) return;
     const uploading = state.pendingAttachments.some((item) => item.status === "uploading");
-    const busy = Boolean(state.sending) || uploading;
+    const blocked = Boolean(state.configRequired);
+    els.teamConfigNotice?.classList.toggle("hidden", !blocked);
+    if (els.composerForm) els.composerForm.inert = blocked;
+    const busy = Boolean(state.sending) || uploading || blocked;
     const execution = composerExecution();
     const executionActive = Boolean(execution.cancellable);
     const hasDraft =
@@ -2854,7 +2861,7 @@
 
   on(els.composerForm, "submit", async (ev) => {
     ev.preventDefault();
-    if (state.sending) return;
+    if (state.sending || state.configRequired) return;
 
     const content = els.composerInput.value.trim();
     const pending = state.pendingAttachments;
@@ -3940,7 +3947,7 @@
     const isReviewer = targetId === "reviewer";
     const isWt = targetId === "worker_template";
     const isTask = targetId.startsWith("task:");
-    const scope = isTask ? "memory" : "global";
+    const scope = isTask ? "memory" : state.configRequired ? "project" : "global";
 
     const payload = {
       account_id: selection.account_id || "",
@@ -4215,6 +4222,10 @@
   // Event wiring for OpenBot Model & Account Picker
   on(els.workerTemplateBtn, "click", () => selectChannel("worker_template"));
 
+  on(els.configureTeamBtn, "click", () => {
+    openModelPopover(els.configureTeamBtn, "lead", false);
+  });
+
   on(els.memberModelPickerBtn, "click", () => {
     const targetId = activeConfigTargetId();
     if (!targetId) return;
@@ -4298,7 +4309,8 @@
     if (
       els.modelAccountPopover.contains(target) ||
       (els.usageRingsBar && els.usageRingsBar.contains(target)) ||
-      els.memberModelPickerBtn.contains(target)
+      els.memberModelPickerBtn.contains(target) ||
+      els.configureTeamBtn?.contains(target)
     ) {
       return;
     }

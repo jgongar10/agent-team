@@ -12,6 +12,7 @@ from agent_team.config import (
     HTTP_PRESETS,
     VALID_PRESETS,
     ConfigError,
+    NoTeamConfig,
     build_mock_config,
     find_config_path,
     global_config_path,
@@ -202,6 +203,7 @@ def _cmd_presets(_args: argparse.Namespace) -> int:
 def _cmd_ui(args: argparse.Namespace) -> int:
     repo_root = git_ops.resolve_repo_root(Path(args.repo).expanduser().resolve())
     cfg_path: Path | None = None
+    config_required = False
     explicit_cfg = getattr(args, "config", None)
     if getattr(args, "dry_run", False):
         cfg = _load_or_mock_config(repo_root, args)
@@ -219,9 +221,17 @@ def _cmd_ui(args: argparse.Namespace) -> int:
             if getattr(args, "no_review", False):
                 cfg.review_enabled = False
         else:
-            cfg_path = find_config_path(repo_root, explicit_cfg)
-            cfg = _load_or_mock_config(repo_root, args)
-    hub = ChatHub(repo_root=repo_root, config=cfg, dry_run=args.dry_run, config_path=cfg_path)
+            try:
+                cfg_path = find_config_path(repo_root, explicit_cfg)
+            except NoTeamConfig:
+                config_required = True
+                cfg = build_mock_config(preset=getattr(args, "preset", None) or "lead-workers")
+            else:
+                cfg = _load_or_mock_config(repo_root, args)
+    hub = ChatHub(
+        repo_root=repo_root, config=cfg, dry_run=args.dry_run, config_path=cfg_path,
+        config_required=config_required,
+    )
     if args.run_id:
         hub.select_run(args.run_id)
     return serve_web_ui(

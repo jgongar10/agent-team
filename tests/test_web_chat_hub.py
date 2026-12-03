@@ -27,7 +27,7 @@ from agent_team.adapters.cli import (
 )
 from agent_team.adapters.http import HTTPAdapter
 from agent_team.chat_hub import ChatHub, parse_team_mentions
-from agent_team.config import build_mock_config, load_config
+from agent_team.config import build_mock_config, global_config_path, load_config
 from agent_team.events import EventBus, load_events_jsonl
 from agent_team.model_discovery import ModelOption
 from agent_team.models import AgentSpec, TeamConfig
@@ -1489,6 +1489,10 @@ class WebAndChatHubTests(unittest.TestCase):
     def test_web_server_open_github_project_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_dir = Path(tmp).resolve()
+            env = mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(base_dir / "clean-config")})
+            env.start()
+            self.addCleanup(env.stop)
+            self.assertFalse(global_config_path().exists())
             repo_a = _init_git_repo(base_dir / "repo-a")
             _write_team_toml(repo_a, "Hola desde A")
 
@@ -1540,6 +1544,25 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertEqual(Path(payload["path"]), expected_demo)
                 self.assertEqual(Path(payload["state"]["repo_root"]), expected_demo)
                 self.assertEqual(Path(_get_json(base_url, "/api/state")["repo_root"]), expected_demo)
+                self.assertTrue(payload["state"]["config_required"])
+                self.assertIsNone(server.hub.config_path)
+                self.assertFalse((expected_demo / "team.toml").exists())
+                self.assertFalse((expected_demo / ".agent-team" / "team.toml").exists())
+                self.assertFalse(global_config_path().exists())
+
+                # Preview is usable for browsing but cannot start mock or live work by accident.
+                for path, body in (
+                    ("/api/chat/team", {"content": "Hola"}),
+                    ("/api/chat/agent/lead", {"content": "Hola"}),
+                    ("/api/runs/start", {"goal": "Make changes", "dry_run": True}),
+                    ("/api/runs/20261203-120000-abcdef/resume", {}),
+                ):
+                    status, rejected = _post_json(base_url, path, body)
+                    self.assertEqual(status, 400, rejected)
+                    self.assertIn("modelo del Líder", rejected["error"])
+                self.assertFalse(server.hub.has_active_work())
+                self.assertEqual(git_ops.git_status(expected_demo)["changed_count"], 0)
+
                 self.assertEqual(len(clone_calls), 1)
                 self.assertEqual(
                     clone_calls[0],
@@ -1643,6 +1666,51 @@ class WebAndChatHubTests(unittest.TestCase):
                 self.assertEqual(Path(reused["project"]["path"]), existing_repo)
                 self.assertEqual(Path(reused["state"]["repo_root"]), existing_repo)
                 self.assertEqual(Path(_get_json(base_url, "/api/state")["repo_root"]), existing_repo)
+                self.assertTrue(reused["state"]["config_required"])
+
+                # Opening a configured repo after a preview still loads its own team.
+                status, back = _post_json(base_url, "/api/projects/select", {"path": str(repo_a)})
+                self.assertEqual(status, 200, back)
+                self.assertFalse(back["state"]["config_required"])
+                self.assertEqual(server.hub.config.agent_for_role("lead").name, "lead_m")
+
+                # A broken team file is not mistaken for a missing one.
+                (existing_repo / "team.toml").write_text("[team", encoding="utf-8")
+                with mock.patch("agent_team.web_server.subprocess.run", side_effect=_fake_clone):
+                    status, invalid = _post_json(base_url, "/api/projects/github", {"repo": "acme/existing-clone"})
+                self.assertEqual(status, 400, invalid)
+                self.assertEqual(server.hub.repo_root, repo_a)
+
+                # Reopening after manual setup loads the new config without restarting.
+                _write_team_toml(existing_repo, "Hola desde la configuración nueva")
+                status, configured = _post_json(base_url, "/api/projects/select", {"path": str(existing_repo)})
+                self.assertEqual(status, 200, configured)
+                self.assertFalse(configured["state"]["config_required"])
+                self.assertEqual(server.hub.config_path, existing_repo / "team.toml")
+
+                # The UI's initial model choice works in-place and saves only inside the new repo.
+                status, preview = _post_json(base_url, "/api/projects/select", {"path": str(expected_demo)})
+                self.assertEqual(status, 200, preview)
+                self.assertTrue(preview["state"]["config_required"])
+                model = {"adapter": "http", "preset": "ollama", "model": "offline-test", "save_scope": "project"}
+                local_config = expected_demo / ".agent-team" / "team.toml"
+                redirect = base_dir / "do-not-create.toml"
+                local_config.symlink_to(redirect)
+                try:
+                    status, rejected = _post_json(base_url, "/api/agents/lead/config", model)
+                    self.assertEqual(status, 400, rejected)
+                    self.assertFalse(redirect.exists())
+                    self.assertTrue(server.hub.config_required)
+                finally:
+                    local_config.unlink()
+                status, updated = _post_json(base_url, "/api/agents/lead/config", model)
+                self.assertEqual(status, 200, updated)
+                self.assertFalse(updated["state"]["config_required"])
+                self.assertEqual(Path(updated["saved_path"]), expected_demo / ".agent-team" / "team.toml")
+                loaded = load_config(Path(updated["saved_path"]))
+                self.assertEqual(loaded.agent_for_role("worker").model, "offline-test")
+                self.assertFalse(loaded.auto_merge_target)
+                self.assertFalse(global_config_path().exists())
                 self.assertEqual(clone_calls, [])
             finally:
                 server.shutdown()

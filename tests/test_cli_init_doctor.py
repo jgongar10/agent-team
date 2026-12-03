@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_team.cli import _load_or_mock_config, build_parser, main
 
@@ -81,6 +82,21 @@ class CLITests(unittest.TestCase):
                 ["cleanup", run_id, "--repo", str(repo), "--delete-branches"]
             )
             self.assertEqual(code, 0)
+
+    def test_ui_opens_without_a_team_but_rejects_an_explicit_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            args = ["ui", "--repo", str(repo), "--no-open"]
+            with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(repo / "clean-config")}), \
+                    mock.patch("agent_team.cli.serve_web_ui", return_value=0) as serve:
+                code, _, err = self._run_cli(args)
+                self.assertEqual(code, 0, err)
+                self.assertTrue(serve.call_args.args[0].config_required)
+                serve.reset_mock()
+                code, _, err = self._run_cli([*args, "--config", str(repo / "absent.toml")])
+                self.assertEqual(code, 2)
+                self.assertIn("Configuration file not found", err)
+                serve.assert_not_called()
 
     def test_ui_dry_run_loads_mock_config_without_preset_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

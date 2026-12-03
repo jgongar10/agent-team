@@ -99,7 +99,7 @@ class ChatQueueUiContractTests(unittest.TestCase):
 
         # The input stays enabled; only the brief in-flight request blocks submit.
         self.assertNotIn("composerInput.disabled", self.js)
-        self.assertIn("if (state.sending) return;", self.js)
+        self.assertIn("if (state.sending || state.configRequired) return;", self.js)
 
     def test_styles_css_defines_queue_tray_and_enqueue_button(self) -> None:
         required_tokens = [

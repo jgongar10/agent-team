@@ -290,10 +290,14 @@ class ChatHub:
         dry_run: bool = False,
         config_path: Path | None = None,
         account_store: AccountStore | None = None,
+        config_required: bool = False,
     ) -> None:
         self.repo_root = git_ops.resolve_repo_root(repo_root)
         self.config = build_mock_config(preset=config.preset) if dry_run else config
         self.dry_run = dry_run
+        self.config_required = config_required
+        if config_required:
+            self.config.auto_merge_target = False
         self.config_path: Path | None = config_path.expanduser().resolve() if config_path else None
         self.account_store = account_store or AccountStore()
         self.store = RunStore(self.repo_root / self.config.runs_root)
@@ -1524,6 +1528,10 @@ class ChatHub:
                 self._active_direct_agents.discard(agent_id)
             self._maybe_drain_direct_queue(agent_id)
 
+    def _require_team_config(self) -> None:
+        if self.config_required:
+            raise ValueError("Configura el modelo del Líder antes de enviar mensajes o iniciar tareas.")
+
     def send_direct_message(
         self,
         agent_id: str,
@@ -1533,6 +1541,7 @@ class ChatHub:
         async_exec: bool = True,
     ) -> dict[str, Any]:
         """Post a user message to an agent's 1-on-1 chat and trigger its reply."""
+        self._require_team_config()
         resolved_attachments = resolve_attachments(self.repo_root, attachments)
         content = content.strip()
         if not content and not resolved_attachments:
@@ -2186,6 +2195,7 @@ class ChatHub:
         async_exec: bool = True,
     ) -> dict[str, Any]:
         """Post a message to `#equipo`; queue it when another task is still active."""
+        self._require_team_config()
         resolved_attachments = resolve_attachments(self.repo_root, attachments)
         content = content.strip()
         if not content and not resolved_attachments:
@@ -2702,6 +2712,7 @@ class ChatHub:
         parent_cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Launch a full orchestrated run wired into the live EventBus and UI."""
+        self._require_team_config()
         goal = goal.strip()
         if not goal:
             raise ValueError("El objetivo no puede estar vacío.")
@@ -2770,6 +2781,7 @@ class ChatHub:
         auto_push: bool | None = None,
     ) -> dict[str, Any]:
         """Resume a previously failed, interrupted, or cancelled run from its last checkpoint."""
+        self._require_team_config()
         target_id = self._validate_run_id(run_id)
         existing = self.store.load_state(target_id)
         with self._lock:
@@ -3224,6 +3236,7 @@ class ChatHub:
             )
             if config_path is not None:
                 self.config_path = config_path
+                self.config_required = False
             self.dry_run = all(ag.adapter == "mock" for ag in self.config.agents.values())
             self._refresh_fixed_roster_preserving_chats()
 
@@ -3268,6 +3281,8 @@ class ChatHub:
 
             new_agents: dict[str, AgentSpec] = {}
             lead_spec = self._build_tier_agent(lead_raw, suffix="lead", existing_names=set())
+            if self.config_required and lead_spec.adapter == "mock":
+                raise ValueError("Elige primero un modelo para el Líder.")
             new_agents[lead_spec.name] = lead_spec
 
             if bool(worker_raw.get("same_as_lead", False)):
@@ -3382,7 +3397,9 @@ class ChatHub:
             save_scope = str(payload.get("save_scope", "memory")).strip().lower()
             saved_path = ""
             if save_scope == "project":
-                target = (self.repo_root / ".agent-team" / "team.toml").resolve()
+                target = self.repo_root / ".agent-team" / "team.toml"
+                if target.resolve() != target:
+                    raise ValueError("No se puede guardar team.toml a través de un enlace simbólico.")
                 save_config(new_cfg, target)
                 self.config_path = target
                 saved_path = str(target)
@@ -3395,6 +3412,8 @@ class ChatHub:
                 raise ValueError(f"save_scope inválido: {save_scope!r}")
 
             self.config = new_cfg
+            if new_cfg.agent_for_role("lead").adapter != "mock":
+                self.config_required = False
             self.dry_run = all(ag.adapter == "mock" for ag in new_cfg.agents.values())
             self._refresh_fixed_roster_preserving_chats()
 
@@ -3549,6 +3568,7 @@ class ChatHub:
                 "repo_root": str(self.repo_root),
                 "preset": self.config.preset,
                 "dry_run": self.dry_run,
+                "config_required": self.config_required,
                 "run_in_progress": self._run_in_progress,
                 **self._execution_state_locked(),
                 "git_status": git_ops.git_status(self.repo_root),

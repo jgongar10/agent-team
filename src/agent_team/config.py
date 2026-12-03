@@ -100,6 +100,10 @@ class ConfigError(ValueError):
     """Raised when team.toml is missing or invalid."""
 
 
+class NoTeamConfig(ConfigError):
+    """No implicit project or global configuration was found."""
+
+
 def _parse_command(raw_cmd: Any) -> list[str]:
     if raw_cmd is None:
         return []
@@ -242,7 +246,7 @@ def find_config_path(repo_root: Path, explicit: str | Path | None = None) -> Pat
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    raise ConfigError(
+    raise NoTeamConfig(
         "No team.toml found. Run `agent-team setup` in your repository (or globally) or pass `--config <path>`."
     )
 
