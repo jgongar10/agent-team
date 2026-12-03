@@ -500,8 +500,6 @@ class WebAndChatHubTests(unittest.TestCase):
             "toastContainer",
             "usageRingsBar",
             "usageHoverPopover",
-            "connPill",
-            "connText",
             "modelAccountPopover",
             "popoverTargetBar",
             "openbotPopoverMount",
@@ -522,6 +520,17 @@ class WebAndChatHubTests(unittest.TestCase):
         for control in required_controls:
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
+
+        # The topbar right side is reserved for the live usage rings only: the loose
+        # connection dot/pill must not take up edge space next to them.
+        topbar_right = html[html.index('<div class="topbar-right">'):html.index("</header>")]
+        self.assertNotIn('id="connPill"', topbar_right)
+        self.assertNotIn('id="connText"', topbar_right)
+        self.assertIn('id="usageRingsBar"', topbar_right)
+        self.assertIn('id="usageHoverPopover"', html)
+        self.assertNotIn("connPill", js)
+        self.assertNotIn("connText", js)
+        self.assertIn("USAGE_VIEWPORT_RIGHT_MARGIN = 24", js)
 
         # GitHub modal copy is simplified and branch input is removed.
         self.assertIn("<span>Añadir desde Github</span>", html)

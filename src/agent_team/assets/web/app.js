@@ -83,8 +83,6 @@
     repoName: document.getElementById("repoName"),
     usageRingsBar: document.getElementById("usageRingsBar"),
     usageHoverPopover: document.getElementById("usageHoverPopover"),
-    connPill: document.getElementById("connPill"),
-    connText: document.getElementById("connText"),
     teamChannelBtn: document.getElementById("teamChannelBtn"),
     teamUnread: document.getElementById("teamUnread"),
     agentSearchInput: document.getElementById("agentSearchInput"),
@@ -1108,6 +1106,7 @@
   // ---------------------------------------------------------------- Live usage rings
   const USAGE_HOVER_HIDE_MS = 160;
   const USAGE_VIEWPORT_MARGIN = 12;
+  const USAGE_VIEWPORT_RIGHT_MARGIN = 24;
 
   function findUsageAccount(accountId) {
     const wanted = String(accountId == null ? "" : accountId);
@@ -1216,7 +1215,8 @@
 
     const gap = 8;
     const margin = USAGE_VIEWPORT_MARGIN;
-    const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+    const rightMargin = USAGE_VIEWPORT_RIGHT_MARGIN;
+    const maxLeft = Math.max(margin, window.innerWidth - width - rightMargin);
     let left = rect.left + rect.width / 2 - width / 2;
     left = Math.min(Math.max(margin, left), maxLeft);
 
@@ -2112,17 +2112,12 @@
     const es = new EventSource("/api/events");
     state.eventSource = es;
     es.onopen = () => {
-      els.connPill.className = "conn-pill connected";
-      els.connPill.title = "Conexión en vivo activa";
-      els.connText.textContent = "En línea";
       // Catch up after a reconnect: usage_update events missed while offline would
       // otherwise leave the rings stale until the next provider probe.
       fetchUsage(false);
     };
     es.onerror = () => {
-      els.connPill.className = "conn-pill error";
-      els.connPill.title = "Sin conexión · reconectando";
-      els.connText.textContent = "Reconectando";
+      // EventSource reconnects on its own; nothing to update visually here.
     };
 
     const handle = (type, fn) => {
