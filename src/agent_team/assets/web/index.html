@@ -174,12 +174,24 @@
         <footer id="composerWrap" class="composer-wrap">
           <div class="composer-inner">
             <div id="mentionPopover" class="mention-popover hidden" role="listbox" aria-label="Menciones"></div>
+            <div id="composerAddMenu" class="composer-add-menu hidden" role="menu" aria-label="Opciones para añadir">
+              <button id="menuAttachLocalBtn" class="composer-add-menu-item" type="button" role="menuitem">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 5.5 6.8 10.2a1.6 1.6 0 0 0 2.3 2.3l4.7-4.7a3 3 0 0 0-4.2-4.2L4.8 8.4a4.4 4.4 0 0 0 6.2 6.2l3.2-3.2"/></svg>
+                <span>Adjuntar en local</span>
+              </button>
+              <button id="menuAddGithubRepoBtn" class="composer-add-menu-item" type="button" role="menuitem">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 0 0-2.05 12.67c.32.06.44-.14.44-.31v-1.1c-1.8.39-2.18-.87-2.18-.87-.3-.75-.72-.95-.72-.95-.59-.4.04-.39.04-.39.65.05 1 .67 1 .67.58 1 1.52.71 1.89.54.06-.42.23-.71.41-.87-1.44-.16-2.95-.72-2.95-3.2 0-.71.25-1.29.67-1.74-.07-.16-.29-.82.06-1.72 0 0 .55-.18 1.79.66a6.2 6.2 0 0 1 3.26 0c1.24-.84 1.79-.66 1.79-.66.35.9.13 1.56.06 1.72.42.45.67 1.03.67 1.74 0 2.49-1.51 3.04-2.96 3.2.23.2.44.6.44 1.2v1.78c0 .17.12.37.44.31A6.5 6.5 0 0 0 8 1.5z"/></svg>
+                <span>Añadir repo de GitHub</span>
+              </button>
+            </div>
             <div id="dropOverlay" class="drop-overlay" hidden>Suelta fotos o archivos para adjuntar</div>
             <form id="composerForm" class="composer-form">
-              <input type="file" id="photoInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
               <input type="file" id="attachmentInput" multiple hidden>
               <div id="composerAttachments" class="composer-attachments" hidden aria-live="polite"></div>
               <div id="voiceStatus" class="voice-status" hidden aria-live="polite"></div>
+              <button id="composerAddBtn" class="composer-add-btn" type="button" aria-label="Añadir" title="Añadir" aria-haspopup="menu" aria-expanded="false" aria-controls="composerAddMenu">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="3.5" x2="8" y2="12.5"/><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+              </button>
               <textarea
                 id="composerInput"
                 class="composer-input"
@@ -187,13 +199,7 @@
                 placeholder="Escribe al equipo…"
               ></textarea>
               <div class="composer-actions">
-                <div class="composer-tools" role="toolbar" aria-label="Adjuntos y voz">
-                  <button id="photoBtn" class="composer-tool-btn" type="button" title="Subir fotos" aria-label="Subir fotos">
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2"/><circle cx="6" cy="6.5" r="1.2"/><path d="m3.5 11.5 3.2-3 2.1 2 1.7-1.6 2.5 2.6"/></svg>
-                  </button>
-                  <button id="attachBtn" class="composer-tool-btn" type="button" title="Adjuntar archivos" aria-label="Adjuntar archivos">
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 5.5 6.8 10.2a1.6 1.6 0 0 0 2.3 2.3l4.7-4.7a3 3 0 0 0-4.2-4.2L4.8 8.4a4.4 4.4 0 0 0 6.2 6.2l3.2-3.2"/></svg>
-                  </button>
+                <div class="composer-tools" role="toolbar" aria-label="Voz">
                   <button id="voiceBtn" class="composer-tool-btn" type="button" title="Dictar por voz" aria-label="Dictar por voz" aria-pressed="false">
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="4" height="7" rx="2"/><path d="M3.8 8a4.2 4.2 0 0 0 8.4 0"/><line x1="8" y1="12.2" x2="8" y2="14"/></svg>
                   </button>
@@ -204,10 +210,6 @@
                     <option value="fr-FR">fr-FR</option>
                   </select>
                 </div>
-                <label id="delegationToggleWrap" class="checkbox-inline" title="Delegación automática en worktrees">
-                  <input id="delegationToggle" type="checkbox" checked />
-                  <span>Auto</span>
-                </label>
                 <button id="sendBtn" class="send-btn" type="submit" aria-label="Enviar" title="Enviar">
                   <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4 7.5 8 3.5 12 7.5"/></svg>
                 </button>
@@ -303,6 +305,49 @@
         <button id="cancelProjectModalBtn" class="btn-ghost" type="button">Cancelar</button>
         <button id="useBrowsePathBtn" class="btn-primary" type="button" disabled>Abrir</button>
       </div>
+    </div>
+  </div>
+
+  <div id="githubRepoModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="githubRepoModalTitle">
+    <div class="modal-card modal-card-compact">
+      <div class="modal-head">
+        <h2 id="githubRepoModalTitle">Añadir repo de GitHub</h2>
+        <button id="closeGithubRepoModalBtn" class="btn-icon" type="button" aria-label="Cerrar">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+        </button>
+      </div>
+      <form id="githubRepoForm" class="github-repo-form">
+        <div class="github-repo-modal-body">
+          <label class="tier-field" for="githubRepoInput">
+            <span>Repositorio</span>
+            <input
+              id="githubRepoInput"
+              class="field-input"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="owner/repo o https://github.com/owner/repo"
+              required
+            />
+          </label>
+          <label class="tier-field" for="githubRepoBranchInput">
+            <span>Rama</span>
+            <input
+              id="githubRepoBranchInput"
+              class="field-input"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="Rama (opcional)"
+            />
+          </label>
+          <div id="githubRepoError" class="form-error hidden" role="alert"></div>
+        </div>
+        <div class="modal-foot">
+          <button id="cancelGithubRepoModalBtn" class="btn-ghost" type="button">Cancelar</button>
+          <button id="githubRepoSubmitBtn" class="btn-primary" type="submit">Añadir repo</button>
+        </div>
+      </form>
     </div>
   </div>
 
