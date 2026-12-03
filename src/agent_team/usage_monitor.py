@@ -15,6 +15,7 @@ import queue
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 FOCUS_PROVIDERS: tuple[str, ...] = ("antigravity", "opencode")
@@ -231,10 +232,17 @@ def localize_window(window: str) -> str:
     raw = str(window or "").strip()
     if not raw:
         return ""
-    lower = raw.lower()
-    if re.search(r"\b5\s*(?:h|hr|hrs|hour|hours)\b", lower):
+    lower = raw.casefold()
+    if re.search(
+        r"\b(?:5|five)\s*[-_ ]?\s*(?:h|hr|hrs|hour|hours|horas?)\b",
+        lower,
+    ):
         return "5 horas"
-    if "week" in lower or re.search(r"\b7\s*(?:d|day|days)\b", lower):
+    if (
+        "week" in lower
+        or "semanal" in lower
+        or re.search(r"\b7\s*[-_ ]?\s*(?:d|day|days)\b", lower)
+    ):
         return "Semanal"
     if "month" in lower:
         return "Mensual"
@@ -244,13 +252,73 @@ def localize_window(window: str) -> str:
 
 
 def _is_weekly(window: dict[str, Any]) -> bool:
-    raw = f"{window.get('raw_window', '')} {window.get('label', '')}".lower()
-    return "week" in raw or "semanal" in raw or bool(re.search(r"\b7\s*(?:d|day|days)\b", raw))
+    raw = f"{window.get('raw_window', '')} {window.get('label', '')}".casefold()
+    return (
+        "week" in raw
+        or "semanal" in raw
+        or bool(re.search(r"\b7\s*[-_ ]?\s*(?:d|day|days)\b", raw))
+    )
 
 
 def _is_five_hour(window: dict[str, Any]) -> bool:
-    raw = f"{window.get('raw_window', '')} {window.get('label', '')}".lower()
-    return "5 horas" in raw or bool(re.search(r"\b5\s*(?:h|hr|hrs|hour|hours)\b", raw))
+    raw = f"{window.get('raw_window', '')} {window.get('label', '')}".casefold()
+    return bool(
+        re.search(
+            r"\b(?:5|five)\s*[-_ ]?\s*(?:h|hr|hrs|hour|hours|horas?)\b",
+            raw,
+        )
+    )
+
+
+def _window_sort_key(window: dict[str, Any]) -> int:
+    """Rank windows so the five-hour one comes first and the weekly one second."""
+    if _is_five_hour(window):
+        return 0
+    if _is_weekly(window):
+        return 1
+    return 2
+
+
+def format_reset_countdown(resets_at: str, now: float | None = None) -> str:
+    """Render an ISO-8601 reset timestamp as a short relative countdown.
+
+    ``agy usage`` reports absolute ISO timestamps (for example
+    ``2026-12-08T18:00:00Z``) that are useless in a compact popover. Already
+    human-readable values (``"2 h 16 min"``) are preserved verbatim. Epoch-like
+    timestamps (``1970-01-01T00:00:00Z``) and past resets render as an empty
+    string because they carry no useful information.
+    """
+    raw = str(resets_at or "").strip()
+    if not raw:
+        return ""
+    if "T" not in raw:
+        return raw
+
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw
+
+    if parsed.year <= 1971:
+        return ""
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+
+    ts = float(now) if now is not None else time.time()
+    delta = parsed.timestamp() - ts
+    if delta <= 0:
+        return ""
+
+    total_seconds = int(delta)
+    days, remainder = divmod(total_seconds, 86_400)
+    hours, remainder = divmod(remainder, 3_600)
+    mins = remainder // 60
+
+    if days >= 1:
+        return f"{days} d {hours} h" if hours else f"{days} d"
+    if hours >= 1:
+        return f"{hours} h {mins} min" if mins else f"{hours} h"
+    return f"{max(1, mins)} min"
 
 
 def _clean_group_name(raw_group: str) -> str:
@@ -265,14 +333,18 @@ def _window_ring_id(window: dict[str, Any], index: int) -> str:
     if _is_weekly(window):
         base = "weekly"
     elif _is_five_hour(window):
-        base = "five_hour"
+        base = "5h"
     else:
         base = re.sub(r"[^a-z0-9]+", "_", str(window.get("label") or "window").lower()).strip("_")
         base = base or "window"
     return f"{base}_{index}" if index else base
 
 
-def _ring_from_window(window: dict[str, Any], index: int = 0) -> dict[str, Any]:
+def _ring_from_window(
+    window: dict[str, Any],
+    index: int = 0,
+    now: float | None = None,
+) -> dict[str, Any]:
     remaining = window.get("remaining")
     if remaining is not None:
         remaining = int(remaining)
@@ -280,7 +352,7 @@ def _ring_from_window(window: dict[str, Any], index: int = 0) -> dict[str, Any]:
         "id": _window_ring_id(window, index),
         "label": str(window.get("label") or "Cuota"),
         "remaining": remaining,
-        "resets_at": str(window.get("resets_at") or ""),
+        "resets_at": format_reset_countdown(str(window.get("resets_at") or ""), now=now),
         "level": level_for_remaining(remaining),
     }
 
@@ -295,7 +367,10 @@ def _status_ring() -> dict[str, Any]:
     }
 
 
-def _normalize_quota_groups(quota: Any) -> list[dict[str, Any]]:
+def _normalize_quota_groups(
+    quota: Any,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
     groups: list[dict[str, Any]] = []
     by_name: dict[str, dict[str, Any]] = {}
     for entry in quota if isinstance(quota, list) else []:
@@ -313,7 +388,7 @@ def _normalize_quota_groups(quota: Any) -> list[dict[str, Any]]:
         raw_window = str(entry.get("window") or "").strip()
         label = localize_window(raw_window) or raw_window or "Cuota"
         remaining = _parse_percent(entry.get("remaining"))
-        resets_at = str(entry.get("resets_at") or "").strip()
+        resets_at = format_reset_countdown(str(entry.get("resets_at") or ""), now=now)
         group["windows"].append(
             {
                 "label": label,
@@ -323,10 +398,16 @@ def _normalize_quota_groups(quota: Any) -> list[dict[str, Any]]:
                 "level": level_for_remaining(remaining),
             }
         )
+
+    for group in groups:
+        group["windows"].sort(key=_window_sort_key)
     return groups
 
 
-def _gemini_rings(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _gemini_rings(
+    groups: list[dict[str, Any]],
+    now: float | None = None,
+) -> list[dict[str, Any]]:
     if not groups:
         return [_status_ring()]
     primary = next(
@@ -349,7 +430,7 @@ def _gemini_rings(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     else:
         selected = [windows[0]]
 
-    return [_ring_from_window(window) for window in selected]
+    return [_ring_from_window(window, now=now) for window in selected]
 
 
 def _clean_account_name(provider: str, raw_label: Any, index: int) -> str:
@@ -713,8 +794,8 @@ def build_usage_snapshot(
                     live[key] = relay[key]
 
         if provider == "antigravity":
-            groups = _normalize_quota_groups(item.get("quota"))
-            rings = _gemini_rings(groups)
+            groups = _normalize_quota_groups(item.get("quota"), now=ts)
+            rings = _gemini_rings(groups, now=ts)
             status_label = str(item.get("status_label") or "")
             if not status_label:
                 if not bool(item.get("installed", True)):
@@ -738,7 +819,9 @@ def build_usage_snapshot(
                     "id": "relay_quota",
                     "label": "Cuota",
                     "remaining": int(relay["percent"]),
-                    "resets_at": str(relay.get("resets_at") or ""),
+                    "resets_at": format_reset_countdown(
+                        str(relay.get("resets_at") or ""), now=ts
+                    ),
                     "level": str(relay.get("level") or level_for_remaining(relay["percent"])),
                 }
             else:
@@ -746,7 +829,9 @@ def build_usage_snapshot(
                     "id": "relay_status",
                     "label": "Estado",
                     "remaining": None,
-                    "resets_at": str(relay.get("resets_at") or ""),
+                    "resets_at": format_reset_countdown(
+                        str(relay.get("resets_at") or ""), now=ts
+                    ),
                     "level": str(relay.get("level") or "muted"),
                 }
             rings = [ring]
