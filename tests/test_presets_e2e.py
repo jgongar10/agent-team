@@ -31,7 +31,8 @@ class PresetsE2ETests(unittest.TestCase):
             repo = _init_temp_git_repo(Path(tmp))
             cfg = build_mock_config(preset="lead-workers")
             orch = Orchestrator(repo_root=repo, config=cfg, log=lambda _: None)
-            state = orch.run("Build parallel modules and integrate them")
+            # Delivery is disabled so this test isolates worktree behavior only.
+            state = orch.run("Build parallel modules and integrate them", auto_merge=False)
 
             self.assertEqual(state.status, "completed")
             self.assertEqual(len(state.tasks), 3)

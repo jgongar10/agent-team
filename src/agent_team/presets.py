@@ -122,6 +122,8 @@ class Orchestrator:
         review_mode_override: str | None = None,
         scout_brief: str = "",
         lead_usage: dict[str, Any] | None = None,
+        auto_merge: bool | None = None,
+        auto_push: bool | None = None,
     ) -> RunState:
         """Start a brand-new orchestration run."""
         preset = (preset_override or self.config.preset).lower()
@@ -136,6 +138,8 @@ class Orchestrator:
             preplanned_tasks=preplanned_tasks,
             review_mode_override=review_mode_override,
             scout_brief=scout_brief,
+            auto_merge=auto_merge,
+            auto_push=auto_push,
         )
 
     def resume(
@@ -145,6 +149,8 @@ class Orchestrator:
         open_pr: bool = False,
         draft_pr: bool = True,
         cleanup_override: bool | None = None,
+        auto_merge: bool | None = None,
+        auto_push: bool | None = None,
     ) -> RunState:
         """Resume a previously interrupted or partially completed run."""
         state = self.store.load_state(run_id)
@@ -169,6 +175,8 @@ class Orchestrator:
             open_pr=open_pr,
             draft_pr=draft_pr,
             cleanup_override=cleanup_override,
+            auto_merge=auto_merge,
+            auto_push=auto_push,
         )
 
     def cleanup(self, run_id: str, *, delete_branches: bool = False) -> None:
@@ -203,7 +211,10 @@ class Orchestrator:
         preplanned_tasks: tuple[str, list[TaskSpec]] | None = None,
         review_mode_override: str | None = None,
         scout_brief: str = "",
+        auto_merge: bool | None = None,
+        auto_push: bool | None = None,
     ) -> RunState:
+        delivery_ok = True
         try:
             if state.preset == "lead-workers":
                 ok = self._run_lead_workers(
@@ -234,6 +245,13 @@ class Orchestrator:
                 )
                 self.store.save_state(state)
                 self.log(f"[run:{state.run_id}] Opened PR: {state.pr_url}")
+
+            if state.status == "completed" and state.integration_branch:
+                delivery_ok = self._maybe_auto_merge_and_push(
+                    state,
+                    auto_merge=auto_merge,
+                    auto_push=auto_push,
+                )
         except Exception as exc:
             state.status = "failed"
             state.error = str(exc)
@@ -244,7 +262,13 @@ class Orchestrator:
             self.config.cleanup_worktrees if cleanup_override is None else cleanup_override
         )
         if should_cleanup:
-            self.cleanup(state.run_id, delete_branches=False)
+            if delivery_ok:
+                self.cleanup(state.run_id, delete_branches=False)
+            else:
+                self.log(
+                    f"[run:{state.run_id}] Cleanup skipped to preserve the integration "
+                    f"branch after a delivery failure."
+                )
 
         self._emit(
             "run_finished",
@@ -255,10 +279,142 @@ class Orchestrator:
                 "review_mode": state.review_mode,
                 "final_review": state.final_review,
                 "token_usage": state.token_usage,
+                "merged_to_branch": state.merged_to_branch,
+                "merge_commit_sha": state.merge_commit_sha,
+                "pushed_remote": state.pushed_remote,
+                "pushed_branch": state.pushed_branch,
                 "error": state.error,
             },
         )
         return state
+
+    def _maybe_auto_merge_and_push(
+        self,
+        state: RunState,
+        *,
+        auto_merge: bool | None,
+        auto_push: bool | None,
+    ) -> bool:
+        """Apply a completed run to the current branch and optionally push it.
+
+        Delivery failures are reported through events and logs; they never
+        downgrade an otherwise completed run. Returns ``False`` when a delivery
+        step failed so callers can preserve the integration branch.
+        """
+        # TeamConfig stores delivery settings flat; also tolerate a nested
+        # ``team`` section if a caller supplies one.
+        team_cfg = getattr(self.config, "team", None) or self.config
+        effective_auto_merge = (
+            bool(getattr(team_cfg, "auto_merge_target", False))
+            if auto_merge is None
+            else auto_merge
+        )
+        effective_auto_push = (
+            bool(getattr(team_cfg, "auto_push", False))
+            if auto_push is None
+            else auto_push
+        )
+        if not effective_auto_merge or not state.integration_branch:
+            return True
+
+        try:
+            target_branch = git_ops.current_branch(self.repo_root)
+        except git_ops.GitError as exc:
+            self.log(f"[run:{state.run_id}] Auto-merge failed: {exc}")
+            self._emit(
+                "run_auto_merge_failed",
+                {
+                    "run_id": state.run_id,
+                    "integration_branch": state.integration_branch,
+                    "error": str(exc),
+                },
+            )
+            return False
+
+        self.log(
+            f"[run:{state.run_id}] Auto-merging integration branch "
+            f"'{state.integration_branch}' into '{target_branch}'..."
+        )
+        try:
+            with self.git_lock:
+                sha = git_ops.merge_branch(
+                    self.repo_root,
+                    state.integration_branch,
+                    squash=bool(getattr(team_cfg, "auto_merge_squash", False)),
+                    message=f"agent-team: merge {state.run_id}",
+                    allow_untracked=True,
+                )
+        except (git_ops.WorkingTreeDirtyError, git_ops.GitError, FileNotFoundError) as exc:
+            self.log(
+                f"[run:{state.run_id}] Auto-merge failed: {exc}. "
+                f"Integration branch '{state.integration_branch}' was preserved."
+            )
+            self._emit(
+                "run_auto_merge_failed",
+                {
+                    "run_id": state.run_id,
+                    "integration_branch": state.integration_branch,
+                    "error": str(exc),
+                },
+            )
+            return False
+
+        state.merged_to_branch = target_branch
+        state.merge_commit_sha = sha
+        self.store.save_state(state)
+        self.log(
+            f"[run:{state.run_id}] Auto-merged integration branch "
+            f"'{state.integration_branch}' into '{target_branch}' ({sha[:8]})."
+        )
+        self._emit(
+            "run_auto_merged",
+            {
+                "run_id": state.run_id,
+                "integration_branch": state.integration_branch,
+                "target_branch": target_branch,
+                "commit_sha": sha,
+            },
+        )
+
+        if not effective_auto_push:
+            return True
+
+        remote = str(getattr(team_cfg, "push_remote", "origin") or "origin")
+        try:
+            with self.git_lock:
+                git_ops.push_branch(self.repo_root, target_branch, remote=remote)
+        except git_ops.GitError as exc:
+            self.log(
+                f"[run:{state.run_id}] Auto-push failed: {exc}. "
+                f"Branch '{target_branch}' was preserved locally."
+            )
+            self._emit(
+                "run_auto_push_failed",
+                {
+                    "run_id": state.run_id,
+                    "remote": remote,
+                    "branch": target_branch,
+                    "error": str(exc),
+                },
+            )
+            return False
+
+        state.pushed_remote = remote
+        state.pushed_branch = target_branch
+        self.store.save_state(state)
+        self.log(
+            f"[run:{state.run_id}] Auto-pushed branch '{target_branch}' to remote '{remote}'."
+        )
+        self._emit(
+            "run_auto_pushed",
+            {
+                "run_id": state.run_id,
+                "remote": remote,
+                "branch": target_branch,
+                "commit_sha": sha,
+            },
+        )
+        return True
 
     def _resolve_review_mode(
         self,
