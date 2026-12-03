@@ -69,6 +69,7 @@
     pendingAttachments: [], // { localId, status, fileName, size, kind, previewUrl, meta, error }
     pendingQueue: [], // queued chat tasks from /api/state + queue_update SSE
     sending: false,
+    cancelling: false,
     usageAccounts: [],
   };
 
@@ -93,7 +94,6 @@
     workerTemplateSub: document.getElementById("workerTemplateSub"),
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
-    cancelActiveBtn: document.getElementById("cancelActiveBtn"),
     resumeRunBtn: document.getElementById("resumeRunBtn"),
     agentDiffBtn: document.getElementById("agentDiffBtn"),
     memberConfigBar: document.getElementById("memberConfigBar"),
@@ -1071,14 +1071,6 @@
 
   function updateRunActionControls() {
     const activeRunSummary = state.runs.find((r) => r.run_id === state.activeRunId) || null;
-    const anyAgentBusy = Object.values(state.agents).some((ag) =>
-      ["thinking", "working", "running_tool", "verifying", "reviewing"].includes(String(ag.status || ""))
-    );
-    const canCancel = Boolean(state.cancellable || state.runInProgress || anyAgentBusy);
-    if (els.cancelActiveBtn) {
-      els.cancelActiveBtn.classList.toggle("hidden", !canCancel);
-      els.cancelActiveBtn.disabled = false;
-    }
 
     const activeStatus = String((state.activeRun && state.activeRun.status) || (activeRunSummary && activeRunSummary.status) || "").toLowerCase();
     const canResume = Boolean(
@@ -1551,6 +1543,29 @@
     }
   }
 
+  async function cancelActiveExecution() {
+    if (state.cancelling) return;
+    state.cancelling = true;
+    updateComposerControls();
+    try {
+      const res = await fetch("/api/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.cancelled === false) state.cancelling = false;
+      toast(data.cancelled ? "Deteniendo agentes en curso…" : "No había agentes activos", "warning");
+      updateComposerControls();
+      await fetchState().catch(() => {});
+    } catch (err) {
+      state.cancelling = false;
+      updateComposerControls();
+      toast(`No se pudo detener: ${err && err.message ? err.message : err}`, "error");
+    }
+  }
+
   function updateComposerControls() {
     if (!els.sendBtn) return;
     const uploading = state.pendingAttachments.some((item) => item.status === "uploading");
@@ -1560,12 +1575,30 @@
       Boolean(els.composerInput && String(els.composerInput.value || "").trim()) ||
       state.pendingAttachments.length > 0;
 
-    els.sendBtn.disabled = busy;
-    els.sendBtn.title = state.sending
-      ? "Enviando…"
-      : uploading
-        ? "Esperando a que suban los adjuntos"
-        : "Enviar";
+    if (executionActive) {
+      const cancelling = Boolean(state.cancelling);
+      const stopLabel = cancelling ? "Deteniendo…" : "Detener ejecución";
+      els.sendBtn.classList.add("is-stop");
+      els.sendBtn.classList.toggle("is-cancelling", cancelling);
+      els.sendBtn.type = "button";
+      els.sendBtn.dataset.mode = "stop";
+      els.sendBtn.disabled = cancelling;
+      els.sendBtn.title = stopLabel;
+      els.sendBtn.setAttribute("aria-label", stopLabel);
+    } else {
+      state.cancelling = false;
+      els.sendBtn.classList.remove("is-stop", "is-cancelling");
+      els.sendBtn.type = "submit";
+      els.sendBtn.dataset.mode = "send";
+      els.sendBtn.disabled = busy;
+      const sendLabel = state.sending
+        ? "Enviando…"
+        : uploading
+          ? "Esperando a que suban los adjuntos"
+          : "Enviar";
+      els.sendBtn.title = sendLabel;
+      els.sendBtn.setAttribute("aria-label", sendLabel);
+    }
 
     if (els.queueSendBtn) {
       const showQueue =
@@ -2408,6 +2441,9 @@
 
     handle("run_status", (p) => {
       const status = String(p.status || "").toLowerCase();
+      if (status === "cancelling") state.cancelling = true;
+      else if (["done", "completed", "cancelled", "failed", "error", "idle"].includes(status)) state.cancelling = false;
+      updateComposerControls();
       if (!p.action) {
         if (status === "completed") toast("Cambios listos en worktrees", "success");
         else if (status === "cancelled") toast("Ejecución cancelada", "warning");
@@ -2573,6 +2609,13 @@
     if (item) insertMention(item);
   });
 
+  on(els.sendBtn, "click", (event) => {
+    if (!els.sendBtn || els.sendBtn.dataset.mode !== "stop") return;
+    event.preventDefault();
+    event.stopPropagation();
+    cancelActiveExecution();
+  });
+
   on(els.queueSendBtn, "click", () => {
     if (els.composerForm) els.composerForm.requestSubmit();
   });
@@ -2620,6 +2663,7 @@
     autoGrowComposer();
     state.sending = true;
     updateComposerControls();
+    let refreshAfterSend = false;
 
     try {
       const url = channel === "team"
@@ -2651,7 +2695,10 @@
       }
       if (data.queued === true) {
         toast("Tarea añadida a la cola de espera", "success");
+      } else {
+        refreshAfterSend = true;
       }
+      updateComposerControls();
       clearPendingAttachments();
     } catch (err) {
       els.composerInput.value = content;
@@ -2660,6 +2707,7 @@
     } finally {
       state.sending = false;
       updateComposerControls();
+      if (refreshAfterSend) fetchState().catch(() => {});
     }
   });
 
@@ -4057,24 +4105,6 @@
     closeModelPopover();
     hideUsageHoverPopover();
     closeGithubRepoModal();
-  });
-
-  on(els.cancelActiveBtn, "click", async () => {
-    els.cancelActiveBtn.disabled = true;
-    try {
-      const res = await fetch("/api/cancel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      toast(data.cancelled ? "Deteniendo agentes en curso…" : "No había agentes activos", "warning");
-      await fetchState();
-    } catch (err) {
-      toast(`No se pudo detener: ${err.message || err}`, "error");
-      els.cancelActiveBtn.disabled = false;
-    }
   });
 
   on(els.resumeRunBtn, "click", async () => {
