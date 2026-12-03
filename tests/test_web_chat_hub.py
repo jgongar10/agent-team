@@ -471,6 +471,7 @@ class WebAndChatHubTests(unittest.TestCase):
             "photoBtn",
             "photoInput",
             "attachBtn",
+            "githubRepoBranchInput",
         ]
         for old_id in removed_ids:
             with self.subTest(removed_id=old_id):
@@ -511,6 +512,15 @@ class WebAndChatHubTests(unittest.TestCase):
         for control in required_controls:
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
+
+        # GitHub modal copy is simplified and branch input is removed.
+        self.assertIn("<span>Añadir desde Github</span>", html)
+        self.assertIn('<h2 id="githubRepoModalTitle">Añadir desde Github</h2>', html)
+        self.assertIn('placeholder="https://github.com/owner/repo"', html)
+        self.assertIn('<button id="githubRepoSubmitBtn" class="btn-primary" type="submit">Añadir</button>', html)
+        self.assertNotIn("githubRepoBranchInput", js)
+        self.assertIn("JSON.stringify({ repo, switch: true })", js)
+        self.assertIn('submitBtn.textContent = "Añadir";', js)
 
         # Plantilla workers sits inside "Equipo fijo" (before "Workers dinámicos"), and redundant scope/mode dropdowns are gone.
         self.assertNotIn("memberRevModeSelect", html_ids)
