@@ -474,6 +474,12 @@ class WebAndChatHubTests(unittest.TestCase):
             "githubRepoBranchInput",
             "projectPickerBtn",
             "projectModal",
+            "relayPill",
+            "relayPillDot",
+            "relayPillText",
+            "accountsBtn",
+            "accountsBtnDot",
+            "accountsBtnText",
         ]
         for old_id in removed_ids:
             with self.subTest(removed_id=old_id):
@@ -492,8 +498,10 @@ class WebAndChatHubTests(unittest.TestCase):
             "scrollToBottomBtn",
             "mentionPopover",
             "toastContainer",
-            "accountsBtn",
-            "accountsBtnDot",
+            "usageRingsBar",
+            "usageHoverPopover",
+            "connPill",
+            "connText",
             "modelAccountPopover",
             "popoverTargetBar",
             "openbotPopoverMount",
@@ -548,7 +556,10 @@ class WebAndChatHubTests(unittest.TestCase):
             ".member-config-bar",
             ".model-trigger-pill",
             ".template-pane",
-            ".accounts-pill-btn",
+            ".usage-rings-bar",
+            ".usage-ring-btn",
+            ".usage-ring-arc",
+            ".usage-popover",
             ".ob-popover",
             ".ob-panel",
             ".ob-rail",
@@ -579,7 +590,26 @@ class WebAndChatHubTests(unittest.TestCase):
         self.assertIn("/api/agents/worker_template/config", js, "worker template config endpoint must be called")
         self.assertIn("openDiffModal", js, "on-demand diff modal must be wired")
 
-        # 6. The UI stays fully offline: no external CDN references in the JS bundle.
+        # 6. Live usage rings: startup snapshot, streaming SSE updates, and hover popover.
+        self.assertIn("state.usageAccounts", js)
+        self.assertIn("hoveredUsageAccountId", js)
+        self.assertIn("function applyUsageSnapshot", js)
+        self.assertIn("function fetchUsage", js)
+        self.assertIn("/api/usage", js, "usage endpoint must be fetched without a page reload")
+        self.assertIn('handle("usage_update"', js, "usage_update SSE events must update the rings")
+        self.assertIn("renderUsageRingsHtml", js)
+        self.assertIn("renderUsagePopoverHtml", js)
+        self.assertIn("stroke-dashoffset", js, "ring arcs must update in place for smooth depletion")
+        self.assertIn("USAGE_HOVER_HIDE_MS", js, "hover must use a short grace timer")
+        self.assertIn("visibilitychange", js, "returning to the tab must refresh usage")
+        self.assertNotIn("accountsBtn", js, "the old text accounts pill must not be queried anymore")
+        self.assertNotIn("relayPill", js, "the old relay text pill must not be queried anymore")
+        self.assertIn("usageRingsBar", html)
+        self.assertIn("usageHoverPopover", html)
+        self.assertNotIn('id="relayPill"', html)
+        self.assertNotIn('id="accountsBtn"', html)
+
+        # 7. The UI stays fully offline: no external CDN references in the JS bundle.
         self.assertNotIn("https://cdn", js)
         self.assertNotIn("http://cdn", js)
 

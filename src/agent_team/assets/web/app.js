@@ -69,7 +69,11 @@
     autoReloadNoticeEl: null,
     pendingAttachments: [], // { localId, status, fileName, size, kind, previewUrl, meta, error }
     sending: false,
+    usageAccounts: [],
   };
+
+  let hoveredUsageAccountId = null;
+  let usageHoverHideTimer = null;
 
   const els = {
     workbench: document.querySelector(".workbench"),
@@ -77,9 +81,8 @@
     drawerBackdrop: document.getElementById("drawerBackdrop"),
     toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
     repoName: document.getElementById("repoName"),
-    relayPill: document.getElementById("relayPill"),
-    relayPillDot: document.getElementById("relayPillDot"),
-    relayPillText: document.getElementById("relayPillText"),
+    usageRingsBar: document.getElementById("usageRingsBar"),
+    usageHoverPopover: document.getElementById("usageHoverPopover"),
     connPill: document.getElementById("connPill"),
     connText: document.getElementById("connText"),
     teamChannelBtn: document.getElementById("teamChannelBtn"),
@@ -147,9 +150,6 @@
     githubRepoSubmitBtn: document.getElementById("githubRepoSubmitBtn"),
     closeGithubRepoModalBtn: document.getElementById("closeGithubRepoModalBtn"),
     cancelGithubRepoModalBtn: document.getElementById("cancelGithubRepoModalBtn"),
-    accountsBtn: document.getElementById("accountsBtn"),
-    accountsBtnDot: document.getElementById("accountsBtnDot"),
-    accountsBtnText: document.getElementById("accountsBtnText"),
     modelAccountPopover: document.getElementById("modelAccountPopover"),
     popoverTargetBar: document.getElementById("popoverTargetBar"),
     openbotPopoverMount: document.getElementById("openbotPopoverMount"),
@@ -208,6 +208,14 @@
             url.toLowerCase().startsWith("data:image/")
           );
         };
+  const renderUsageRingsHtml =
+    typeof uiHelpers.renderUsageRingsHtml === "function"
+      ? uiHelpers.renderUsageRingsHtml
+      : () => "";
+  const renderUsagePopoverHtml =
+    typeof uiHelpers.renderUsagePopoverHtml === "function"
+      ? uiHelpers.renderUsagePopoverHtml
+      : () => "";
 
   const mention = { open: false, items: [], index: 0, range: null, query: "" };
 
@@ -1097,27 +1105,200 @@
     }
   }
 
-  async function refreshRelayStatus(refresh = false) {
-    if (!els.relayPill) return;
+  // ---------------------------------------------------------------- Live usage rings
+  const USAGE_HOVER_HIDE_MS = 160;
+  const USAGE_VIEWPORT_MARGIN = 12;
+
+  function findUsageAccount(accountId) {
+    const wanted = String(accountId == null ? "" : accountId);
+    return (
+      (state.usageAccounts || []).find(
+        (account) => String((account && account.id) || "") === wanted
+      ) || null
+    );
+  }
+
+  function findUsageRingButton(accountId) {
+    if (!els.usageRingsBar) return null;
+    const wanted = String(accountId == null ? "" : accountId);
+    return (
+      Array.from(els.usageRingsBar.querySelectorAll(".usage-ring-btn")).find(
+        (button) => String(button.dataset.accountId || "") === wanted
+      ) || null
+    );
+  }
+
+  function copySvgAttributes(target, source, skip) {
+    for (const attr of Array.from(target.attributes)) {
+      if (skip && skip.has(attr.name)) continue;
+      if (!source.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+    }
+    for (const attr of Array.from(source.attributes)) {
+      if (skip && skip.has(attr.name)) continue;
+      target.setAttribute(attr.name, attr.value);
+    }
+  }
+
+  function patchUsageRingButton(button, freshButton) {
+    if (!button || !freshButton) return false;
+    const oldTracks = button.querySelectorAll(".usage-ring-track");
+    const newTracks = freshButton.querySelectorAll(".usage-ring-track");
+    const oldArcs = button.querySelectorAll(".usage-ring-arc");
+    const newArcs = freshButton.querySelectorAll(".usage-ring-arc");
+    if (oldTracks.length !== newTracks.length || oldArcs.length !== newArcs.length) {
+      return false;
+    }
+
+    button.className = freshButton.className;
+    for (const attr of ["data-account-id", "data-provider", "aria-label"]) {
+      const value = freshButton.getAttribute(attr);
+      if (value == null) button.removeAttribute(attr);
+      else button.setAttribute(attr, value);
+    }
+
+    oldTracks.forEach((track, index) => copySvgAttributes(track, newTracks[index]));
+    oldArcs.forEach((arc, index) => {
+      const freshArc = newArcs[index];
+      copySvgAttributes(arc, freshArc, new Set(["stroke-dashoffset"]));
+      // Set the offset last so the browser keeps the previous computed value and
+      // animates the CSS transition instead of snapping to the new depletion.
+      arc.setAttribute("stroke-dashoffset", freshArc.getAttribute("stroke-dashoffset") || "0");
+    });
+    return true;
+  }
+
+  function renderUsageRings() {
+    const bar = els.usageRingsBar;
+    if (!bar) return;
+    const accounts = Array.isArray(state.usageAccounts) ? state.usageAccounts : [];
+    if (!accounts.length) {
+      bar.innerHTML = "";
+      return;
+    }
+
+    const html = renderUsageRingsHtml(accounts);
+    const existing = Array.from(bar.querySelectorAll(".usage-ring-btn"));
+    const sameOrder =
+      existing.length === accounts.length &&
+      existing.every(
+        (button, index) =>
+          String(button.dataset.accountId || "") ===
+          String((accounts[index] && accounts[index].id) || "")
+      );
+    if (!sameOrder) {
+      bar.innerHTML = html;
+      return;
+    }
+
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const freshButtons = Array.from(template.content.querySelectorAll(".usage-ring-btn"));
+    const patched =
+      freshButtons.length === existing.length &&
+      existing.every((button, index) => patchUsageRingButton(button, freshButtons[index]));
+    if (!patched) bar.innerHTML = html;
+  }
+
+  function cancelUsageHoverHide() {
+    if (usageHoverHideTimer !== null) {
+      window.clearTimeout(usageHoverHideTimer);
+      usageHoverHideTimer = null;
+    }
+  }
+
+  function positionUsageHoverPopover(anchorEl) {
+    const popover = els.usageHoverPopover;
+    if (!popover || !anchorEl) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const width = popover.offsetWidth;
+    const height = popover.offsetHeight;
+    if (!width || !height) return;
+
+    const gap = 8;
+    const margin = USAGE_VIEWPORT_MARGIN;
+    const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+    let left = rect.left + rect.width / 2 - width / 2;
+    left = Math.min(Math.max(margin, left), maxLeft);
+
+    let top = rect.bottom + gap;
+    if (top + height > window.innerHeight - margin) {
+      const above = rect.top - height - gap;
+      top = above >= margin ? above : Math.max(margin, window.innerHeight - height - margin);
+    }
+
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
+  function showUsageHoverPopover(button) {
+    const popover = els.usageHoverPopover;
+    if (!popover || !button) return;
+    const account = findUsageAccount(button.dataset.accountId);
+    if (!account) return;
+
+    cancelUsageHoverHide();
+    hoveredUsageAccountId = String(button.dataset.accountId || "");
+    popover.innerHTML = renderUsagePopoverHtml(account);
+    popover.classList.remove("hidden");
+    popover.classList.add("is-open");
+    popover.setAttribute("aria-hidden", "false");
+    positionUsageHoverPopover(button);
+  }
+
+  function hideUsageHoverPopover() {
+    cancelUsageHoverHide();
+    hoveredUsageAccountId = null;
+    const popover = els.usageHoverPopover;
+    if (!popover) return;
+    popover.classList.add("hidden");
+    popover.classList.remove("is-open");
+    popover.setAttribute("aria-hidden", "true");
+    popover.innerHTML = "";
+  }
+
+  function scheduleUsageHoverHide() {
+    cancelUsageHoverHide();
+    usageHoverHideTimer = window.setTimeout(() => {
+      usageHoverHideTimer = null;
+      hideUsageHoverPopover();
+    }, USAGE_HOVER_HIDE_MS);
+  }
+
+  function usageRingFromEventTarget(target) {
+    if (!target || typeof target.closest !== "function") return null;
+    const button = target.closest(".usage-ring-btn");
+    if (!button || !els.usageRingsBar || !els.usageRingsBar.contains(button)) return null;
+    return button;
+  }
+
+  function applyUsageSnapshot(snapshot) {
+    state.usageAccounts =
+      snapshot && Array.isArray(snapshot.accounts) ? snapshot.accounts : [];
+    renderUsageRings();
+
+    if (hoveredUsageAccountId === null) return;
+    const hoveredAccount = findUsageAccount(hoveredUsageAccountId);
+    if (!hoveredAccount) {
+      hideUsageHoverPopover();
+      return;
+    }
+    if (!els.usageHoverPopover) return;
+    if (els.usageHoverPopover.classList.contains("hidden")) return;
+    els.usageHoverPopover.innerHTML = renderUsagePopoverHtml(hoveredAccount);
+    const anchorEl = findUsageRingButton(hoveredUsageAccountId);
+    if (anchorEl) positionUsageHoverPopover(anchorEl);
+  }
+
+  async function fetchUsage(refresh = false) {
     try {
-      const res = await fetch(`/api/relay-status${refresh ? "?refresh=1" : ""}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data.active) {
-        els.relayPill.classList.add("hidden");
-        return;
-      }
-      els.relayPill.classList.remove("hidden");
-      els.relayPill.classList.toggle("online", Boolean(data.proxy_ok));
-      els.relayPill.classList.toggle("warn", !data.proxy_ok);
-      const shortBlock = String(data.block || "").split("::")[0].split(":").pop() || "proxy";
-      const quotaPart = data.free_blocks != null ? ` · ${data.free_blocks}` : "";
-      els.relayPillText.textContent = data.proxy_ok ? `${shortBlock}${quotaPart}` : "Relay offline";
-      els.relayPill.title =
-        `opencode-relay (${data.block || data.proxy_addr}) · ${data.free_blocks ?? "?"} bloques /64 libres · ` +
-        `${data.requests ?? 0} peticiones (clic para actualizar)`;
+      const res = await fetch(`/api/usage${refresh ? "?refresh=1" : ""}`);
+      if (!res.ok) return null;
+      const snapshot = await res.json();
+      applyUsageSnapshot(snapshot);
+      return snapshot;
     } catch (_err) {
-      // Silencioso si no hay relay
+      // Quiet: the rings simply keep their last known values.
+      return null;
     }
   }
 
@@ -1153,6 +1334,7 @@
     renderMessages();
     updateRunActionControls();
     syncLiveClock();
+    if (data.usage && typeof data.usage === "object") applyUsageSnapshot(data.usage);
   }
 
   async function fetchState() {
@@ -1933,6 +2115,9 @@
       els.connPill.className = "conn-pill connected";
       els.connPill.title = "Conexión en vivo activa";
       els.connText.textContent = "En línea";
+      // Catch up after a reconnect: usage_update events missed while offline would
+      // otherwise leave the rings stale until the next provider probe.
+      fetchUsage(false);
     };
     es.onerror = () => {
       els.connPill.className = "conn-pill error";
@@ -2097,6 +2282,10 @@
       if (state.activeChannel === channel) renderMessages();
     });
 
+    handle("usage_update", (p) => {
+      applyUsageSnapshot(p);
+    });
+
     handle("run_status", (p) => {
       const status = String(p.status || "").toLowerCase();
       if (!p.action) {
@@ -2105,7 +2294,7 @@
         else if (status === "failed" || status === "error") toast("Algunas tareas en worktrees fallaron", "error");
       }
       fetchState().catch(() => {});
-      refreshRelayStatus(true).catch(() => {});
+      fetchUsage(false);
     });
 
     handle("run_auto_merged", handleRunAutoMerged);
@@ -2424,18 +2613,10 @@
     return data;
   }
 
-  function updateTopbarAccountsBadge() {
-    if (!els.accountsBtn) return;
-    const accs = modelsState.accounts || [];
-    if (!accs.length) return;
-    const authed = accs.filter((a) => a.authenticated && a.provider !== "mock");
-    if (authed.length > 0) {
-      els.accountsBtn.className = "accounts-pill-btn connected";
-      els.accountsBtnText.textContent = "Cuentas";
-    } else {
-      els.accountsBtn.className = "accounts-pill-btn warn";
-      els.accountsBtnText.textContent = "Sin sesión";
-    }
+  function refreshUsageAfterAccountsChange() {
+    // Account mutations make the old quota snapshot stale; ask the server for a
+    // fresh one without blocking the picker. The result lands via applyUsageSnapshot.
+    fetchUsage(true);
   }
 
   async function ensureAccounts(force = false) {
@@ -2452,7 +2633,7 @@
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       modelsState.accounts = data.accounts || [];
       modelsState.providersCatalog = data.providers || [];
-      updateTopbarAccountsBadge();
+      refreshUsageAfterAccountsChange();
       return modelsState.accounts;
     })();
     modelsState.accountsPromise = req;
@@ -3073,7 +3254,7 @@
           if (data.accounts_view) {
             modelsState.accounts = data.accounts_view.accounts || [];
             modelsState.providersCatalog = data.accounts_view.providers || [];
-            updateTopbarAccountsBadge();
+            refreshUsageAfterAccountsChange();
           }
           const created = data.account;
           picker.addMode = false;
@@ -3109,7 +3290,7 @@
         if (data.accounts_view) {
           modelsState.accounts = data.accounts_view.accounts || [];
           modelsState.providersCatalog = data.accounts_view.providers || [];
-          updateTopbarAccountsBadge();
+          refreshUsageAfterAccountsChange();
           delete modelsState.discovered[acc.id];
           syncAllPickers();
           await loadAccountModels(true);
@@ -3165,7 +3346,7 @@
         if (data.accounts_view) {
           modelsState.accounts = data.accounts_view.accounts || [];
           modelsState.providersCatalog = data.accounts_view.providers || [];
-          updateTopbarAccountsBadge();
+          refreshUsageAfterAccountsChange();
         }
         delete modelsState.discovered[accountId];
         picker.selectedAccountId = (modelsState.accounts[0] && modelsState.accounts[0].id) || "";
@@ -3421,6 +3602,21 @@
     });
   }
 
+  function syncModelPopoverAnchorState() {
+    const anchorEl = popoverState.anchorEl;
+    if (els.memberModelPickerBtn) {
+      els.memberModelPickerBtn.setAttribute(
+        "aria-expanded",
+        anchorEl === els.memberModelPickerBtn ? "true" : "false"
+      );
+    }
+    if (els.usageRingsBar) {
+      els.usageRingsBar.querySelectorAll(".usage-ring-btn").forEach((button) => {
+        button.setAttribute("aria-expanded", anchorEl === button ? "true" : "false");
+      });
+    }
+  }
+
   async function openModelPopover(anchorEl, targetId, showTargetTabs = false) {
     // Toggle off if clicking the same open anchor
     if (popoverState.open && popoverState.anchorEl === anchorEl) {
@@ -3432,9 +3628,7 @@
     popoverState.targetId = targetId;
     popoverState.showTargetTabs = showTargetTabs;
 
-    els.accountsBtn.setAttribute("aria-expanded", anchorEl === els.accountsBtn ? "true" : "false");
-    els.memberModelPickerBtn.setAttribute("aria-expanded", anchorEl === els.memberModelPickerBtn ? "true" : "false");
-
+    syncModelPopoverAnchorState();
     syncPopoverTargetTabs();
     els.modelAccountPopover.classList.remove("hidden");
     positionPopover(anchorEl);
@@ -3461,8 +3655,7 @@
     popoverState.open = false;
     popoverState.anchorEl = null;
     els.modelAccountPopover.classList.add("hidden");
-    els.accountsBtn.setAttribute("aria-expanded", "false");
-    els.memberModelPickerBtn.setAttribute("aria-expanded", "false");
+    syncModelPopoverAnchorState();
   }
 
   function activeConfigTargetId() {
@@ -3613,14 +3806,57 @@
     openModelPopover(els.memberModelPickerBtn, targetId, false);
   });
 
-  on(els.accountsBtn, "click", () => {
-    const defaultTarget =
-      state.activeChannel === "worker_template"
-        ? "worker_template"
-        : state.activeChannel === "agent:reviewer"
-          ? "reviewer"
-          : "lead";
-    openModelPopover(els.accountsBtn, defaultTarget, true);
+  function defaultModelTargetId() {
+    if (state.activeChannel === "worker_template") return "worker_template";
+    if (state.activeChannel === "agent:reviewer") return "reviewer";
+    return "lead";
+  }
+
+  on(els.usageRingsBar, "mouseover", (ev) => {
+    const button = usageRingFromEventTarget(ev.target);
+    if (!button) return;
+    const accountId = String(button.dataset.accountId || "");
+    if (
+      hoveredUsageAccountId === accountId &&
+      els.usageHoverPopover &&
+      !els.usageHoverPopover.classList.contains("hidden")
+    ) {
+      cancelUsageHoverHide();
+      return;
+    }
+    showUsageHoverPopover(button);
+  });
+
+  on(els.usageRingsBar, "mouseout", (ev) => {
+    if (!usageRingFromEventTarget(ev.target)) return;
+    if (usageRingFromEventTarget(ev.relatedTarget)) return;
+    if (els.usageHoverPopover && els.usageHoverPopover.contains(ev.relatedTarget)) return;
+    scheduleUsageHoverHide();
+  });
+
+  on(els.usageRingsBar, "focusin", (ev) => {
+    const button = usageRingFromEventTarget(ev.target);
+    if (button) showUsageHoverPopover(button);
+  });
+
+  on(els.usageRingsBar, "focusout", (ev) => {
+    if (!usageRingFromEventTarget(ev.target)) return;
+    if (usageRingFromEventTarget(ev.relatedTarget)) return;
+    if (els.usageHoverPopover && els.usageHoverPopover.contains(ev.relatedTarget)) return;
+    scheduleUsageHoverHide();
+  });
+
+  on(els.usageRingsBar, "click", (ev) => {
+    const button = usageRingFromEventTarget(ev.target);
+    if (!button) return;
+    hideUsageHoverPopover();
+    openModelPopover(button, defaultModelTargetId(), true);
+  });
+
+  on(els.usageHoverPopover, "mouseenter", cancelUsageHoverHide);
+  on(els.usageHoverPopover, "mouseleave", (ev) => {
+    if (usageRingFromEventTarget(ev.relatedTarget)) return;
+    scheduleUsageHoverHide();
   });
 
   els.popoverTargetBar.querySelectorAll(".ob-target-tab").forEach((btn) => {
@@ -3635,11 +3871,18 @@
   on(els.workerTemplateForm, "submit", submitWorkerTemplatePolicies);
 
   on(document, "mousedown", (ev) => {
-    if (!popoverState.open) return;
     const target = ev.target;
     if (
+      hoveredUsageAccountId !== null &&
+      !(els.usageRingsBar && els.usageRingsBar.contains(target)) &&
+      !(els.usageHoverPopover && els.usageHoverPopover.contains(target))
+    ) {
+      hideUsageHoverPopover();
+    }
+    if (!popoverState.open) return;
+    if (
       els.modelAccountPopover.contains(target) ||
-      els.accountsBtn.contains(target) ||
+      (els.usageRingsBar && els.usageRingsBar.contains(target)) ||
       els.memberModelPickerBtn.contains(target)
     ) {
       return;
@@ -3649,6 +3892,10 @@
 
   on(window, "resize", () => {
     if (popoverState.open && popoverState.anchorEl) positionPopover(popoverState.anchorEl);
+    if (hoveredUsageAccountId !== null) {
+      const anchorEl = findUsageRingButton(hoveredUsageAccountId);
+      if (anchorEl) positionUsageHoverPopover(anchorEl);
+    }
   });
 
   on(document, "keydown", (ev) => {
@@ -3659,13 +3906,8 @@
     closeDrawers();
     closeDiffModal();
     closeModelPopover();
+    hideUsageHoverPopover();
     closeGithubRepoModal();
-  });
-
-  on(els.relayPill, "click", () => {
-    refreshRelayStatus(true)
-      .then(() => toast("Estado de opencode-relay actualizado", "info"))
-      .catch(() => {});
   });
 
   on(els.cancelActiveBtn, "click", async () => {
@@ -3724,6 +3966,10 @@
     }
   });
 
+  on(document, "visibilitychange", () => {
+    if (document.visibilityState === "visible") fetchUsage(false);
+  });
+
   initMultimodalComposer();
 
   fetchState()
@@ -3731,6 +3977,6 @@
     .finally(() => {
       connectSSE();
       ensureAccounts(false).catch(() => {});
-      refreshRelayStatus(false).catch(() => {});
+      fetchUsage(false);
     });
 })();
