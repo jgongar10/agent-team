@@ -1279,6 +1279,161 @@ input[type="search"]::-webkit-search-cancel-button {
 .send-btn:active:not(:disabled) { transform: scale(0.96); }
 .send-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
+/* Pending follow-up queue (docked above the composer card) */
+.queue-tray {
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  font-family: var(--font-sans);
+}
+.queue-tray.hidden { display: none; }
+
+.queue-tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: #a1a1aa;
+}
+.queue-tray-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.queue-clear-btn {
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #8e8e93;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 120ms var(--ease-ui), color 120ms var(--ease-ui);
+}
+.queue-clear-btn:hover,
+.queue-clear-btn:focus-visible {
+  background: rgba(255, 255, 255, 0.07);
+  color: #e4e4e7;
+}
+.queue-clear-btn:focus-visible { outline: 1px solid rgba(255, 255, 255, 0.28); outline-offset: 1px; }
+.queue-clear-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.queue-tray-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12.5px;
+  color: #e4e4e7;
+  transition: background 120ms var(--ease-ui);
+}
+.queue-item:hover { background: rgba(255, 255, 255, 0.06); }
+
+.queue-item-pos {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  color: #a1a1aa;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.queue-item-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-item-att {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #a1a1aa;
+  white-space: nowrap;
+}
+
+.queue-item-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #8e8e93;
+  cursor: pointer;
+  transition: background 120ms var(--ease-ui), color 120ms var(--ease-ui), transform 120ms var(--ease-ui);
+}
+.queue-item-remove:hover,
+.queue-item-remove:focus-visible {
+  background: rgba(248, 113, 113, 0.13);
+  color: #fca5a5;
+}
+.queue-item-remove:active { transform: scale(0.9); }
+.queue-item-remove:focus-visible { outline: 1px solid rgba(255, 255, 255, 0.28); outline-offset: 1px; }
+.queue-item-remove:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.queue-send-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: #d4d4d8;
+  color: #111113;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  animation: queueSendIn 140ms var(--ease-ui);
+  transition: background 150ms var(--ease-ui), opacity 150ms var(--ease-ui), transform 150ms var(--ease-ui);
+}
+.queue-send-btn:hover:not(:disabled) { background: #f4f4f5; }
+.queue-send-btn:active:not(:disabled) { transform: scale(0.94); }
+.queue-send-btn:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.4); outline-offset: 2px; }
+.queue-send-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.queue-send-btn.hidden { display: none; }
+.queue-send-btn svg { display: block; }
+
+@keyframes queueSendIn {
+  from { opacity: 0; transform: scale(0.86); }
+  to { opacity: 1; transform: scale(1); }
+}
+
 /* ==========================================================================
    Modals (Diff + Project Switcher — Matte Obsidian, Shadow-Only)
    ========================================================================== */
