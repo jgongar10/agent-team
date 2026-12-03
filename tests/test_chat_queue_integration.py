@@ -408,6 +408,87 @@ class ChatQueueIntegrationTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_stop_endpoint_only_cancels_the_requested_channel(self) -> None:
+        for first in ("team", "agent:reviewer"):
+            with self.subTest(first=first):
+                self._check_simultaneous_channels(first)
+
+    def _check_simultaneous_channels(self, first: str) -> None:
+        entered = {channel: threading.Event() for channel in ("team", "agent:reviewer")}
+        released = {channel: threading.Event() for channel in entered}
+        events = {}
+        adapter = mock.Mock()
+
+        def reply(request):
+            channel = "team" if request.task_id == "lead" else "agent:reviewer"
+            events[channel] = request.cancel_event
+            entered[channel].set()
+            released[channel].wait(5)
+            return AgentResponse(ok=True, output="Normal response", exit_code=0,
+                                 duration_seconds=0.0, summary="Normal response")
+
+        adapter.invoke.side_effect = reply
+        server = create_web_server(self.hub, host="127.0.0.1", port=0,
+                                   recent_projects_file=Path(self._tmp.name) / "recent.json")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        second = next(channel for channel in entered if channel != first)
+        try:
+            with mock.patch("agent_team.chat_hub.create_adapter", return_value=adapter):
+                self.assertEqual(_request_json("POST", base, "/api/chat/team",
+                                               {"content": "Hola equipo", "auto_execute": False})[0], 202)
+                self.assertEqual(_request_json("POST", base, "/api/chat/agent/reviewer",
+                                               {"content": "Hola reviewer"})[0], 202)
+                self.assertTrue(all(event.wait(2) for event in entered.values()))
+                self.assertEqual(set(_get_json(base, "/api/state")["execution_channels"]), set(entered))
+
+                status, _ = _request_json("POST", base, "/api/cancel", {"channel": None})
+                self.assertEqual(status, 400)
+                status, _ = _request_json("POST", base, "/api/cancel", {"channel": "worker_template"})
+                self.assertEqual(status, 400)
+                self.assertFalse(any(event.is_set() for event in events.values()))
+
+                status, result = _request_json("POST", base, "/api/cancel", {"channel": first})
+                self.assertEqual(status, 200)
+                self.assertEqual(result["count"], 1)
+                self.assertTrue(events[first].is_set())
+                self.assertFalse(events[second].is_set())
+                snapshot = _get_json(base, "/api/state")["execution_channels"]
+                self.assertTrue(snapshot[first]["cancelling"])
+                self.assertFalse(snapshot[second]["cancelling"])
+
+                released[first].set()
+                self.assertTrue(_wait_for(lambda: first not in self.hub.snapshot()["execution_channels"], timeout=2))
+                self.assertFalse(events[second].is_set())
+                released[second].set()
+                self.assertTrue(_wait_for(lambda: not self.hub.has_active_work(), timeout=2))
+                self.assertTrue(_wait_for(lambda: not self.hub.is_team_busy(), timeout=2))
+        finally:
+            for event in released.values():
+                event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_run_specific_cancel_ignores_historic_run_and_direct_chat(self) -> None:
+        live_id = "20261203-120000-abcdef"
+        historical_id = "20261203-120100-abcdef"
+        run = self.hub._begin_cancellable("team")
+        direct = self.hub._begin_cancellable("agent:reviewer")
+        try:
+            self.hub._running_cancel_event = run
+            self.hub._running_cancel_id = live_id
+            self.hub.active_run_id = historical_id
+            self.assertFalse(self.hub.cancel_active(run_id=historical_id)["cancelled"])
+            self.assertFalse(run.is_set())
+            self.assertTrue(self.hub.cancel_active(run_id=live_id)["cancelled"])
+            self.assertTrue(run.is_set())
+            self.assertFalse(direct.is_set())
+        finally:
+            self.hub._end_cancellable(run)
+            self.hub._end_cancellable(direct)
+
     def test_stop_preserves_pending_messages_and_clear_marks_the_original_row(self) -> None:
         self.hub._team_dispatch_active = True
         event = self.hub._begin_cancellable()

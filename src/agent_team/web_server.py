@@ -1315,8 +1315,12 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if path == "/api/cancel":
+                channel = body.get("channel")
+                if "channel" in body and not isinstance(channel, str):
+                    raise ValueError("El canal de cancelación debe ser texto.")
                 result = self.server.hub.cancel_active(
-                    clear_queue=bool(body.get("clear_queue", True))
+                    channel=channel,
+                    clear_queue=bool(body.get("clear_queue", channel is None)),
                 )
                 self._send_json(200, result)
                 return

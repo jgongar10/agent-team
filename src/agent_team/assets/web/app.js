@@ -71,8 +71,8 @@
     queueExpanded: false,
     queueMessageStatuses: new Map(),
     sending: false,
-    cancelling: false,
-    cancelRequestPending: false,
+    executionChannels: {},
+    pendingCancels: new Set(),
     executionVersion: -1,
     usageAccounts: [],
   };
@@ -1353,7 +1353,7 @@
     if (version < state.executionVersion) return;
     state.executionVersion = version;
     state.cancellable = Boolean(data.cancellable);
-    state.cancelling = Boolean(data.cancelling);
+    state.executionChannels = data.execution_channels || {};
   }
 
   function applyState(data) {
@@ -1515,12 +1515,6 @@
     item.previewUrl = "";
   }
 
-  function isExecutionActive() {
-    if (state.runInProgress || state.cancellable) return true;
-    if (isRunStripActive(state.runProgress)) return true;
-    return Object.values(state.agents).some((ag) => isActiveStatus(ag && ag.status));
-  }
-
   function activeQueueChannel() {
     if (state.activeChannel === "team") return "team";
     if (state.activeChannel.startsWith("agent:")) return state.activeChannel;
@@ -1538,7 +1532,7 @@
 
   function updateComposerPlaceholder() {
     if (!els.composerInput) return;
-    els.composerInput.placeholder = isExecutionActive()
+    els.composerInput.placeholder = composerExecution().cancellable
       ? "Escribe otra tarea para dejarla en espera…"
       : defaultComposerPlaceholder();
   }
@@ -1628,15 +1622,21 @@
     }
   }
 
+  function composerExecution(channel = state.activeChannel) {
+    return state.executionChannels[channel] || {};
+  }
+
   async function cancelActiveExecution() {
-    if (!state.cancellable || state.cancelling || state.cancelRequestPending) return;
-    state.cancelRequestPending = true;
+    const channel = state.activeChannel;
+    const { cancellable, cancelling } = composerExecution(channel);
+    if (!cancellable || cancelling || state.pendingCancels.has(channel)) return;
+    state.pendingCancels.add(channel);
     updateComposerControls();
     try {
       const res = await fetch("/api/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clear_queue: false }),
+        body: JSON.stringify({ channel, clear_queue: false }),
         signal: AbortSignal.timeout(8000),
       });
       const data = await res.json().catch(() => ({}));
@@ -1645,7 +1645,7 @@
     } catch (err) {
       toast(`No se pudo detener: ${err && err.message ? err.message : err}`, "error");
     } finally {
-      state.cancelRequestPending = false;
+      state.pendingCancels.delete(channel);
       updateComposerControls();
       fetchState().catch(() => {});
     }
@@ -1655,13 +1655,14 @@
     if (!els.sendBtn) return;
     const uploading = state.pendingAttachments.some((item) => item.status === "uploading");
     const busy = Boolean(state.sending) || uploading;
-    const executionActive = isExecutionActive();
+    const execution = composerExecution();
+    const executionActive = Boolean(execution.cancellable);
     const hasDraft =
       Boolean(els.composerInput && String(els.composerInput.value || "").trim()) ||
       state.pendingAttachments.length > 0;
 
-    if (state.cancellable) {
-      const cancelling = state.cancelling || state.cancelRequestPending;
+    if (executionActive) {
+      const cancelling = execution.cancelling || state.pendingCancels.has(state.activeChannel);
       const stopLabel = cancelling ? "Deteniendo…" : "Detener ejecución";
       els.sendBtn.classList.add("is-stop");
       els.sendBtn.classList.toggle("is-cancelling", cancelling);
@@ -2481,9 +2482,9 @@
     });
 
     handle("execution_state", (payload) => {
-      const wasCancelling = state.cancelling || state.cancelRequestPending;
+      const wasCancelling = composerExecution().cancelling || state.pendingCancels.has(state.activeChannel);
       applyExecutionState(payload);
-      if (wasCancelling && !state.cancellable) toast("Ejecución detenida", "info");
+      if (wasCancelling && !composerExecution().cancellable) toast("Ejecución detenida", "info");
       updateComposerControls();
     });
 

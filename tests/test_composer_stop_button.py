@@ -71,12 +71,12 @@ class ComposerStopButtonContractTests(unittest.TestCase):
 
     def test_app_js_morphs_send_button_and_cancels_execution(self) -> None:
         required_tokens = [
-            "cancelling: false,",
+            "executionChannels: {},",
             "async function cancelActiveExecution()",
             'fetch("/api/cancel"',
-            'body: JSON.stringify({ clear_queue: false }),',
-            "state.cancelRequestPending = true;",
-            "state.cancelRequestPending = false;",
+            'body: JSON.stringify({ channel, clear_queue: false }),',
+            "state.pendingCancels.add(channel);",
+            "state.pendingCancels.delete(channel);",
             "AbortSignal.timeout(8000)",
             '"Deteniendo…"',
             '"Detener ejecución"',
@@ -123,8 +123,8 @@ const fn = (name, next) => {
   return code.slice(start, end);
 };
 const state = {
-  cancellable: false, cancelling: false, executionVersion: -1,
-  cancelRequestPending: false, pendingAttachments: [],
+  activeChannel: "team", executionChannels: {}, executionVersion: -1,
+  pendingCancels: new Set(), pendingAttachments: [],
 };
 const sendBtn = {
   dataset: {}, classList: { add() {}, toggle() {}, remove() {} },
@@ -136,12 +136,15 @@ const updateComposerPlaceholder = () => {};
 const makeControls = new Function(
   "state", "els", "isExecutionActive", "updateComposerPlaceholder",
   fn("applyExecutionState", "applyState") +
+  code.slice(code.indexOf("  function composerExecution("), code.indexOf("  async function cancelActiveExecution(")) +
   fn("updateComposerControls", "renderComposerAttachments") +
   "return {applyExecutionState, updateComposerControls};"
 );
 const controls = makeControls(state, els, isExecutionActive, updateComposerPlaceholder);
 const update = (cancellable, cancelling, execution_version) => {
-  controls.applyExecutionState({cancellable, cancelling, execution_version});
+  const execution_channels = {"agent:reviewer": {cancellable: true, cancelling: false}};
+  if (cancellable) execution_channels.team = {cancellable, cancelling};
+  controls.applyExecutionState({cancellable: true, execution_channels, execution_version});
   controls.updateComposerControls();
 };
 update(true, false, 1);
@@ -149,6 +152,12 @@ assert.equal(sendBtn.dataset.mode, "stop");
 assert.equal(sendBtn.disabled, false);
 update(true, true, 2);
 assert.equal(sendBtn.disabled, true);
+state.activeChannel = "agent:reviewer";
+state.pendingCancels.add("team");
+controls.updateComposerControls();
+assert.equal(sendBtn.dataset.mode, "stop");
+assert.equal(sendBtn.disabled, false);
+state.activeChannel = "team";
 update(false, false, 3);
 assert.equal(sendBtn.dataset.mode, "send");
 assert.equal(sendBtn.disabled, false);

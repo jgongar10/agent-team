@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import http.client
 import json
 import os
+import socket
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +24,97 @@ MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 _GEMINI_NATIVE_API_STYLES = {"gemini", "google", "google-gemini", "generativelanguage"}
 
 
-def apply_file_mutations(workdir: Path, payload: dict[str, Any]) -> list[str]:
+class _RequestCancelled(Exception):
+    pass
+
+
+def _check_cancel(event: threading.Event | None) -> None:
+    if event is not None and event.is_set():
+        raise _RequestCancelled
+
+
+@contextmanager
+def _cancellable_opener(event: threading.Event | None):
+    """Keep urllib's proxy/TLS handling but interrupt an in-flight socket on Stop."""
+    if event is None:
+        yield urllib.request.urlopen
+        return
+
+    _check_cancel(event)
+    finished = threading.Event()
+    lock = threading.Lock()
+    sockets: list[socket.socket] = []
+
+    def connect(*args, **kwargs):
+        _check_cancel(event)
+        sock = socket.create_connection(*args, **kwargs)
+        try:
+            with lock:
+                _check_cancel(event)
+                # Retain a handle even if TLS wraps the socket or urllib hands
+                # it off to a response and closes the original connection.
+                sockets.append(sock.dup())
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    class HTTPConnection(http.client.HTTPConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._create_connection = connect
+
+    class HTTPSConnection(http.client.HTTPSConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._create_connection = connect
+
+    class HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, request):
+            return self.do_open(HTTPConnection, request)
+
+    class HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, request):
+            return self.do_open(HTTPSConnection, request, context=self._context)
+
+    def interrupt():
+        while not finished.is_set():
+            if event.wait(0.05):
+                with lock:
+                    for sock in sockets:
+                        with suppress(OSError):
+                            sock.shutdown(socket.SHUT_RDWR)
+                return
+
+    opener = urllib.request.build_opener(HTTPHandler(), HTTPSHandler())
+    watcher = threading.Thread(target=interrupt, name="agent-team-http-cancel", daemon=True)
+    watcher.start()
+    try:
+        try:
+            yield opener.open
+        finally:
+            # Socket shutdown can manifest as EOF, partial JSON, or an I/O
+            # exception. All are cancellation if Stop was requested.
+            _check_cancel(event)
+    finally:
+        finished.set()
+        with lock:
+            for sock in sockets:
+                sock.close()
+
+
+def _retry_delay(attempt: int, cancel_event: threading.Event | None) -> None:
+    delay = 1.5 * (attempt + 1)
+    if cancel_event is None:
+        time.sleep(delay)
+    else:
+        cancel_event.wait(delay)
+        _check_cancel(cancel_event)
+
+
+def apply_file_mutations(
+    workdir: Path, payload: dict[str, Any], *, cancel_event: threading.Event | None = None
+) -> list[str]:
     """Safely apply JSON-specified file writes/deletes strictly within `workdir`."""
     files = payload.get("files")
     if not isinstance(files, list):
@@ -29,6 +123,7 @@ def apply_file_mutations(workdir: Path, payload: dict[str, Any]) -> list[str]:
     root = workdir.resolve()
     touched: list[str] = []
     for idx, entry in enumerate(files, start=1):
+        _check_cancel(cancel_event)
         if not isinstance(entry, dict):
             raise AdapterError(f"File mutation #{idx} is not an object.")
         rel_path = str(entry.get("path", "")).strip()
@@ -477,7 +572,10 @@ class HTTPAdapter(AgentAdapter):
             return "\n".join(parts).strip(), reasoning, usage
         return str(content).strip(), reasoning, usage
 
-    def _post_with_retries(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
+    def _post_with_retries(
+        self, url: str, headers: dict[str, str], body: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         encoded = json.dumps(body).encode("utf-8")
         last_error: Exception | None = None
 
@@ -490,25 +588,35 @@ class HTTPAdapter(AgentAdapter):
         for attempt in range(3):
             req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, **open_kwargs) as resp:
-                    raw_bytes = resp.read()
-                    return json.loads(raw_bytes.decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")[:500]
-                last_error = AdapterError(f"HTTP {exc.code} from {url}: {err_body}")
-                if exc.code in RETRYABLE_STATUS_CODES and attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise last_error from exc
-            except (urllib.error.URLError, TimeoutError) as exc:
+                with _cancellable_opener(cancel_event) as open_request:
+                    try:
+                        with open_request(req, **open_kwargs) as resp:
+                            raw_bytes = resp.read()
+                    except urllib.error.HTTPError as exc:
+                        with exc:
+                            err_body = exc.read(500).decode("utf-8", errors="replace")
+                        last_error = AdapterError(f"HTTP {exc.code} from {url}: {err_body}")
+                        if exc.code not in RETRYABLE_STATUS_CODES or attempt == 2:
+                            raise last_error from exc
+                    else:
+                        return json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, http.client.HTTPException) as exc:
                 last_error = AdapterError(f"Network error calling {url}: {exc}")
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise last_error from exc
+                if attempt == 2:
+                    raise last_error from exc
+            _retry_delay(attempt, cancel_event)
 
         assert last_error is not None
         raise last_error
+
+    @staticmethod
+    def _open_stream(open_request, req, open_kwargs, url):
+        try:
+            return open_request(req, **open_kwargs)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                err_body = exc.read(500).decode("utf-8", errors="replace")
+            raise AdapterError(f"HTTP {exc.code} from {url}: {err_body}") from exc
 
     def _post_streaming(
         self,
@@ -516,6 +624,7 @@ class HTTPAdapter(AgentAdapter):
         headers: dict[str, str],
         body: dict[str, Any],
         emit: Any,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, str, dict[str, Any]]:
         """Stream SSE chunks from OpenAI-compatible or Anthropic endpoints using stdlib."""
         encoded = json.dumps(body).encode("utf-8")
@@ -531,7 +640,9 @@ class HTTPAdapter(AgentAdapter):
         )
         open_kwargs = {"timeout": sock_timeout} if sock_timeout else {}
         try:
-            with urllib.request.urlopen(req, **open_kwargs) as resp:
+            with _cancellable_opener(cancel_event) as open_request, self._open_stream(
+                open_request, req, open_kwargs, url,
+            ) as resp:
                 ctype = resp.headers.get("Content-Type", "")
                 if "application/json" in ctype:
                     raw = json.loads(resp.read().decode("utf-8"))
@@ -545,6 +656,7 @@ class HTTPAdapter(AgentAdapter):
                     return text, reasoning, usage
 
                 for raw_line in resp:
+                    _check_cancel(cancel_event)
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data:"):
                         continue
@@ -592,17 +704,22 @@ class HTTPAdapter(AgentAdapter):
                                 t_str = str(t_delta)
                                 text_parts.append(t_str)
                                 emit({"type": "text_delta", "delta": t_str})
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise AdapterError(f"HTTP {exc.code} from {url}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise AdapterError(f"Network error calling {url}: {exc}") from exc
 
         return "".join(text_parts).strip(), "".join(reasoning_parts).strip(), usage
 
     def invoke(self, request: AgentRequest) -> AgentResponse:
         started = time.monotonic()
+        cancel_event = request.cancel_event
+
+        def emit(event: dict[str, Any]) -> None:
+            _check_cancel(cancel_event)
+            if request.on_event is not None:
+                request.on_event(event)
+
         try:
+            _check_cancel(cancel_event)
             use_stream = bool(request.on_event is not None and not request.allow_file_edits)
             if self._is_gemini_native():
                 # Native Gemini streaming uses a different SSE dialect; keep the
@@ -610,27 +727,28 @@ class HTTPAdapter(AgentAdapter):
                 use_stream = False
             url, headers, body = self._build_http_request(request, stream=use_stream)
             if use_stream:
-                text, reasoning, usage = self._post_streaming(url, headers, body, request.on_event)
+                text, reasoning, usage = self._post_streaming(url, headers, body, emit, cancel_event)
             else:
-                raw_json = self._post_with_retries(url, headers, body)
+                raw_json = self._post_with_retries(url, headers, body, cancel_event)
                 text, reasoning, usage = self._extract_response_parts(raw_json)
                 if request.on_event is not None:
                     if reasoning:
-                        request.on_event({"type": "reasoning_delta", "delta": reasoning})
+                        emit({"type": "reasoning_delta", "delta": reasoning})
                     if text:
-                        request.on_event({"type": "text_delta", "delta": text})
+                        emit({"type": "text_delta", "delta": text})
                     if usage:
-                        request.on_event({"type": "usage", "usage": usage})
+                        emit({"type": "usage", "usage": usage})
 
             summary = text.splitlines()[0][:200] if text else "Empty HTTP response"
             meta: dict[str, Any] = {"model": self.spec.model, "url": url}
 
             if request.allow_file_edits:
                 payload = extract_json_object(text)
-                touched = apply_file_mutations(request.workdir, payload)
+                touched = apply_file_mutations(request.workdir, payload, cancel_event=cancel_event)
                 summary = str(payload.get("summary", f"Applied {len(touched)} file mutation(s)"))
                 meta["touched_files"] = touched
 
+            _check_cancel(cancel_event)
             elapsed = round(time.monotonic() - started, 3)
             return AgentResponse(
                 ok=True,
@@ -641,6 +759,15 @@ class HTTPAdapter(AgentAdapter):
                 metadata=meta,
                 reasoning=reasoning,
                 usage=usage,
+            )
+        except _RequestCancelled:
+            return AgentResponse(
+                ok=False,
+                output="",
+                stderr="Cancelled by user.",
+                exit_code=-2,
+                duration_seconds=round(time.monotonic() - started, 3),
+                summary="Cancelled by user",
             )
         except (AdapterError, OutputParseError, json.JSONDecodeError) as exc:
             elapsed = round(time.monotonic() - started, 3)

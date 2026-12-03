@@ -10,9 +10,10 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from agent_team import chat_storage, git_ops, team_config_ops
 from agent_team.accounts import AccountStore, default_account_id_for
@@ -320,7 +321,9 @@ class ChatHub:
         self._queue_lock = threading.RLock()
         self._team_dispatch_active = False
         self._active_direct_agents: set[str] = set()
-        self._active_cancel_events: set[threading.Event] = set()
+        self._active_cancel_events: dict[threading.Event, str] = {}
+        self._running_cancel_event: threading.Event | None = None
+        self._running_cancel_id: str | None = None
         self._execution_version = time.monotonic_ns() // 1000
         self._duration_stats: DurationStats | None = None
         self._live_run_meta: dict[str, Any] | None = None
@@ -491,9 +494,16 @@ class ChatHub:
 
     def _execution_state_locked(self) -> dict[str, Any]:
         events = self._active_cancel_events
+        by_channel: dict[str, list[threading.Event]] = {}
+        for event, channel in events.items():
+            by_channel.setdefault(channel, []).append(event)
         return {
             "cancellable": bool(events),
             "cancelling": bool(events) and all(event.is_set() for event in events),
+            "execution_channels": {
+                channel: {"cancellable": True, "cancelling": all(event.is_set() for event in group)}
+                for channel, group in by_channel.items()
+            },
             "execution_version": self._execution_version,
         }
 
@@ -501,18 +511,30 @@ class ChatHub:
         self._execution_version = max(self._execution_version + 1, time.monotonic_ns() // 1000)
         self.bus.emit("execution_state", self._execution_state_locked())
 
-    def _begin_cancellable(self) -> threading.Event:
+    def _begin_cancellable(self, channel: str = "team") -> threading.Event:
         ev = threading.Event()
         with self._lock:
-            self._active_cancel_events.add(ev)
+            self._active_cancel_events[ev] = channel
             self._emit_execution_state_locked()
         return ev
 
     def _end_cancellable(self, ev: threading.Event) -> None:
         with self._lock:
-            if ev in self._active_cancel_events:
-                self._active_cancel_events.remove(ev)
+            if self._active_cancel_events.pop(ev, None) is not None:
                 self._emit_execution_state_locked()
+
+    @contextmanager
+    def _cancellable(
+        self, channel: str, parent: threading.Event | None = None
+    ) -> Iterator[threading.Event]:
+        if parent is not None:
+            yield parent
+            return
+        event = self._begin_cancellable(channel)
+        try:
+            yield event
+        finally:
+            self._end_cancellable(event)
 
     def has_active_work(self) -> bool:
         with self._lock:
@@ -607,44 +629,46 @@ class ChatHub:
         )
 
     def cancel_active(
-        self, run_id: str | None = None, clear_queue: bool = False
+        self, run_id: str | None = None, clear_queue: bool = False, *, channel: str | None = None
     ) -> dict[str, Any]:
-        """Cancel any active orchestrated run, scout, router, or direct chat turn."""
+        """Cancel a specific run, a chat channel, or all work (legacy callers)."""
+        if channel is not None and channel != "team" and not (
+            channel.startswith("agent:") and channel.removeprefix("agent:") in self.agents
+        ):
+            raise ValueError("Canal desconocido.")
         with self._lock:
-            events = list(self._active_cancel_events)
-            target_run = run_id or self.active_run_id
-            for ev in events:
-                ev.set()
-            if events:
-                if self._live_run_meta is not None:
+            running = self._running_cancel_event
+            target_run = run_id or self._running_cancel_id
+            if run_id is not None:
+                events = [running] if running is not None and run_id == self._running_cancel_id else []
+            else:
+                events = [
+                    event for event, owner in self._active_cancel_events.items()
+                    if channel is None or channel == owner
+                ]
+            for event in events:
+                event.set()
+            cancelling_run = running is not None and running in events
+            if cancelling_run and target_run and self._live_run_meta is not None:
+                if self._live_run_meta.get("run_id") == target_run:
                     self._live_run_meta["status"] = "cancelling"
                     self._live_run_meta["phase"] = "cancelling"
+            if events:
                 self._emit_execution_state_locked()
-        cleared = 0
-        if clear_queue:
-            cleared = self.clear_pending_queue()
-        if events:
-            self.bus.emit(
-                "run_status",
-                {
-                    "run_id": target_run,
-                    "status": "cancelling",
-                    "detail": "Deteniendo agentes activos...",
-                },
-            )
+                if cancelling_run and target_run:
+                    self.bus.emit("run_status", {
+                        "run_id": target_run, "status": "cancelling",
+                        "detail": "Deteniendo agentes activos...",
+                    })
+
+        cleared = self.clear_pending_queue(channel) if clear_queue and run_id is None else 0
+        if cancelling_run:
             self._emit_run_progress(force=True)
-            self._append_message(
-                channel="team",
-                sender_id="system",
-                sender_label="Sistema",
-                sender_role="system",
-                content="Cancelación solicitada por el usuario; deteniendo agentes en curso.",
-            )
         result: dict[str, Any] = {
             "ok": True,
             "cancelled": bool(events),
             "count": len(events),
-            "run_id": target_run,
+            "run_id": target_run if cancelling_run or run_id is not None else None,
         }
         if clear_queue:
             result["cleared"] = cleared
@@ -1266,11 +1290,14 @@ class ChatHub:
         prompt: str,
         user_content: str,
         attachments: list[dict[str, Any]] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any] | None:
         attachments = list(attachments or [])
         prompt = self._append_attachment_section(prompt, attachments)
         lock = self._lock_for_agent(agent_id)
         with lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return
             agent = self.agents.get(agent_id)
             if agent is None:
                 return None
@@ -1401,8 +1428,7 @@ class ChatHub:
                 if attachments
                 else []
             )
-            cancel_ev = self._begin_cancellable()
-            try:
+            with self._cancellable(channel, cancel_event) as cancel_ev:
                 req = AgentRequest(
                     role="chat",
                     prompt=prompt,
@@ -1418,8 +1444,6 @@ class ChatHub:
                     attachments=image_attachments,
                 )
                 resp = adapter.invoke(req)
-            finally:
-                self._end_cancellable(cancel_ev)
 
             final_reasoning = resp.reasoning or "".join(stream_reasoning)
             final_tools = resp.tools or stream_tools
@@ -1470,14 +1494,17 @@ class ChatHub:
         agent = self.agents.get(agent_id)
         if agent is None:
             return None
-        prompt = self._build_direct_prompt(agent, content, attachments=attachments)
-        return self._invoke_agent_turn(
-            agent_id,
-            channel=f"agent:{agent_id}",
-            prompt=prompt,
-            user_content=content,
-            attachments=attachments,
-        )
+        channel = f"agent:{agent_id}"
+        with self._cancellable(channel) as cancel_event:
+            prompt = self._build_direct_prompt(agent, content, attachments=attachments)
+            return self._invoke_agent_turn(
+                agent_id,
+                channel=channel,
+                prompt=prompt,
+                user_content=content,
+                attachments=attachments,
+                cancel_event=cancel_event,
+            )
 
     def _dispatch_direct_task(
         self,
@@ -1572,8 +1599,11 @@ class ChatHub:
         paths: list[str],
         answer_directly: bool,
         attachments: list[dict[str, Any]] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Run a cheap read-only Scout worker so the frontier Lead never reads bulky files."""
+        if cancel_event is not None and cancel_event.is_set():
+            return "", {}
         attachments = list(attachments or [])
         worker_spec_name = self.config.roles.get("worker") or next(iter(self.config.agents))
         spec = self.config.agents[worker_spec_name]
@@ -1664,8 +1694,7 @@ class ChatHub:
                         ag.usage = dict(ev["usage"])
                     self.set_agent_status(scout_aid, ag.status, ag.status_detail)
 
-        cancel_ev = self._begin_cancellable()
-        try:
+        with self._cancellable("team", cancel_event) as cancel_ev:
             resp = adapter.invoke(
                 AgentRequest(
                     role="scout",
@@ -1684,8 +1713,6 @@ class ChatHub:
                     ),
                 )
             )
-        finally:
-            self._end_cancellable(cancel_ev)
         final_reasoning = resp.reasoning or "".join(stream_reasoning)
         final_tools = resp.tools or stream_tools
         if cancel_ev.is_set() or resp.exit_code == -2:
@@ -1718,6 +1745,7 @@ class ChatHub:
         attachments: list[dict[str, Any]] | None = None,
         scout_brief: str = "",
         prior_lead_usage: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Let the Lead decide seamlessly between chat, cheap scout offload, or parallel dynamic workers."""
         attachments = list(attachments or [])
@@ -1729,6 +1757,8 @@ class ChatHub:
         combined_lead_usage: dict[str, Any] = dict(prior_lead_usage or {})
 
         with lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return
             agent = self.agents.get(lead_id)
             if agent is None:
                 return
@@ -1791,8 +1821,7 @@ class ChatHub:
                 else []
             )
             prior_session_id = agent.session_id or None
-            cancel_ev = self._begin_cancellable()
-            try:
+            with self._cancellable("team", cancel_event) as cancel_ev:
                 req = AgentRequest(
                     role="team_router",
                     prompt=prompt,
@@ -1818,8 +1847,6 @@ class ChatHub:
                         agent.session_id = ""
                     retry_req = replace(req, session_id=None)
                     resp = adapter.invoke(retry_req)
-            finally:
-                self._end_cancellable(cancel_ev)
 
             if resp.session_id:
                 with self._lock:
@@ -1936,6 +1963,8 @@ class ChatHub:
                 )
 
         # Outside the lead lock: run cheap scout offload, parallel worktree execution, or 1-hop delegation
+        if cancel_ev.is_set():
+            return
         if scout_request is not None:
             answer_directly = scout_request["intent"] == "answer"
             findings, _scout_usage = self._run_scout_worker(
@@ -1943,6 +1972,7 @@ class ChatHub:
                 questions=scout_request["questions"],
                 paths=scout_request["paths"],
                 answer_directly=answer_directly,
+                cancel_event=cancel_event,
                 attachments=attachments,
             )
             if not answer_directly and findings:
@@ -1952,6 +1982,7 @@ class ChatHub:
                     allow_delegation=allow_delegation,
                     attachments=attachments,
                     scout_brief=findings,
+                    cancel_event=cancel_event,
                     prior_lead_usage=combined_lead_usage,
                 )
             return
@@ -1970,6 +2001,7 @@ class ChatHub:
                     preplanned_tasks=plan_to_execute,
                     review_mode_override=review_mode_choice,
                     lead_usage=combined_lead_usage or None,
+                    parent_cancel_event=cancel_event,
                 )
             except Exception as exc:
                 self._append_message(
@@ -2002,6 +2034,7 @@ class ChatHub:
                             channel="team",
                             prompt=sub_prompt,
                             user_content=str(chat_reply_msg["content"]),
+                            cancel_event=cancel_event,
                             attachments=attachments,
                         )
                     )
@@ -2038,81 +2071,86 @@ class ChatHub:
         auto_execute: bool,
     ) -> None:
         """Route one already-appended #equipo message to the right agent(s)."""
-        attachments = list(attachments or [])
-        lead_id, mode, targets = self._prepare_team_routing(content)
+        with self._cancellable("team") as cancel_event:
+            attachments = list(attachments or [])
+            lead_id, mode, targets = self._prepare_team_routing(content)
 
-        if mode == "lead" and targets:
-            lead_target = targets[0]
-            if auto_execute and not self._run_in_progress:
-                self._run_team_router_turn(
-                    lead_target,
+            if mode == "lead" and targets:
+                lead_target = targets[0]
+                if auto_execute and not self._run_in_progress:
+                    self._run_team_router_turn(
+                        lead_target,
+                        content,
+                        allow_delegation=allow_delegation,
+                        cancel_event=cancel_event,
+                        attachments=attachments,
+                    )
+                    return
+
+                prompt = self._build_team_prompt(
+                    self.agents[lead_target],
                     content,
-                    allow_delegation=allow_delegation,
+                    mode="lead",
                     attachments=attachments,
                 )
-                return
-
-            prompt = self._build_team_prompt(
-                self.agents[lead_target],
-                content,
-                mode="lead",
-                attachments=attachments,
-            )
-            reply = self._invoke_agent_turn(
-                lead_target,
-                channel="team",
-                prompt=prompt,
-                user_content=content,
-                attachments=attachments,
-            )
-            if allow_delegation and reply and reply.get("content"):
-                sub_mode, sub_targets = parse_team_mentions(
-                    str(reply["content"]), self.agents, lead_id
-                )
-                delegates = [t for t in sub_targets if t != lead_target]
-                if sub_mode in ("mention", "broadcast") and delegates:
-                    futs = []
-                    for dt in delegates:
-                        sub_prompt = self._build_team_prompt(
-                            self.agents[dt],
-                            f"El líder (@{lead_target}) te delegó en #equipo:\n{reply['content']}",
-                            mode="mention",
-                            attachments=attachments,
-                        )
-                        futs.append(
-                            self._pool.submit(
-                                self._invoke_agent_turn,
-                                dt,
-                                channel="team",
-                                prompt=sub_prompt,
-                                user_content=str(reply["content"]),
-                                attachments=attachments,
-                            )
-                        )
-                    for f in futs:
-                        f.result()
-            return
-
-        futs = []
-        for tid in targets:
-            prompt = self._build_team_prompt(
-                self.agents[tid],
-                content,
-                mode=mode,
-                attachments=attachments,
-            )
-            futs.append(
-                self._pool.submit(
-                    self._invoke_agent_turn,
-                    tid,
+                reply = self._invoke_agent_turn(
+                    lead_target,
                     channel="team",
                     prompt=prompt,
                     user_content=content,
+                    cancel_event=cancel_event,
                     attachments=attachments,
                 )
-            )
-        for f in futs:
-            f.result()
+                if not cancel_event.is_set() and allow_delegation and reply and reply.get("content"):
+                    sub_mode, sub_targets = parse_team_mentions(
+                        str(reply["content"]), self.agents, lead_id
+                    )
+                    delegates = [t for t in sub_targets if t != lead_target]
+                    if sub_mode in ("mention", "broadcast") and delegates:
+                        futs = []
+                        for dt in delegates:
+                            sub_prompt = self._build_team_prompt(
+                                self.agents[dt],
+                                f"El líder (@{lead_target}) te delegó en #equipo:\n{reply['content']}",
+                                mode="mention",
+                                attachments=attachments,
+                            )
+                            futs.append(
+                                self._pool.submit(
+                                    self._invoke_agent_turn,
+                                    dt,
+                                    channel="team",
+                                    prompt=sub_prompt,
+                                    user_content=str(reply["content"]),
+                                    cancel_event=cancel_event,
+                                    attachments=attachments,
+                                )
+                            )
+                        for f in futs:
+                            f.result()
+                return
+
+            futs = []
+            for tid in targets:
+                prompt = self._build_team_prompt(
+                    self.agents[tid],
+                    content,
+                    mode=mode,
+                    attachments=attachments,
+                )
+                futs.append(
+                    self._pool.submit(
+                        self._invoke_agent_turn,
+                        tid,
+                        channel="team",
+                        prompt=prompt,
+                        user_content=content,
+                        cancel_event=cancel_event,
+                        attachments=attachments,
+                    )
+                )
+            for f in futs:
+                f.result()
 
     def _dispatch_team_task(
         self,
@@ -2220,6 +2258,8 @@ class ChatHub:
             with self._lock:
                 self._clear_task_agents()
                 self.active_run_id = str(payload.get("run_id", ""))
+                if self._running_cancel_event is not None:
+                    self._running_cancel_id = self.active_run_id
                 self.active_run = None
                 self._live_run_meta = {
                     "run_id": self.active_run_id,
@@ -2659,6 +2699,7 @@ class ChatHub:
         lead_usage: dict[str, Any] | None = None,
         auto_merge: bool | None = None,
         auto_push: bool | None = None,
+        parent_cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Launch a full orchestrated run wired into the live EventBus and UI."""
         goal = goal.strip()
@@ -2667,7 +2708,12 @@ class ChatHub:
         with self._lock:
             if self._run_in_progress:
                 raise RuntimeError("Ya hay trabajo en curso en worktrees. Espera a que termine.")
+            if parent_cancel_event is not None and parent_cancel_event.is_set():
+                return {"started": False, "cancelled": True}
             self._run_in_progress = True
+            cancel_ev = parent_cancel_event or self._begin_cancellable()
+            self._running_cancel_event = cancel_ev
+            self._running_cancel_id = None
 
         from agent_team.presets import Orchestrator  # local import avoids circular dependency
 
@@ -2675,7 +2721,6 @@ class ChatHub:
         if dry_run or self.dry_run:
             # A dry run must never apply its integration branch to the user's active branch.
             cfg.auto_merge_target = False
-        cancel_ev = self._begin_cancellable()
         orch = Orchestrator(
             repo_root=self.repo_root,
             config=cfg,
@@ -2701,9 +2746,12 @@ class ChatHub:
                 self._save_persisted_chat()
                 return state
             finally:
-                self._end_cancellable(cancel_ev)
                 with self._lock:
+                    self._running_cancel_event = None
+                    self._running_cancel_id = None
                     self._run_in_progress = False
+                    if parent_cancel_event is None:
+                        self._end_cancellable(cancel_ev)
                 self._maybe_drain_team_queue()
 
         if async_exec:
@@ -2728,13 +2776,15 @@ class ChatHub:
             if self._run_in_progress:
                 raise RuntimeError("Ya hay trabajo en curso en worktrees. Espera a que termine.")
             self._run_in_progress = True
+            cancel_ev = self._begin_cancellable()
+            self._running_cancel_event = cancel_ev
+            self._running_cancel_id = target_id
 
         from agent_team.presets import Orchestrator  # local import avoids circular dependency
 
         cfg = build_mock_config(preset=existing.preset) if self.dry_run else self.config
         if self.dry_run:
             cfg.auto_merge_target = False
-        cancel_ev = self._begin_cancellable()
         orch = Orchestrator(
             repo_root=self.repo_root,
             config=cfg,
@@ -2760,9 +2810,11 @@ class ChatHub:
                 self._save_persisted_chat()
                 return state
             finally:
-                self._end_cancellable(cancel_ev)
                 with self._lock:
+                    self._running_cancel_event = None
+                    self._running_cancel_id = None
                     self._run_in_progress = False
+                    self._end_cancellable(cancel_ev)
                 self._maybe_drain_team_queue()
 
         if async_exec:

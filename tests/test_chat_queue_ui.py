@@ -77,7 +77,7 @@ class ChatQueueUiContractTests(unittest.TestCase):
             "×",
             "`/api/queue/${encodeURIComponent(id)}`",
             "`/api/queue?channel=${encodeURIComponent(channel)}`",
-            "function isExecutionActive()",
+            "function composerExecution(channel = state.activeChannel)",
             "executionActive &&",
             "hasDraft &&",
             'els.queueSendBtn.classList.toggle("hidden", !showQueue)',
