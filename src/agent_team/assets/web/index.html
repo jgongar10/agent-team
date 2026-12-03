@@ -17,15 +17,7 @@
       </div>
 
       <div class="topbar-right">
-        <button id="relayPill" class="relay-pill hidden" type="button" title="Estado de opencode-relay (clic para actualizar)">
-          <span id="relayPillDot" class="dot" aria-hidden="true"></span>
-          <span id="relayPillText">Relay</span>
-        </button>
-        <button id="accountsBtn" class="accounts-pill-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="Cuentas y modelos">
-          <span id="accountsBtnDot" class="dot" aria-hidden="true"></span>
-          <span id="accountsBtnText">Cuentas</span>
-          <svg class="pill-caret" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4.5 6.5 8 10 11.5 6.5"/></svg>
-        </button>
+        <div id="usageRingsBar" class="usage-rings-bar" role="group" aria-label="Uso de cuentas en tiempo real"></div>
         <span id="connPill" class="conn-pill" title="Estado de conexión">
           <span class="dot" aria-hidden="true"></span>
           <span id="connText">Conectando</span>
@@ -221,6 +213,8 @@
     </div>
     <div id="openbotPopoverMount"></div>
   </div>
+
+  <div id="usageHoverPopover" class="usage-popover hidden" role="tooltip" aria-hidden="true"></div>
 
   <div id="diffModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="diffModalTitle">
     <div class="modal-card modal-card-wide">

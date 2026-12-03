@@ -1,0 +1,510 @@
+"""Offline contracts for the usage rings / Uso popover frontend helpers."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPERS_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "ui_helpers.js"
+NODE = shutil.which("node")
+
+
+@unittest.skipUnless(NODE, "node is required for behavioral UI helper checks")
+class UsageUiHelperBehaviorTests(unittest.TestCase):
+    def _eval(self, expression: str, data=None):
+        script = (
+            f"const helpers = require({json.dumps(str(HELPERS_PATH))});\n"
+            f"const data = {json.dumps(data)};\n"
+            f"const h = helpers;\n"
+            f"const result = ({expression});\n"
+            "process.stdout.write(JSON.stringify(result));"
+        )
+        proc = subprocess.run(
+            [NODE, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        return json.loads(proc.stdout)
+
+    # --------------------------------------------------------------- levels
+
+    def test_usage_level_thresholds(self) -> None:
+        levels = self._eval(
+            "[null, undefined, NaN, 0, 15, 16, 35, 36, 100, '20', 'nope', ''].map((v) => h.usageLevelFromRemaining(v))"
+        )
+        self.assertEqual(
+            levels,
+            [
+                "muted",
+                "muted",
+                "muted",
+                "critical",
+                "critical",
+                "warn",
+                "warn",
+                "ok",
+                "ok",
+                "warn",
+                "muted",
+                "muted",
+            ],
+        )
+
+    # --------------------------------------------------------------- labels
+
+    def test_format_usage_window_labels(self) -> None:
+        labels = self._eval(
+            "data.map((v) => h.formatUsageWindowLabel(v))",
+            data=[
+                "5 hours",
+                "5h",
+                "5 hrs",
+                "Weekly",
+                "Weekly*",
+                "Weekly (all models)",
+                "7 days",
+                "5 horas",
+                "Semanal",
+                "Mensual",
+                "",
+                None,
+            ],
+        )
+        self.assertEqual(
+            labels,
+            [
+                "5 horas",
+                "5 horas",
+                "5 horas",
+                "Semanal",
+                "Semanal",
+                "Semanal",
+                "Semanal",
+                "5 horas",
+                "Semanal",
+                "Mensual",
+                "",
+                "",
+            ],
+        )
+
+    # ---------------------------------------------------------------- icons
+
+    def test_provider_icons_are_crisp_inline_svgs(self) -> None:
+        gemini, opencode, gauge = self._eval(
+            "['gemini', 'opencode', 'gauge'].map((k) => h.renderProviderIconSvg(k, 14))"
+        )
+
+        self.assertIn('width="14"', gemini)
+        self.assertIn('height="14"', gemini)
+        self.assertIn('viewBox="0 0 24 24"', gemini)
+        self.assertIn('fill="#9b72cb"', gemini)
+        self.assertIn('class="provider-icon-svg provider-icon-gemini"', gemini)
+        self.assertIn("<path ", gemini)
+
+        self.assertIn('width="14"', opencode)
+        self.assertIn('fill="#71717a"', opencode)
+        self.assertIn('stroke="#e4e4e7"', opencode)
+        self.assertIn('fill="#e4e4e7"', opencode)
+        self.assertIn('class="provider-icon-svg provider-icon-opencode"', opencode)
+        self.assertGreaterEqual(opencode.count("<rect "), 3)
+
+        self.assertIn('stroke="currentColor"', gauge)
+        self.assertIn('class="provider-icon-svg provider-icon-gauge"', gauge)
+        self.assertIn("<path ", gauge)
+
+        sized = self._eval("h.renderProviderIconSvg('opencode', 16)")
+        self.assertIn('width="16"', sized)
+        self.assertIn('height="16"', sized)
+
+        fallback = self._eval("h.renderProviderIconSvg('claude', 13)")
+        self.assertIn('width="13"', fallback)
+        self.assertIn("<svg ", fallback)
+
+    # ---------------------------------------------------------------- rings
+
+    def test_single_and_dual_usage_rings(self) -> None:
+        outputs = self._eval(
+            """({
+              single: h.renderUsageRingSvg({
+                provider: 'antigravity', icon: 'gemini',
+                rings: [{id: 'weekly', label: 'Semanal', remaining: 74, level: 'ok'}],
+              }),
+              dual: h.renderUsageRingSvg({
+                provider: 'antigravity', icon: 'gemini',
+                rings: [
+                  {id: 'weekly', label: 'Semanal', remaining: 74, level: 'ok'},
+                  {id: 'five-hour', label: '5 horas', remaining: 18, level: 'warn'},
+                ],
+              }),
+              empty: h.renderUsageRingSvg({provider: 'opencode', icon: 'opencode', rings: []}),
+              zero: h.renderUsageRingSvg({
+                icon: 'gemini',
+                rings: [{id: 'weekly', label: 'Semanal', remaining: 0, level: 'critical'}],
+              }),
+              muted: h.renderUsageRingSvg({
+                icon: 'gemini',
+                rings: [{id: 'status', label: 'Cuota', remaining: null, level: 'muted'}],
+              }),
+            })"""
+        )
+
+        single = outputs["single"]
+        self.assertIn('class="usage-ring-svg"', single)
+        self.assertIn('width="32"', single)
+        self.assertIn('height="32"', single)
+        self.assertIn('viewBox="0 0 36 36"', single)
+        self.assertIn('r="14.5"', single)
+        self.assertIn('stroke-width="2.8"', single)
+        self.assertIn('usage-ring-track', single)
+        self.assertIn('usage-ring-arc level-ok', single)
+        self.assertIn('stroke-linecap="round"', single)
+        self.assertIn('transform="rotate(-90 18 18)"', single)
+        self.assertIn('stroke-dasharray="91.11"', single)
+        self.assertIn('stroke-dashoffset="23.69"', single)
+        self.assertIn('width="14"', single)
+        self.assertNotIn('opacity="0"', single)
+        self.assertEqual(single.count("usage-ring-track"), 1)
+        self.assertEqual(single.count("usage-ring-arc"), 1)
+
+        dual = outputs["dual"]
+        self.assertIn('r="15.5"', dual)
+        self.assertIn('r="11.5"', dual)
+        self.assertEqual(dual.count('stroke-width="2.6"'), 4)
+        self.assertIn('level-ok', dual)
+        self.assertIn('level-warn', dual)
+        self.assertIn('width="12"', dual)
+        self.assertIn('stroke-dashoffset="25.32"', dual)
+        self.assertIn('stroke-dashoffset="59.25"', dual)
+        self.assertEqual(dual.count("usage-ring-track"), 2)
+        self.assertEqual(dual.count("usage-ring-arc"), 2)
+
+        empty = outputs["empty"]
+        self.assertIn('r="14.5"', empty)
+        self.assertIn('width="14"', empty)
+        self.assertIn('provider-icon-opencode', empty)
+        self.assertEqual(empty.count("usage-ring-arc"), 1)
+
+        for key in ("zero", "muted"):
+            with self.subTest(key=key):
+                html = outputs[key]
+                self.assertIn('opacity="0"', html)
+                self.assertIn("usage-ring-track", html)
+
+    def test_ring_dash_offsets_track_remaining_percentage(self) -> None:
+        html = self._eval(
+            "h.renderUsageRingSvg({icon: 'gemini', rings: [{remaining: 100, level: 'ok'}]})"
+        )
+        self.assertIn('stroke-dashoffset="0"', html)
+
+        html = self._eval(
+            "h.renderUsageRingSvg({icon: 'gemini', rings: [{remaining: 50, level: 'ok'}]})"
+        )
+        match = re.search(r'stroke-dashoffset="([0-9.]+)"', html)
+        self.assertIsNotNone(match)
+        self.assertAlmostEqual(float(match.group(1)), (2 * 3.141592653589793 * 14.5) / 2, places=2)
+
+    # ---------------------------------------------------------- rings strip
+
+    def test_usage_rings_html_state_and_escaping(self) -> None:
+        html = self._eval(
+            "h.renderUsageRingsHtml(data)",
+            data=[
+                {
+                    "id": 'antigravity:<default> "x"',
+                    "provider": "antigravity",
+                    "icon": "gemini",
+                    "label": '<Gemini & "Cuenta 1">',
+                    "authenticated": True,
+                    "live": {"active": True},
+                    "rings": [{"id": "weekly", "label": "Semanal", "remaining": 74, "level": "ok"}],
+                },
+                {
+                    "id": "opencode:default",
+                    "provider": "opencode",
+                    "icon": "opencode",
+                    "label": "OpenCode · Cuenta 2",
+                    "authenticated": False,
+                    "live": {"active": False},
+                    "rings": [{"id": "status", "label": "Cuota", "remaining": None, "level": "muted"}],
+                },
+            ],
+        )
+
+        self.assertEqual(html.count("<button "), 2)
+        self.assertIn('class="usage-ring-btn is-active"', html)
+        self.assertIn('class="usage-ring-btn is-muted"', html)
+        self.assertIn('data-account-id="antigravity:&lt;default&gt; &quot;x&quot;"', html)
+        self.assertIn('data-provider="opencode"', html)
+        self.assertIn(
+            'aria-label="Uso de &lt;Gemini &amp; &quot;Cuenta 1&quot;&gt;: Semanal 74 % restante"',
+            html,
+        )
+        self.assertIn("&lt;Gemini &amp; &quot;Cuenta 1&quot;&gt;", html)
+        self.assertNotIn('<Gemini & "Cuenta 1">', html)
+        self.assertEqual(html.count("usage-ring-svg"), 2)
+
+        self.assertEqual(self._eval("h.renderUsageRingsHtml([])"), "")
+        self.assertEqual(self._eval("h.renderUsageRingsHtml(null)"), "")
+
+    # ------------------------------------------------------------ popover
+
+    def test_usage_popover_renders_layout_groups_and_live_footer(self) -> None:
+        account = {
+            "id": "antigravity:default",
+            "provider": "antigravity",
+            "icon": "gemini",
+            "label": "Gemini · Cuenta 1",
+            "authenticated": True,
+            "status_label": "Conectada",
+            "detail": "",
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "windows": [
+                        {
+                            "label": "5 horas",
+                            "raw_window": "5 hours",
+                            "remaining": 100,
+                            "resets_at": "",
+                            "level": "ok",
+                        },
+                        {
+                            "label": "Semanal",
+                            "raw_window": "Weekly",
+                            "remaining": 18,
+                            "resets_at": "5 d 3 h",
+                            "level": "warn",
+                        },
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "windows": [
+                        {
+                            "label": "5 horas",
+                            "raw_window": "5 hours",
+                            "remaining": 74,
+                            "resets_at": "2 h 16 min",
+                            "level": "ok",
+                        },
+                        {
+                            "label": "Semanal",
+                            "raw_window": "7 days",
+                            "remaining": 97,
+                            "resets_at": "1 d 21 h",
+                            "level": "ok",
+                        },
+                    ],
+                },
+            ],
+            "live": {
+                "active": True,
+                "requests": 4,
+                "input_tokens": 10000,
+                "output_tokens": 2400,
+                "thinking_tokens": 0,
+                "relay_session": "",
+                "relay_used": None,
+                "relay_limit": None,
+                "relay_remaining": None,
+            },
+        }
+        html = self._eval("h.renderUsagePopoverHtml(data)", data=account)
+
+        self.assertIn('class="usage-popover-head"', html)
+        self.assertIn("provider-icon-gauge", html)
+        self.assertIn("<span>Uso</span>", html)
+        self.assertIn('class="usage-popover-account"', html)
+        self.assertIn('class="usage-popover-account-title">Gemini · Cuenta 1</span>', html)
+        self.assertIn('width="16"', html)
+
+        self.assertIn('class="usage-popover-group"', html)
+        self.assertIn('class="usage-popover-group-title">Gemini Models</div>', html)
+        self.assertIn('class="usage-popover-group-title">Claude and GPT models</div>', html)
+        self.assertEqual(html.count('class="usage-popover-row"'), 4)
+
+        self.assertIn('class="usage-popover-window">5 horas</span>', html)
+        self.assertIn('class="usage-popover-window">Semanal</span>', html)
+        self.assertIn('class="usage-bar-fill level-warn" style="width: 18%"', html)
+        self.assertIn('class="usage-bar-fill level-ok" style="width: 100%"', html)
+        self.assertIn('class="usage-popover-pct level-warn">18 % restante</span>', html)
+        self.assertIn('class="usage-popover-pct level-ok">100 % restante</span>', html)
+        self.assertIn('class="usage-popover-reset">5 d 3 h</span>', html)
+        self.assertIn('class="usage-popover-reset">2 h 16 min</span>', html)
+
+        self.assertIn('class="usage-popover-live">En vivo: 4 req · 12.4k tok</div>', html)
+        self.assertIn('class="usage-popover-hint">Clic para gestionar cuentas</div>', html)
+        self.assertNotIn("usage-popover-empty", html)
+
+    def test_usage_popover_empty_state_and_null_remaining_status(self) -> None:
+        empty = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "opencode",
+                "icon": "opencode",
+                "label": "OpenCode · Cuenta 2",
+                "status_label": "Sin sesión",
+                "detail": "Conecta una cuenta en OpenCode",
+                "groups": [],
+            },
+        )
+        self.assertIn('class="usage-popover-empty">Conecta una cuenta en OpenCode</div>', empty)
+        self.assertIn("OpenCode · Cuenta 2", empty)
+        self.assertNotIn("usage-popover-live", empty)
+        self.assertNotIn("Clic para gestionar cuentas", empty)
+
+        muted = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "antigravity",
+                "icon": "gemini",
+                "label": "Gemini · Cuenta 3",
+                "status_label": "Sin sesión",
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "windows": [
+                            {"label": "5 horas", "remaining": None, "resets_at": "", "level": "muted"}
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertIn('class="usage-bar-fill level-muted" style="width: 0%"', muted)
+        self.assertIn('class="usage-popover-pct level-muted">Sin sesión</span>', muted)
+        self.assertNotIn("% restante", muted)
+        self.assertIn('class="usage-popover-reset"></span>', muted)
+
+    def test_usage_popover_escapes_untrusted_text_and_attributes(self) -> None:
+        html = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "antigravity",
+                "icon": "gemini",
+                "label": '<img src=x onerror="alert(1)">',
+                "detail": "<script>alert(2)</script>",
+                "status_label": "Conectada",
+                "groups": [
+                    {
+                        "name": "<script>alert(3)</script>",
+                        "windows": [
+                            {
+                                "label": '"><svg onload=alert(4)>',
+                                "remaining": 42,
+                                "resets_at": "5 d <b>",
+                                "level": "ok",
+                            }
+                        ],
+                    }
+                ],
+                "live": {"active": True, "requests": 1, "relay_session": '<img src=x onerror="alert(5)">'},
+            },
+        )
+        self.assertNotIn("<img", html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("<svg onload", html)
+        self.assertIn("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;", html)
+        self.assertIn("&lt;script&gt;alert(3)&lt;/script&gt;", html)
+        self.assertIn("&quot;&gt;&lt;svg onload=alert(4)&gt;", html)
+        self.assertIn("5 d &lt;b&gt;", html)
+        self.assertIn("&lt;img src=x onerror=&quot;alert(5)&quot;&gt;", html)
+
+    def test_usage_popover_can_render_without_optional_fields(self) -> None:
+        html = self._eval("h.renderUsagePopoverHtml(null)")
+        self.assertIn("<span>Uso</span>", html)
+        self.assertIn("usage-popover-account-title", html)
+        self.assertIn("usage-popover-empty", html)
+
+
+class UsageUiHelperStaticTests(unittest.TestCase):
+    def test_helpers_file_declares_and_exports_new_usage_helpers(self) -> None:
+        source = HELPERS_PATH.read_text(encoding="utf-8")
+        for name in (
+            "usageLevelFromRemaining",
+            "formatUsageWindowLabel",
+            "renderProviderIconSvg",
+            "renderUsageRingSvg",
+            "renderUsageRingsHtml",
+            "renderUsagePopoverHtml",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(f"function {name}", source)
+                self.assertIn(f"    {name},", source)
+
+        for token in (
+            "#9b72cb",
+            "#e4e4e7",
+            "#71717a",
+            'stroke="currentColor"',
+            "rotate(-90 18 18)",
+            "usage-ring-arc level-",
+            "usage-ring-track",
+            "usage-popover-head",
+            "usage-popover-account-title",
+            "usage-popover-group-title",
+            "usage-bar-fill level-",
+            "usage-popover-pct level-",
+            "usage-popover-reset",
+            "usage-popover-live",
+            "usage-popover-hint",
+            "Clic para gestionar cuentas",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, source)
+
+    def test_existing_ui_helper_exports_are_preserved(self) -> None:
+        if not NODE:
+            self.skipTest("node is required to inspect module exports")
+        script = (
+            f"const h = require({json.dumps(str(HELPERS_PATH))});"
+            "process.stdout.write(JSON.stringify(Object.keys(h)));"
+        )
+        proc = subprocess.run(
+            [NODE, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        keys = set(json.loads(proc.stdout))
+        for name in (
+            "escapeHtml",
+            "renderMarkdown",
+            "renderDiffLines",
+            "renderAttachmentsHtml",
+            "iconForProvider",
+            "formatFileSize",
+            "usageLevelFromRemaining",
+            "formatUsageWindowLabel",
+            "renderProviderIconSvg",
+            "renderUsageRingSvg",
+            "renderUsageRingsHtml",
+            "renderUsagePopoverHtml",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, keys)
+
+    @unittest.skipUnless(NODE, "node is required for syntax checks")
+    def test_ui_helpers_javascript_syntax(self) -> None:
+        proc = subprocess.run(
+            [NODE, "--check", str(HELPERS_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

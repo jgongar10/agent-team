@@ -42,6 +42,7 @@ from agent_team.model_discovery import ModelOption, discover_models, group_model
 from agent_team.models import utc_now_iso
 from agent_team.opencode_relay import OpenCodeRelayClient
 from agent_team.state import validate_run_id
+from agent_team.usage_monitor import UsageMonitor
 
 RECENT_PROJECTS_LIMIT = 12
 SIBLING_PROJECTS_LIMIT = 50
@@ -316,6 +317,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         account_store: AccountStore | None = None,
         allowed_roots: Iterable[Path | str] | None = None,
         relay_status_fn: Callable[[], dict[str, Any]] | None = None,
+        usage_monitor: UsageMonitor | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.hub = hub
@@ -364,10 +366,108 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._agy_status_cache: tuple[float, dict[str, Any]] | None = None
         self._accounts_cache: tuple[float, dict[str, Any]] | None = None
         self._relay_status_cache: tuple[float, dict[str, Any]] | None = None
+
+        self._sse_lock = threading.Lock()
+        self._sse_clients = 0
+        self.usage_monitor = usage_monitor or UsageMonitor(
+            hub.bus,
+            self.get_accounts_payload,
+            relay_probe=self.get_relay_status_payload,
+            has_clients_fn=self.has_sse_clients,
+        )
+        if getattr(self.usage_monitor, "has_clients_fn", None) is None:
+            self.usage_monitor.has_clients_fn = self.has_sse_clients
+
         super().__init__(server_address, _RequestHandler)
+        try:
+            self.usage_monitor.start()
+        except Exception:
+            # The UI stays usable even if the optional live usage monitor cannot start.
+            pass
+
+    def server_close(self) -> None:
+        """Stop background usage polling before releasing the listening socket."""
+        stop = getattr(self.usage_monitor, "stop", None)
+        try:
+            if callable(stop):
+                stop()
+        finally:
+            super().server_close()
 
     def _is_path_allowed(self, resolved: Path) -> bool:
         return any(_is_within_root(resolved, root) for root in self.allowed_roots)
+
+    def _sse_client_connected(self) -> None:
+        with self._sse_lock:
+            self._sse_clients += 1
+
+    def _sse_client_disconnected(self) -> None:
+        with self._sse_lock:
+            if self._sse_clients > 0:
+                self._sse_clients -= 1
+
+    def has_sse_clients(self) -> bool:
+        """Return True while at least one live `/api/events` stream is attached."""
+        with self._sse_lock:
+            return self._sse_clients > 0
+
+    def _trigger_usage_refresh(self, reason: str) -> None:
+        monitor = self.usage_monitor
+        if monitor is None:
+            return
+        try:
+            monitor.trigger_refresh(reason)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _current_usage_snapshot(monitor: UsageMonitor) -> dict[str, Any]:
+        """Build a snapshot from already-cached data without touching CLI probes."""
+        builder = getattr(monitor, "_build_current_snapshot", None)
+        if callable(builder):
+            try:
+                snapshot = builder()
+                if isinstance(snapshot, dict):
+                    snapshot.setdefault("ts", time.time())
+                    snapshot.setdefault("accounts", [])
+                    return snapshot
+            except Exception:
+                pass
+        return {"ts": time.time(), "accounts": []}
+
+    def get_usage_payload(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return normalized usage, never blocking `/api/state` on slow provider probes."""
+        monitor = self.usage_monitor
+        if monitor is None:
+            return {"ts": time.time(), "accounts": []}
+        if refresh:
+            try:
+                return monitor.get_snapshot(refresh=True)
+            except Exception:
+                return {"ts": time.time(), "accounts": []}
+        if isinstance(monitor, UsageMonitor) and monitor._accounts_cache is None:
+            # The first paint must be instant: return telemetry we already have and let
+            # the slow account/relay probes land through the `usage_update` SSE event.
+            self._trigger_usage_refresh("state_empty")
+            return self._current_usage_snapshot(monitor)
+        try:
+            return monitor.get_snapshot(refresh=False)
+        except Exception:
+            return self._current_usage_snapshot(monitor)
+
+    def _rebind_usage_monitor(self, bus: Any) -> None:
+        """Follow the active hub's event bus when the user switches projects."""
+        monitor = self.usage_monitor
+        if monitor is None or getattr(monitor, "event_bus", None) is bus:
+            return
+        was_running = getattr(monitor, "_listener_thread", None) is not None
+        try:
+            monitor.stop()
+            monitor.event_bus = bus
+            if was_running:
+                monitor.start()
+        except Exception:
+            pass
 
     def get_relay_status_payload(self, *, refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -409,6 +509,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._accounts_cache = None
         self._models_cache.clear()
         res["accounts_view"] = self.get_accounts_payload(refresh=True)
+        self._trigger_usage_refresh("accounts_mutated")
         return res
 
     def handle_delete_account(self, account_id: str) -> dict[str, Any]:
@@ -416,6 +517,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._accounts_cache = None
         self._models_cache.clear()
         res["accounts_view"] = self.get_accounts_payload(refresh=True)
+        self._trigger_usage_refresh("accounts_mutated")
         return res
 
     def handle_account_login(self, account_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -425,6 +527,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._models_cache.clear()
         if not res.get("launched"):
             res["accounts_view"] = self.get_accounts_payload(refresh=True)
+        self._trigger_usage_refresh("accounts_mutated")
         return res
 
     def discover_models_payload(
@@ -497,17 +600,21 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             if k[0] == "cli" and k[1] == "antigravity":
                 self._models_cache.pop(k, None)
         if mode == "oauth":
-            return self._agy_login_fn(switch_account=bool(body.get("switch_account", False)))
+            res = self._agy_login_fn(switch_account=bool(body.get("switch_account", False)))
+            self._trigger_usage_refresh("accounts_mutated")
+            return res
         if mode == "gemini_api_key":
             res = self._agy_api_key_fn(
                 enabled=True,
                 api_key=str(body.get("api_key", "")),
             )
             res["status"] = self.get_agy_status_payload(refresh=True)
+            self._trigger_usage_refresh("accounts_mutated")
             return res
         if mode == "clear_api_key_mode":
             res = self._agy_api_key_fn(enabled=False)
             res["status"] = self.get_agy_status_payload(refresh=True)
+            self._trigger_usage_refresh("accounts_mutated")
             return res
         raise ValueError(f"Modo de inicio de sesión agy no soportado: {mode!r}")
 
@@ -670,11 +777,13 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                     },
                 )
             self._record_recent(repo_root)
-            return {
+            payload = {
                 "ok": True,
                 "project": _describe_project(repo_root),
                 "state": hub.snapshot(),
             }
+        self._rebind_usage_monitor(hub.bus)
+        return payload
 
     def open_github_project(
         self,
@@ -1028,7 +1137,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/state":
-            self._send_json(200, self.server.hub.snapshot())
+            snapshot = self.server.hub.snapshot()
+            snapshot["usage"] = self.server.get_usage_payload(refresh=False)
+            self._send_json(200, snapshot)
             return
 
         if path == "/api/models/config":
@@ -1051,6 +1162,12 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
             self._send_json(200, self.server.get_accounts_payload(refresh=refresh))
+            return
+
+        if path == "/api/usage":
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(200, self.server.get_usage_payload(refresh=refresh))
             return
 
         if path == "/api/agy/status":
@@ -1371,8 +1488,10 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
         bus = self.server.hub.bus
-        sub = bus.subscribe()
+        sub = None
+        self.server._sse_client_connected()
         try:
+            sub = bus.subscribe()
             # Replay missed events if client reconnected with Last-Event-ID
             if since_seq > 0:
                 for ev in bus.history(since_seq=since_seq):
@@ -1404,7 +1523,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            bus.unsubscribe(sub)
+            if sub is not None:
+                bus.unsubscribe(sub)
+            self.server._sse_client_disconnected()
 
 
 def create_web_server(
@@ -1421,6 +1542,7 @@ def create_web_server(
     account_store: AccountStore | None = None,
     allowed_roots: Iterable[Path | str] | None = None,
     relay_status_fn: Callable[[], dict[str, Any]] | None = None,
+    usage_monitor: UsageMonitor | None = None,
 ) -> AgentTeamHTTPServer:
     """Create a bound AgentTeamHTTPServer ready to serve."""
     return AgentTeamHTTPServer(
@@ -1435,6 +1557,7 @@ def create_web_server(
         account_store=account_store,
         allowed_roots=allowed_roots,
         relay_status_fn=relay_status_fn,
+        usage_monitor=usage_monitor,
     )
 
 
