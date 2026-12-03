@@ -6,7 +6,9 @@ import http.server
 import json
 import os
 import queue
+import re
 import socketserver
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -158,6 +160,106 @@ def _is_git_repo(path: Path) -> bool:
         return (path / ".git").exists()
     except OSError:
         return False
+
+
+_GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_GITHUB_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _validate_github_segment(value: str, *, label: str) -> str:
+    if (
+        not value
+        or value in (".", "..")
+        or ".." in value
+        or value.startswith("-")
+        or not _GITHUB_SEGMENT_RE.fullmatch(value)
+    ):
+        raise ValueError(f"Nombre de {label} de GitHub inválido: {value!r}")
+    return value
+
+
+def _parse_github_repo_spec(raw: str) -> tuple[str, str, str]:
+    """Strictly parse a GitHub repo spec into (owner, repo, clone_url).
+
+    Accepts only:
+    - ``owner/repo``
+    - ``https://github.com/owner/repo[.git]``
+    - ``git@github.com:owner/repo[.git]``
+    """
+    if not isinstance(raw, str):
+        raise ValueError("El campo 'repo' debe ser una cadena de texto.")
+    if any(ch in ("\r", "\n", "\t") for ch in raw):
+        raise ValueError("La especificación del repositorio contiene caracteres de espacio no permitidos.")
+    spec = raw.strip()
+    if not spec:
+        raise ValueError("Indica un repositorio de GitHub (ej. owner/repo o URL de GitHub).")
+    if any(ch.isspace() for ch in spec):
+        raise ValueError("La especificación del repositorio no puede contener espacios.")
+    if "?" in spec or "#" in spec:
+        raise ValueError("La URL del repositorio no puede contener parámetros de consulta ni fragmentos.")
+
+    use_ssh = False
+    if spec.startswith("https://"):
+        prefix = "https://github.com/"
+        if not spec.startswith(prefix):
+            raise ValueError("Solo se permiten repositorios alojados en github.com.")
+        parts = spec[len(prefix) :].split("/")
+        if len(parts) != 2:
+            raise ValueError("URL de GitHub inválida. Usa https://github.com/owner/repo[.git].")
+        owner_raw, repo_raw = parts
+    elif spec.startswith("git@"):
+        prefix = "git@github.com:"
+        if not spec.startswith(prefix):
+            raise ValueError("Solo se permiten repositorios SSH alojados en github.com.")
+        parts = spec[len(prefix) :].split("/")
+        if len(parts) != 2:
+            raise ValueError("URL SSH de GitHub inválida. Usa git@github.com:owner/repo[.git].")
+        owner_raw, repo_raw = parts
+        use_ssh = True
+    else:
+        if "://" in spec or ":" in spec or "@" in spec:
+            raise ValueError(
+                "Formato de repositorio no soportado. Usa owner/repo, "
+                "https://github.com/owner/repo[.git] o git@github.com:owner/repo[.git]."
+            )
+        parts = spec.split("/")
+        if len(parts) != 2:
+            raise ValueError("Usa el formato owner/repo o una URL válida de github.com.")
+        owner_raw, repo_raw = parts
+
+    if repo_raw.endswith(".git"):
+        repo_raw = repo_raw[:-4]
+
+    owner = _validate_github_segment(owner_raw, label="propietario")
+    repo = _validate_github_segment(repo_raw, label="repositorio")
+    clone_url = (
+        f"git@github.com:{owner}/{repo}.git"
+        if use_ssh
+        else f"https://github.com/{owner}/{repo}.git"
+    )
+    return owner, repo, clone_url
+
+
+def _validate_github_branch(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("El campo 'branch' debe ser una cadena de texto.")
+    if any(ch in ("\r", "\n", "\t") for ch in raw):
+        raise ValueError("Nombre de rama inválido.")
+    branch = raw.strip()
+    if not branch:
+        return None
+    if (
+        branch.startswith("-")
+        or branch.startswith("/")
+        or branch.endswith("/")
+        or ".." in branch
+        or "//" in branch
+        or not _GITHUB_BRANCH_RE.fullmatch(branch)
+    ):
+        raise ValueError(f"Nombre de rama inválido: {branch!r}")
+    return branch
 
 
 def _has_team_config(path: Path) -> bool:
@@ -573,6 +675,90 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 "project": _describe_project(repo_root),
                 "state": hub.snapshot(),
             }
+
+    def open_github_project(
+        self,
+        repo_spec: Any,
+        *,
+        branch: Any = None,
+        switch: Any = True,
+    ) -> dict[str, Any]:
+        """Clone a GitHub repository (or reuse an existing clone) under repo_root.parent."""
+        owner, repo_name, clone_url = _parse_github_repo_spec(repo_spec)
+        validated_branch = _validate_github_branch(branch)
+        switch_flag = _optional_bool(switch, field="switch")
+        if switch_flag is None:
+            switch_flag = True
+
+        parent_dir = self.hub.repo_root.resolve().parent
+        target_dir = (parent_dir / repo_name).resolve()
+        if target_dir == parent_dir or not _is_within_root(target_dir, parent_dir):
+            raise ValueError(f"Ruta de destino inválida fuera de {parent_dir}")
+        if not self._is_path_allowed(target_dir):
+            raise PermissionError(f"Ruta fuera de las carpetas permitidas: {target_dir}")
+
+        if target_dir.exists() or target_dir.is_symlink():
+            if target_dir.is_dir() and _is_git_repo(target_dir):
+                cloned = False
+            else:
+                raise _HttpStatusError(
+                    409,
+                    f"Ya existe una ruta que no es un repositorio git en: {target_dir}",
+                )
+        else:
+            cmd = [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                *(["-b", validated_branch] if validated_branch else []),
+                "--",
+                clone_url,
+                str(target_dir),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise _HttpStatusError(
+                    500,
+                    f"Tiempo de espera agotado al clonar {owner}/{repo_name}.",
+                ) from exc
+            except OSError as exc:
+                raise _HttpStatusError(
+                    500,
+                    f"No se pudo ejecutar git clone: {exc}",
+                ) from exc
+
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                if not detail:
+                    detail = f"git clone terminó con código {proc.returncode}"
+                raise _HttpStatusError(
+                    500,
+                    f"Error al clonar {owner}/{repo_name}: {detail}",
+                )
+            cloned = True
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "owner": owner,
+            "repo": repo_name,
+            "path": str(target_dir),
+            "cloned": cloned,
+            "switched": False,
+        }
+        if switch_flag:
+            selected = self.select_project(str(target_dir))
+            result["switched"] = True
+            result["project"] = selected["project"]
+            result["state"] = selected["state"]
+        return result
 
     def _load_recent(self) -> list[dict[str, str]]:
         path = self.recent_projects_file
@@ -1052,6 +1238,16 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, result)
                 return
 
+            if path == "/api/projects/github":
+                result = self.server.open_github_project(
+                    body.get("repo"),
+                    branch=body.get("branch"),
+                    switch=body.get("switch", True),
+                )
+                status = 201 if result.get("cloned") else 200
+                self._send_json(status, result)
+                return
+
             if path == "/api/models/config":
                 result = self.server.hub.update_models_config(body)
                 if result.get("save_scope") == "global":
@@ -1091,6 +1287,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 result = self.server.handle_delete_account(account_id)
                 self._send_json(200, result)
                 return
+        except _HttpStatusError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+            return
         except git_ops.MergeConflictError as exc:
             self._send_json(
                 409, {"error": str(exc), "conflicted_files": exc.conflicted_files}
