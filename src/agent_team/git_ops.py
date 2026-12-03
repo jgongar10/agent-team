@@ -87,6 +87,20 @@ def resolve_commit_sha(repo_root: Path, ref: str = "HEAD") -> str:
     return proc.stdout.strip()
 
 
+def current_branch(repo_root: Path) -> str:
+    """Return the active branch name, raising `GitError` when HEAD is detached."""
+    proc = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+    branch = proc.stdout.strip()
+    if proc.returncode != 0 or not branch or branch == "HEAD":
+        detail = (proc.stderr or proc.stdout).strip()
+        suffix = f": {detail}" if detail else ""
+        raise GitError(
+            f"HEAD is detached or has no active branch in '{repo_root}'; "
+            f"unable to determine the current branch{suffix}"
+        )
+    return branch
+
+
 def ensure_local_git_excludes(repo_root: Path, patterns: tuple[str, ...]) -> None:
     """Add runtime patterns to `.git/info/exclude` without touching tracked `.gitignore`."""
     proc = run_git(repo_root, ["rev-parse", "--git-path", "info/exclude"])
@@ -180,13 +194,20 @@ def has_uncommitted_changes(worktree_path: Path) -> bool:
     return bool(proc.stdout.strip())
 
 
-def git_status(repo_root: Path) -> dict[str, Any]:
-    """Return the current branch plus a compact dirty/changed summary."""
+def git_status(repo_root: Path, *, include_untracked: bool = True) -> dict[str, Any]:
+    """Return the current branch plus a compact dirty/changed summary.
+
+    When `include_untracked` is false, untracked files are ignored so runtime
+    artifacts (logs, caches) do not make the tree look dirty.
+    """
     branch_proc = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
     branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
     if branch == "HEAD":  # detached HEAD
         branch = ""
-    status_proc = run_git(repo_root, ["status", "--porcelain"], check=False)
+    args = ["status", "--porcelain"]
+    if not include_untracked:
+        args.append("--untracked-files=no")
+    status_proc = run_git(repo_root, args, check=False)
     changed = [line for line in status_proc.stdout.splitlines() if line.strip()]
     return {
         "branch": branch,
@@ -234,25 +255,28 @@ def merge_branch(
     branch: str,
     *,
     squash: bool = False,
-    message: str = "Merge agent-team run",
+    message: str | None = None,
+    allow_untracked: bool = True,
 ) -> str:
     """Merge `branch` into the current branch, aborting cleanly on conflict.
 
-    The working tree must be clean so an aborted merge never destroys user changes.
-    Raises `WorkingTreeDirtyError` before touching git, and `MergeConflictError`
-    after aborting the merge and restoring a clean tree.
+    Only tracked changes make the tree dirty when `allow_untracked` is true, so
+    runtime artifacts left in the repository do not block the merge. Raises
+    `WorkingTreeDirtyError` before touching git, and `MergeConflictError` after
+    aborting the merge and restoring a clean tree.
     """
-    status = git_status(repo_root)
+    status = git_status(repo_root, include_untracked=not allow_untracked)
     if status["dirty"]:
         raise WorkingTreeDirtyError(status["changed_count"], status["branch"])
     if not branch_exists(repo_root, branch):
         raise FileNotFoundError(f"La rama de integración '{branch}' no existe.")
 
+    commit_message = message or "Merge agent-team run"
     extra = _fallback_identity_env(repo_root)
     if squash:
         args = ["merge", "--squash", branch]
     else:
-        args = ["merge", "--no-ff", "-m", message, branch]
+        args = ["merge", "--no-ff", "-m", commit_message, branch]
 
     proc = run_git(repo_root, args, check=False, extra_env=extra)
     if proc.returncode != 0:
@@ -262,7 +286,7 @@ def merge_branch(
         conflicted = [f.strip() for f in conflict_proc.stdout.splitlines() if f.strip()]
         run_git(repo_root, ["merge", "--abort"], check=False)
         # `git merge --squash` does not create MERGE_HEAD, so `--abort` may not clean it.
-        if git_status(repo_root)["dirty"]:
+        if git_status(repo_root, include_untracked=False)["dirty"]:
             run_git(repo_root, ["reset", "--hard", "HEAD"], check=False)
         raise MergeConflictError(
             f"Conflicto al fusionar '{branch}' en la rama actual: "
@@ -273,7 +297,7 @@ def merge_branch(
     if squash:
         staged = run_git(repo_root, ["diff", "--cached", "--quiet"], check=False)
         if staged.returncode != 0:  # staged changes exist -> create the squash commit
-            run_git(repo_root, ["commit", "-m", message], extra_env=extra)
+            run_git(repo_root, ["commit", "-m", commit_message], extra_env=extra)
     return resolve_commit_sha(repo_root, "HEAD")
 
 
@@ -328,6 +352,38 @@ def reset_worktree_to_ref(worktree_path: Path, ref: str) -> None:
     """Hard-reset a task worktree to a newer integration commit before retrying."""
     run_git(worktree_path, ["reset", "--hard", ref])
     run_git(worktree_path, ["clean", "-fd"])
+
+
+def push_branch(
+    repo_root: Path,
+    branch: str,
+    *,
+    remote: str = "origin",
+    set_upstream: bool = True,
+) -> str:
+    """Push `branch` to `remote` and return `"<remote>/<branch>"` on success."""
+    branch = (branch or "").strip()
+    remote = (remote or "").strip()
+    if not branch:
+        raise GitError("A branch name is required to push.")
+    if not remote:
+        raise GitError("A remote name is required to push.")
+
+    args = ["push"]
+    if set_upstream:
+        args.append("-u")
+    args.extend([remote, branch])
+
+    proc = run_git(repo_root, args, check=False)
+    if proc.returncode != 0:
+        detail = "\n".join(
+            part.strip() for part in (proc.stderr, proc.stdout) if part and part.strip()
+        )
+        raise GitError(
+            f"git push {remote} {branch} failed (exit {proc.returncode}): "
+            f"{detail or 'no output'}"
+        )
+    return f"{remote}/{branch}"
 
 
 def create_github_pr(
