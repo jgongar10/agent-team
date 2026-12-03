@@ -146,6 +146,10 @@ input[type="search"]::-webkit-search-cancel-button {
   min-width: 0;
 }
 
+.topbar-right {
+  margin-right: 12px;
+}
+
 .repo-name {
   max-width: min(360px, 48vw);
   padding: 0 4px;
@@ -234,15 +238,8 @@ input[type="search"]::-webkit-search-cancel-button {
   white-space: nowrap;
 }
 .conn-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--amber); }
-.conn-pill.connected .dot { background: var(--green); }
-.conn-pill.connected #connText {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-}
+/* Connected is the happy path: keep the topbar clean instead of parking a lone green dot at the edge. */
+.conn-pill.connected { display: none; }
 .conn-pill.error .dot { background: var(--red); }
 .conn-pill.error { color: var(--red); }
 
@@ -3038,12 +3035,14 @@ span.composer-att-thumb {
 .usage-popover {
   position: fixed;
   z-index: 1200;
-  min-width: 330px;
-  max-width: 420px;
+  box-sizing: border-box;
+  min-width: 340px;
+  max-width: min(420px, calc(100vw - 32px));
   max-height: calc(100dvh - 72px);
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 14px 16px;
+  padding: 14px 18px;
   border-radius: 12px;
   background: #141417;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -3108,15 +3107,19 @@ span.composer-att-thumb {
 
 .usage-popover-row {
   display: grid;
-  grid-template-columns: 70px minmax(72px, 1fr) auto minmax(56px, auto);
+  grid-template-columns: minmax(68px, auto) minmax(88px, 1fr) auto minmax(58px, auto);
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   padding: 3px 0;
 }
 .usage-popover-window {
+  max-width: 110px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: #8e8e93;
   font-size: 12.5px;
-  white-space: nowrap;
 }
 
 .usage-bar-track {

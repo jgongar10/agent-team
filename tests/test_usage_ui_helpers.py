@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,12 +68,17 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 "5 hours",
                 "5h",
                 "5 hrs",
+                "5 hour",
+                "five hour",
+                "five-hour",
+                "Five Hour Limit Remaining",
                 "Weekly",
                 "Weekly*",
                 "Weekly (all models)",
+                "7 day",
                 "7 days",
-                "5 horas",
                 "Semanal",
+                "5 horas",
                 "Mensual",
                 "",
                 None,
@@ -84,17 +90,46 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 "5 horas",
                 "5 horas",
                 "5 horas",
+                "5 horas",
+                "5 horas",
+                "5 horas",
+                "5 horas",
+                "Semanal",
+                "Semanal",
                 "Semanal",
                 "Semanal",
                 "Semanal",
                 "Semanal",
                 "5 horas",
-                "Semanal",
                 "Mensual",
                 "",
                 "",
             ],
         )
+
+    def test_format_usage_reset_labels(self) -> None:
+        now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+        cases = [
+            ("2026-12-08T15:00:00Z", "5 d 3 h"),
+            ("2026-12-03T14:16:00Z", "2 h 16 min"),
+            ("2026-12-03T12:12:00Z", "12 min"),
+            ("2026-12-03T12:00:30Z", "1 min"),
+            ("2026-12-03T11:59:00Z", ""),
+            ("1970-01-01T00:00:00Z", ""),
+            ("1971-12-31T23:59:59Z", ""),
+            ("5 d 3 h", "5 d 3 h"),
+            ("2 h 16 min", "2 h 16 min"),
+            ("", ""),
+        ]
+        labels = self._eval(
+            "data.cases.map((c) => h.formatUsageResetLabel(c[0], data.nowMs))",
+            data={"nowMs": int(now.timestamp() * 1000), "cases": cases},
+        )
+        self.assertEqual(labels, [expected for _, expected in cases])
+
+        # The epoch guard hides 1970/1971 timestamps even when "now" is epoch-zero.
+        epoch = self._eval("h.formatUsageResetLabel('1971-12-31T23:59:59Z', 0)")
+        self.assertEqual(epoch, "")
 
     # ---------------------------------------------------------------- icons
 
@@ -345,6 +380,42 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('class="usage-popover-hint">Clic para gestionar cuentas</div>', html)
         self.assertNotIn("usage-popover-empty", html)
 
+    def test_usage_popover_formats_iso_reset_timestamps(self) -> None:
+        future = datetime.now(timezone.utc) + timedelta(days=5, hours=3, minutes=10)
+        iso_future = future.strftime("%Y-%m-%dT%H:%M:%SZ")
+        html = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "antigravity",
+                "icon": "gemini",
+                "label": "Gemini · Cuenta 1",
+                "groups": [
+                    {
+                        "name": "Gemini",
+                        "windows": [
+                            {
+                                "label": "Five Hour Limit Remaining",
+                                "remaining": 66,
+                                "resets_at": iso_future,
+                                "level": "ok",
+                            },
+                            {
+                                "label": "Semanal",
+                                "remaining": 16,
+                                "resets_at": "1970-01-01T00:00:00Z",
+                                "level": "warn",
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertNotIn(iso_future, html)
+        self.assertNotIn("1970-01-01", html)
+        self.assertIn('class="usage-popover-window">5 horas</span>', html)
+        self.assertIn('class="usage-popover-reset">5 d 3 h</span>', html)
+        self.assertIn('<span class="usage-popover-reset"></span>', html)
+
     def test_usage_popover_empty_state_and_null_remaining_status(self) -> None:
         empty = self._eval(
             "h.renderUsagePopoverHtml(data)",
@@ -431,6 +502,7 @@ class UsageUiHelperStaticTests(unittest.TestCase):
         for name in (
             "usageLevelFromRemaining",
             "formatUsageWindowLabel",
+            "formatUsageResetLabel",
             "renderProviderIconSvg",
             "renderUsageRingSvg",
             "renderUsageRingsHtml",
@@ -486,6 +558,7 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             "formatFileSize",
             "usageLevelFromRemaining",
             "formatUsageWindowLabel",
+            "formatUsageResetLabel",
             "renderProviderIconSvg",
             "renderUsageRingSvg",
             "renderUsageRingsHtml",
