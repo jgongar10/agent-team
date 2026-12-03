@@ -1109,9 +1109,11 @@ class WebUIAttachmentContractTests(unittest.TestCase):
         html = _load_web_asset("index.html")
         html_ids = set(re.findall(r'\bid="([^"]+)"', html))
         required_ids = {
-            "photoBtn",
-            "photoInput",
-            "attachBtn",
+            "composerAddBtn",
+            "composerAddMenu",
+            "menuAttachLocalBtn",
+            "menuAddGithubRepoBtn",
+            "githubRepoModal",
             "attachmentInput",
             "composerAttachments",
             "dropOverlay",
@@ -1125,7 +1127,9 @@ class WebUIAttachmentContractTests(unittest.TestCase):
             "lightboxClose",
         }
         self.assertEqual(sorted(required_ids - html_ids), [])
-        self.assertIn('accept="image/png,image/jpeg,image/webp,image/gif"', html)
+        for removed_id in ("delegationToggle", "photoBtn", "photoInput", "attachBtn"):
+            with self.subTest(removed_id=removed_id):
+                self.assertNotIn(removed_id, html_ids)
         self.assertRegex(html, r'<input[^>]*id="attachmentInput"[^>]*multiple')
         self.assertIn('id="voiceBtn"', html)
         self.assertIn('aria-pressed="false"', html)
