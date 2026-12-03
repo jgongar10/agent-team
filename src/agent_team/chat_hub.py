@@ -530,15 +530,39 @@ class ChatHub:
         """Return queued chat tasks in FIFO order, optionally scoped to a channel."""
         return self._task_queue.snapshot(channel)
 
+    def _mark_queue_message(self, item: Any, status: str) -> None:
+        """Keep the original chat row as the history of the queued request."""
+        if not item.message_id:
+            return
+        with self._lock:
+            if item.channel == "team":
+                messages = self.team_messages
+            else:
+                agent = self.agents.get(item.agent_id or item.channel.removeprefix("agent:"))
+                messages = agent.direct_messages if agent else []
+            message = next((msg for msg in reversed(messages) if msg["id"] == item.message_id), None)
+            if message is None:
+                return
+            message["meta"] = {**message.get("meta", {}), "queue_status": status}
+            payload = {"channel": item.channel, "message_id": item.message_id, "status": status}
+        self.bus.emit("queue_message_status", payload)
+        self._save_persisted_chat()
+
     def remove_queued_task(self, item_id: str) -> bool:
         """Remove one queued task by id, returning whether it existed."""
-        removed = self._task_queue.remove(str(item_id or "").strip())
+        with self._queue_lock:
+            removed = self._task_queue.remove(str(item_id or "").strip())
+            if removed is not None:
+                self._mark_queue_message(removed, "cancelled")
         self._emit_queue_update()
         return removed is not None
 
     def clear_pending_queue(self, channel: str | None = None) -> int:
         """Drop every queued task (or just one channel) and return how many were removed."""
-        removed = self._task_queue.clear(channel)
+        with self._queue_lock:
+            removed = self._task_queue.clear(channel)
+            for item in removed:
+                self._mark_queue_message(item, "cancelled")
         self._emit_queue_update()
         return len(removed)
 
@@ -551,6 +575,7 @@ class ChatHub:
             if item is None:
                 return
             self._team_dispatch_active = True
+            self._mark_queue_message(item, "running")
         self._emit_queue_update()
         self._pool.submit(
             self._dispatch_team_task,
@@ -558,6 +583,7 @@ class ChatHub:
             item.attachments,
             item.allow_delegation,
             item.auto_execute,
+            queue_item=item,
         )
 
     def _maybe_drain_direct_queue(self, agent_id: str) -> None:
@@ -570,12 +596,14 @@ class ChatHub:
             if item is None:
                 return
             self._active_direct_agents.add(agent_id)
+            self._mark_queue_message(item, "running")
         self._emit_queue_update()
         self._pool.submit(
             self._dispatch_direct_task,
             agent_id,
             item.content,
             item.attachments,
+            queue_item=item,
         )
 
     def cancel_active(
@@ -753,6 +781,13 @@ class ChatHub:
                 ag.usage = dict(saved.get("usage", {}))
                 ag.context_brief = str(saved.get("context_brief", ""))
                 ag.scope_files = list(saved.get("scope_files", []))
+
+        # The in-memory queue is not restored when the server restarts.
+        for msg in self.team_messages + [msg for ag in self.agents.values() for msg in ag.direct_messages]:
+            meta = msg.get("meta") or {}
+            status = meta.get("queue_status")
+            if status in {"queued", "running"} or (not status and meta.get("queued")):
+                msg["meta"] = {**meta, "queue_status": "interrupted"}
 
         saved_run_id = str(data.get("active_run_id", "")).strip()
         if saved_run_id:
@@ -1401,7 +1436,10 @@ class ChatHub:
                     )
                     agent.reasoning_log = agent.reasoning_log[-80:]
 
-            if resp.ok:
+            if cancel_ev.is_set() or resp.exit_code == -2:
+                reply_text = "Respuesta detenida."
+                self.set_agent_status(agent_id, "cancelled", "Detenido")
+            elif resp.ok:
                 reply_text = resp.output.strip() or "(Sin respuesta de texto)"
                 if spec.adapter == "http":
                     with self._lock:
@@ -1446,11 +1484,15 @@ class ChatHub:
         agent_id: str,
         content: str,
         attachments: list[dict[str, Any]] | None = None,
+        *,
+        queue_item: Any | None = None,
     ) -> None:
         """Run one direct turn, then drain that agent's FIFO queue when idle."""
         try:
             self._perform_direct_turn(agent_id, content, attachments)
         finally:
+            if queue_item is not None:
+                self._mark_queue_message(queue_item, "sent")
             with self._queue_lock:
                 self._active_direct_agents.discard(agent_id)
             self._maybe_drain_direct_queue(agent_id)
@@ -1502,7 +1544,7 @@ class ChatHub:
                     agent_id=agent_id,
                 )
                 user_msg = _append_user_message(
-                    {"queued": True, "queue_id": queued.id}
+                    {"queued": True, "queue_id": queued.id, "queue_status": "queued"}
                 )
                 queued.message_id = user_msg["id"]
             else:
@@ -1646,6 +1688,9 @@ class ChatHub:
             self._end_cancellable(cancel_ev)
         final_reasoning = resp.reasoning or "".join(stream_reasoning)
         final_tools = resp.tools or stream_tools
+        if cancel_ev.is_set() or resp.exit_code == -2:
+            self.set_agent_status(scout_aid, "cancelled", "Detenido")
+            return "", dict(resp.usage or {})
         if resp.ok:
             summary = resp.output.strip() or "(Scout sin hallazgos)"
             self.set_agent_status(scout_aid, "completed", "Exploración completada")
@@ -1795,6 +1840,13 @@ class ChatHub:
                     )
                     agent.reasoning_log = agent.reasoning_log[-80:]
 
+            if cancel_ev.is_set() or resp.exit_code == -2:
+                self.set_agent_status(lead_id, "cancelled", "Detenido")
+                self._append_message(
+                    channel="team", sender_id=lead_id, sender_label=agent.label,
+                    sender_role=agent.role, content="Respuesta detenida.",
+                )
+                return
             if not resp.ok:
                 self.set_agent_status(lead_id, "failed", resp.summary or "Error")
                 self._append_message(
@@ -2068,6 +2120,8 @@ class ChatHub:
         attachments: list[dict[str, Any]] | None,
         allow_delegation: bool,
         auto_execute: bool,
+        *,
+        queue_item: Any | None = None,
     ) -> None:
         """Run one team dispatch and hand the queue to the next task when done."""
         try:
@@ -2078,6 +2132,8 @@ class ChatHub:
                 auto_execute=auto_execute,
             )
         finally:
+            if queue_item is not None:
+                self._mark_queue_message(queue_item, "sent")
             with self._queue_lock:
                 self._team_dispatch_active = False
             self._maybe_drain_team_queue()
@@ -2134,7 +2190,7 @@ class ChatHub:
                     auto_execute=auto_execute,
                 )
                 user_msg = _append_user_message(
-                    {"queued": True, "queue_id": queued.id}
+                    {"queued": True, "queue_id": queued.id, "queue_status": "queued"}
                 )
                 queued.message_id = user_msg["id"]
             else:
@@ -2557,8 +2613,10 @@ class ChatHub:
 
         if event_type == "run_finished":
             self.active_run_id = str(payload.get("run_id", self.active_run_id))
+            finished_run = None
             try:
-                self.active_run = self.store.load_state(self.active_run_id)
+                finished_run = self.store.load_state(self.active_run_id)
+                self.active_run = finished_run
             except FileNotFoundError:
                 pass
             status_val = str(payload.get("status", ""))
@@ -2584,6 +2642,7 @@ class ChatHub:
                 sender_label="Sistema",
                 sender_role="system",
                 content=note,
+                meta={"run_summary": self._finished_run_card(finished_run)} if finished_run else None,
             )
             self.bus.emit("run_status", payload)
             self._emit_run_progress(force=True)
@@ -2846,6 +2905,36 @@ class ChatHub:
             count += 1
         return count
 
+    def _finished_run_card(self, state: RunState) -> dict[str, Any]:
+        branch = state.integration_branch
+        files = []
+        has_diff = bool(branch and git_ops.branch_exists(self.repo_root, branch))
+        if has_diff:
+            result = git_ops.run_git(
+                self.repo_root, ["diff", "--name-only", "-z", f"{state.base_sha}..{branch}"], check=False
+            )
+            if result.returncode == 0:
+                files = [path for path in result.stdout.split("\x00") if path]
+            else:
+                has_diff = False
+        return {
+            "run_id": state.run_id,
+            "goal": state.goal,
+            "status": state.status,
+            "integration_branch": branch,
+            "has_diff": has_diff,
+            "files": files[:6],
+            "file_count": len(files),
+            "tasks_done": sum(task.status == "completed" for task in state.tasks.values()),
+            "tasks_total": len(state.tasks),
+            "verification": state.integration_verification,
+            "checks_configured": bool(
+                self.config.verify_cmds or any(task.spec.verify_cmds for task in state.tasks.values())
+            ),
+            "merged_to_branch": state.merged_to_branch,
+            "error": state.error.splitlines()[0][:240] if state.error else "",
+        }
+
     def _run_summary(self, state: RunState, branches: set[str]) -> dict[str, Any]:
         return {
             "run_id": state.run_id,
@@ -2857,6 +2946,7 @@ class ChatHub:
             "integration_branch": state.integration_branch,
             "integration_exists": state.integration_branch in branches,
             "worktrees_count": self._run_worktrees_count(state),
+            "merged_to_branch": state.merged_to_branch,
             "pr_url": state.pr_url,
             "tasks_done": sum(1 for t in state.tasks.values() if t.status == "completed"),
             "tasks_total": len(state.tasks),
@@ -2890,6 +2980,12 @@ class ChatHub:
                 allow_untracked=False,
             )
             status = git_ops.git_status(self.repo_root)
+            state.merged_to_branch = status["branch"]
+            state.merge_commit_sha = commit
+            self.store.save_state(state)
+            with self._lock:
+                if self.active_run_id == state.run_id:
+                    self.active_run = state
             self.bus.emit(
                 "run_status",
                 {"run_id": state.run_id, "status": state.status, "action": "merged"},

@@ -74,7 +74,7 @@ class ComposerStopButtonContractTests(unittest.TestCase):
             "cancelling: false,",
             "async function cancelActiveExecution()",
             'fetch("/api/cancel"',
-            'body: "{}",',
+            'body: JSON.stringify({ clear_queue: false }),',
             "state.cancelRequestPending = true;",
             "state.cancelRequestPending = false;",
             "AbortSignal.timeout(8000)",

@@ -1112,7 +1112,7 @@ class WebUIAttachmentContractTests(unittest.TestCase):
             "composerAddBtn",
             "composerAddMenu",
             "menuAttachLocalBtn",
-            "menuAddGithubRepoBtn",
+            "openProjectFromGithubBtn",
             "githubRepoModal",
             "attachmentInput",
             "composerAttachments",

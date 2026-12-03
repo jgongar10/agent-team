@@ -309,6 +309,7 @@ class RunState:
     judge_rationale: str = ""
     review_mode: str = ""
     final_review: dict[str, Any] | None = None
+    integration_verification: dict[str, Any] | None = None
     token_usage: dict[str, dict[str, int]] = field(default_factory=dict)
     pr_url: str = ""
     merged_to_branch: str | None = None
@@ -351,6 +352,7 @@ class RunState:
             "judge_rationale": self.judge_rationale,
             "review_mode": self.review_mode,
             "final_review": self.final_review,
+            "integration_verification": self.integration_verification,
             "token_usage": self.token_usage,
             "pr_url": self.pr_url,
             "merged_to_branch": self.merged_to_branch,
@@ -383,6 +385,7 @@ class RunState:
             judge_rationale=str(data.get("judge_rationale", "")),
             review_mode=str(data.get("review_mode", "")),
             final_review=data.get("final_review"),
+            integration_verification=data.get("integration_verification"),
             token_usage=dict(data.get("token_usage", {})),
             pr_url=str(data.get("pr_url", "")),
             merged_to_branch=data.get("merged_to_branch"),

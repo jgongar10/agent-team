@@ -408,6 +408,27 @@ class ChatQueueIntegrationTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_stop_preserves_pending_messages_and_clear_marks_the_original_row(self) -> None:
+        self.hub._team_dispatch_active = True
+        event = self.hub._begin_cancellable()
+        try:
+            queued = self.hub.send_team_message("Mensaje que espera", async_exec=True)
+            self.assertEqual(queued["meta"]["queue_status"], "queued")
+            result = self.hub.cancel_active(clear_queue=False)
+            self.assertTrue(result["cancelled"])
+            self.assertTrue(event.is_set())
+            self.assertEqual(self._queued_team_contents(), ["Mensaje que espera"])
+            self.assertEqual(self.hub.clear_pending_queue("team"), 1)
+            self.assertEqual(self._queued_team_contents(), [])
+            row = next(msg for msg in self.hub.team_messages if msg["id"] == queued["id"])
+            self.assertEqual(row["meta"]["queue_status"], "cancelled")
+            restarted = _make_hub(self.repo)
+            restored = next(msg for msg in restarted.team_messages if msg["id"] == queued["id"])
+            self.assertEqual(restored["meta"]["queue_status"], "cancelled")
+        finally:
+            self.hub._team_dispatch_active = False
+            self.hub._end_cancellable(event)
+
     def test_cancel_endpoint_clears_active_and_queued_work_by_default(self) -> None:
         cancel_event = self.hub._begin_cancellable()
         self.hub._run_in_progress = True

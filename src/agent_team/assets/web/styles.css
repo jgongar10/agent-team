@@ -2099,7 +2099,7 @@ input[type="search"]::-webkit-search-cancel-button {
   max-width: min(360px, calc(100vw - 32px));
 }
 .toast {
-  pointer-events: auto;
+  pointer-events: none;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -3360,3 +3360,45 @@ span.composer-att-thumb {
   }
 }
 
+
+/* Only actionable controls in toasts can receive clicks. */
+.toast .toast-action { pointer-events: auto; }
+.project-switcher { cursor: pointer; max-width: min(45vw, 320px); }
+.project-switcher:hover { text-decoration: underline; }
+.project-picker {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 0;
+  width: min(510px, calc(100vw - 28px));
+  max-height: min(86vh, 640px);
+}
+.project-picker::backdrop { background: rgb(0 0 0 / 55%); }
+.project-picker-body { padding: 14px; display: grid; gap: 12px; }
+.project-picker-list, .project-picker-form { display: grid; gap: 8px; }
+.project-picker-list p { margin: 0; color: var(--text-secondary); }
+.project-picker-row { text-align: left; overflow-wrap: anywhere; min-height: 36px; }
+.msg-queue-badge {
+  display: block; width: fit-content; margin-top: 5px;
+  font-size: 11px; color: var(--text-secondary);
+}
+.msg-queue-badge[data-queue-status="cancelled"] { color: var(--amber); }
+@media (max-width: 760px) {
+  #toggleSidebarBtn, #composerAddBtn, #voiceBtn, #sendBtn, #agentDiffBtn {
+    min-width: 44px; min-height: 44px;
+  }
+}
+
+.queue-tray-list[hidden] { display: none; }
+.run-summary-card {
+  width: min(100%, 560px); align-self: center; display: grid; gap: 7px;
+  padding: 14px; border: 1px solid var(--border); border-radius: 12px;
+  text-align: left; background: var(--bg-elevated);
+}
+.run-summary-card strong { color: var(--text-primary); }
+.run-summary-card .run-summary-goal, .run-summary-card li { overflow-wrap: anywhere; }
+.run-summary-card .run-summary-meta { display: grid; gap: 4px; color: var(--text-secondary); }
+.run-summary-card ul { margin: 0; padding-inline-start: 18px; }
+.run-summary-card button { justify-self: start; min-height: 36px; }
+.run-summary-error { margin: 0; color: var(--amber); }

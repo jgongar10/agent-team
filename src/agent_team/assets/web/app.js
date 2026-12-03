@@ -68,6 +68,8 @@
     autoReloadNoticeEl: null,
     pendingAttachments: [], // { localId, status, fileName, size, kind, previewUrl, meta, error }
     pendingQueue: [], // queued chat tasks from /api/state + queue_update SSE
+    queueExpanded: false,
+    queueMessageStatuses: new Map(),
     sending: false,
     cancelling: false,
     cancelRequestPending: false,
@@ -84,6 +86,14 @@
     drawerBackdrop: document.getElementById("drawerBackdrop"),
     toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
     repoName: document.getElementById("repoName"),
+    projectPicker: document.getElementById("projectPicker"),
+    projectPickerList: document.getElementById("projectPickerList"),
+    projectPickerError: document.getElementById("projectPickerError"),
+    closeProjectPicker: document.getElementById("closeProjectPicker"),
+    openLocalProjectForm: document.getElementById("openLocalProjectForm"),
+    openLocalProjectBtn: document.getElementById("openLocalProjectBtn"),
+    localProjectPath: document.getElementById("localProjectPath"),
+    openProjectFromGithubBtn: document.getElementById("openProjectFromGithubBtn"),
     usageRingsBar: document.getElementById("usageRingsBar"),
     usageHoverPopover: document.getElementById("usageHoverPopover"),
     teamChannelBtn: document.getElementById("teamChannelBtn"),
@@ -133,7 +143,6 @@
     composerAddBtn: document.getElementById("composerAddBtn"),
     composerAddMenu: document.getElementById("composerAddMenu"),
     menuAttachLocalBtn: document.getElementById("menuAttachLocalBtn"),
-    menuAddGithubRepoBtn: document.getElementById("menuAddGithubRepoBtn"),
     attachmentInput: document.getElementById("attachmentInput"),
     voiceBtn: document.getElementById("voiceBtn"),
     voiceStatus: document.getElementById("voiceStatus"),
@@ -279,32 +288,44 @@
   }
 
   // ---------------------------------------------------------------- Drawer
+  function syncSidebarAvailability() {
+    if (!els.sidebar || !els.toggleSidebarBtn) return;
+    const expanded = window.innerWidth <= 760
+      ? els.sidebar.classList.contains("drawer-open")
+      : !els.workbench.classList.contains("sidebar-collapsed");
+    if (!expanded && els.sidebar.contains(document.activeElement)) els.toggleSidebarBtn.focus();
+    els.sidebar.inert = !expanded;
+    els.toggleSidebarBtn.setAttribute("aria-expanded", String(expanded));
+  }
+
   function closeDrawers() {
     if (els.sidebar) els.sidebar.classList.remove("drawer-open");
     if (els.drawerBackdrop) {
       els.drawerBackdrop.classList.add("hidden");
       els.drawerBackdrop.setAttribute("aria-hidden", "true");
     }
+    syncSidebarAvailability();
   }
 
   function toggleSidebarPane() {
-    if (!els.workbench) return;
+    if (!els.workbench || !els.sidebar) return;
     closeModelPopover();
     if (window.innerWidth > 760) {
-      const collapsed = els.workbench.classList.toggle("sidebar-collapsed");
-      if (els.toggleSidebarBtn) els.toggleSidebarBtn.setAttribute("aria-pressed", collapsed ? "true" : "false");
+      els.workbench.classList.toggle("sidebar-collapsed");
       closeDrawers();
       return;
     }
-    const willOpen = Boolean(els.sidebar && !els.sidebar.classList.contains("drawer-open"));
-    closeDrawers();
-    if (willOpen && els.sidebar) {
-      els.sidebar.classList.add("drawer-open");
-      if (els.drawerBackdrop) {
-        els.drawerBackdrop.classList.remove("hidden");
-        els.drawerBackdrop.setAttribute("aria-hidden", "false");
-      }
+    if (els.sidebar.classList.contains("drawer-open")) {
+      closeDrawers();
+      return;
     }
+    els.sidebar.classList.add("drawer-open");
+    if (els.drawerBackdrop) {
+      els.drawerBackdrop.classList.remove("hidden");
+      els.drawerBackdrop.setAttribute("aria-hidden", "false");
+    }
+    syncSidebarAvailability();
+    els.teamChannelBtn?.focus({ preventScroll: true });
   }
 
   // ---------------------------------------------------------------- Sidebar
@@ -507,8 +528,50 @@
     return { short, detail: parts.join(" · ") };
   }
 
+  function renderRunSummaryCard(summary) {
+    const run = state.runs.find((r) => r.run_id === summary.run_id);
+    const status = { completed: "Ejecución completada", cancelled: "Ejecución cancelada",
+      failed: "Ejecución fallida", interrupted: "Ejecución interrumpida" }[summary.status] || "Resultado de ejecución";
+    const merged = run?.merged_to_branch || summary.merged_to_branch;
+    const delivery = merged ? "Aplicado a " + merged
+      : summary.has_diff ? "No aplicado · Rama de integración" : "Sin cambios aplicados";
+    const verification = summary.verification;
+    const checks = Array.isArray(verification?.checks) ? verification.checks : [];
+    const passes = checks.filter((check) => check.passed).length;
+    const checkLine = checks.length
+      ? passes + "/" + checks.length + " comprobaciones ejecutadas superadas"
+      : summary.checks_configured ? "Sin resultado de pruebas integradas" : "Sin pruebas configuradas";
+    const count = Number(summary.file_count || 0);
+    const fileNames = Array.isArray(summary.files) ? summary.files : [];
+    return `<article class="msg-row system run-summary-card" aria-label="Resumen de ejecución">
+      <strong>${esc(status)}</strong>
+      <span class="run-summary-goal">${esc(summary.goal || "")}</span>
+      <div class="run-summary-meta">
+        <span>${esc(delivery)}</span>
+        <span>${Number(summary.tasks_done || 0)}/${Number(summary.tasks_total || 0)} tareas · ${count} archivo(s)</span>
+        <span>${esc(checkLine)}</span>
+      </div>
+      ${summary.error ? `<p class="run-summary-error">${esc(summary.error)}</p>` : ""}
+      ${fileNames.length ? `<ul>${fileNames.map((file) => `<li><code>${esc(file)}</code></li>`).join("")}
+        ${count > fileNames.length ? `<li>y ${count - fileNames.length} más</li>` : ""}</ul>` : ""}
+      ${checks.length ? `<details><summary>Pruebas ejecutadas</summary><ul>
+        ${checks.map((check) => `<li>${check.passed ? "✓" : check.timed_out ? "Timeout" : "Falló"}
+          <code>${esc(check.command)}</code></li>`).join("")}</ul></details>` : ""}
+      ${summary.has_diff && run?.integration_exists !== false
+        ? `<button class="btn-ghost btn-compact" type="button" data-open-run-diff="${esc(summary.run_id)}">Ver diff completo</button>` : ""}
+    </article>`;
+  }
+
   function renderMessageRow(msg) {
+    if (msg.meta?.run_summary) return renderRunSummaryCard(msg.meta.run_summary);
     const roleCls = msg.sender_role === "user" ? "user" : msg.sender_role === "system" ? "system" : "agent";
+    const queueStatus = state.queueMessageStatuses.get(msg.id) ?? msg.meta?.queue_status ?? (msg.meta?.queued
+      ? (state.pendingQueue.some((item) => item.id === msg.meta.queue_id) ? "queued" : "")
+      : "");
+    const queueLabel = { queued: "En cola", running: "En curso", cancelled: "Cancelado", sent: "Enviado", interrupted: "Interrumpido" }[queueStatus];
+    const queueBadge = queueLabel
+      ? '<span class="msg-queue-badge" data-queue-status="' + queueStatus + '">' + queueLabel + '</span>'
+      : "";
     const tok = formatUsageSummary(msg.usage);
     const contentHtml = String(msg.content || "").trim() ? renderMarkdown(msg.content) : "";
     const attachmentsHtml = renderAttachmentsHtml(msg.attachments);
@@ -548,7 +611,7 @@
                 ${tok.short ? `<span class="msg-tokens" title="${esc(tok.detail)}">${esc(tok.short)}</span>` : ""}
               </div>`
         }
-        <div class="msg-body">${contentHtml}${attachmentsHtml}</div>
+        <div class="msg-body">${contentHtml}${attachmentsHtml}${queueBadge}</div>
         ${extra}
       </article>
     `;
@@ -983,6 +1046,7 @@
       if (!key.startsWith(`${state.activeChannel}::`)) return;
       const aid = key.split("::")[1];
       const ag = state.agents[aid];
+      if (ag && !isActiveStatus(ag.status)) return;
       parts.push(`
         <article class="msg-row agent">
           <div class="msg-meta">
@@ -1060,6 +1124,7 @@
     closeModelPopover();
     closeComposerAddMenu();
     state.activeChannel = channel;
+    state.queueExpanded = false;
     state.forceScroll = true;
     state.unreadByChannel[channel] = 0;
     if (window.innerWidth <= 760) closeDrawers();
@@ -1294,7 +1359,13 @@
   function applyState(data) {
     const nowMs = Date.now();
     state.repoName = data.repo_name || "";
-    state.repoRoot = data.repo_root || "";
+    const nextRoot = data.repo_root || "";
+    if (state.repoRoot && nextRoot !== state.repoRoot) {
+      state.executionVersion = -1;
+      state.queueMessageStatuses.clear();
+      state.queueExpanded = false;
+    }
+    state.repoRoot = nextRoot;
     state.gitStatus = data.git_status || { branch: "", dirty: false, changed_count: 0 };
     state.runInProgress = Boolean(data.run_in_progress);
     applyExecutionState(data);
@@ -1487,6 +1558,7 @@
       ? allItems.filter((item) => item && item.channel === channel)
       : [];
     if (!items.length) {
+      state.queueExpanded = false;
       tray.classList.add("hidden");
       tray.innerHTML = "";
       return;
@@ -1511,9 +1583,12 @@
     tray.innerHTML = `
       <div class="queue-tray-head">
         <span class="queue-tray-title">En espera (${items.length})</span>
-        ${items.length >= 2 ? '<button class="queue-clear-btn" type="button" data-queue-clear>Vaciar</button>' : ""}
+        <button class="queue-clear-btn" type="button" data-queue-toggle aria-expanded="${state.queueExpanded}">
+          ${state.queueExpanded ? "Ocultar cola" : "Gestionar cola"}
+        </button>
+        <button class="queue-clear-btn" type="button" data-queue-clear>Vaciar cola</button>
       </div>
-      <div class="queue-tray-list">${rows}</div>`;
+      <div class="queue-tray-list" ${state.queueExpanded ? "" : "hidden"}>${rows}</div>`;
     tray.classList.remove("hidden");
   }
 
@@ -1561,12 +1636,12 @@
       const res = await fetch("/api/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ clear_queue: false }),
         signal: AbortSignal.timeout(8000),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      toast(data.cancelled ? "Deteniendo agentes en curso…" : "No había agentes activos", "warning");
+      if (!data.cancelled) toast("No había agentes activos", "warning");
     } catch (err) {
       toast(`No se pudo detener: ${err && err.message ? err.message : err}`, "error");
     } finally {
@@ -2061,10 +2136,6 @@
       closeComposerAddMenu();
       if (els.attachmentInput) els.attachmentInput.click();
     });
-    on(els.menuAddGithubRepoBtn, "click", () => {
-      closeComposerAddMenu();
-      openGithubRepoModal();
-    });
     on(document, "click", (ev) => {
       if (!isComposerAddMenuOpen()) return;
       const target = ev.target;
@@ -2311,6 +2382,12 @@
       if (p.overtime !== undefined) ag.overtime = p.overtime;
       if (p.file_stats !== undefined) ag.file_stats = p.file_stats;
       if (p.usage) ag.usage = p.usage;
+      if (!isActiveStatus(p.status)) {
+        for (const key of Object.keys(state.liveStreams)) {
+          if (key.endsWith("::" + p.agent_id)) delete state.liveStreams[key];
+        }
+        if (state.activeChannel === "team") renderMessages();
+      }
       ag._etaSnapshotMs = Date.now();
       renderSidebar();
       updateRunActionControls();
@@ -2404,13 +2481,27 @@
     });
 
     handle("execution_state", (payload) => {
+      const wasCancelling = state.cancelling || state.cancelRequestPending;
       applyExecutionState(payload);
+      if (wasCancelling && !state.cancellable) toast("Ejecución detenida", "info");
       updateComposerControls();
     });
 
     handle("queue_update", (payload) => {
       state.pendingQueue = Array.isArray(payload.queue) ? payload.queue : [];
       renderQueueTray();
+      renderMessages();
+    });
+
+    handle("queue_message_status", (payload) => {
+      state.queueMessageStatuses.set(payload.message_id, payload.status);
+      if (state.queueMessageStatuses.size > 400) state.queueMessageStatuses.delete(state.queueMessageStatuses.keys().next().value);
+      const channel = String(payload.channel || "");
+      const messages = channel === "team" ? state.teamMessages
+        : state.agents[channel.slice("agent:".length)]?.direct_messages;
+      const msg = messages?.find((row) => row.id === payload.message_id);
+      if (msg) msg.meta = { ...msg.meta, queue_status: payload.status };
+      if (state.activeChannel === channel) renderMessages();
     });
 
     handle("agent_text", (p) => {
@@ -2495,6 +2586,7 @@
   async function refreshWorkspaceAfterProjectSwitch(nextState) {
     state.liveStreams = {};
     state.liveReasoningByAgent = {};
+    state.queueExpanded = false;
     state.expandedActivityByAgent = {};
     state.runStripExpanded = false;
     state.activeChannel = "team";
@@ -2506,6 +2598,106 @@
     }
     connectSSE();
   }
+
+  // ---------------------------------------------------------------- Project picker
+  let projectSwitchPending = false;
+
+  function setProjectError(message = "") {
+    els.projectPickerError.textContent = message;
+    els.projectPickerError.classList.toggle("hidden", !message);
+  }
+
+  function projectSwitchAllowed() {
+    return !state.runInProgress && !state.cancellable && !state.sending && !state.pendingQueue.length;
+  }
+
+  async function openProjectPicker() {
+    if (els.projectPicker.open) return;
+    closeModelPopover();
+    closeComposerAddMenu();
+    els.projectPicker.showModal();
+    setProjectError();
+    els.projectPickerList.textContent = "Cargando proyectos…";
+    try {
+      const res = await fetch("/api/projects");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudieron cargar los proyectos.");
+      const projects = new Map();
+      for (const entry of [...(data.siblings || []), ...(data.recent || [])]) {
+        if (entry?.path && entry.path !== data.active?.path) projects.set(entry.path, entry);
+      }
+      const list = els.projectPickerList;
+      list.replaceChildren();
+      if (data.active?.name) {
+        const current = document.createElement("p");
+        current.textContent = "Proyecto actual: " + data.active.name;
+        list.append(current);
+      }
+      for (const [path, entry] of projects) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-ghost project-picker-row";
+        btn.dataset.projectPath = path;
+        btn.textContent = (entry.name || path) + " · " + path;
+        list.append(btn);
+      }
+      if (!projects.size) {
+        const note = document.createElement("p");
+        note.textContent = "No hay otros proyectos recientes. Abre una carpeta o un repositorio de GitHub.";
+        list.append(note);
+      }
+    } catch (err) {
+      els.projectPickerList.textContent = "";
+      setProjectError(err.message || String(err));
+    }
+  }
+
+  async function openLocalProject(path) {
+    if (!path || projectSwitchPending) return;
+    if (!projectSwitchAllowed()) {
+      setProjectError("Termina o detén la ejecución y revisa la cola antes de cambiar de proyecto.");
+      return;
+    }
+    projectSwitchPending = true;
+    els.openLocalProjectBtn.disabled = true;
+    setProjectError();
+    try {
+      const res = await fetch("/api/projects/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "No se pudo abrir la carpeta.");
+      els.projectPicker.close();
+      await refreshWorkspaceAfterProjectSwitch(data.state);
+      toast("Proyecto abierto: " + (data.project?.name || path), "success");
+    } catch (err) {
+      setProjectError(err.message || String(err));
+    } finally {
+      projectSwitchPending = false;
+      els.openLocalProjectBtn.disabled = false;
+    }
+  }
+
+  on(els.repoName, "click", openProjectPicker);
+  on(els.closeProjectPicker, "click", () => els.projectPicker.close());
+  on(els.projectPickerList, "click", (ev) => {
+    const button = ev.target.closest("[data-project-path]");
+    if (button) openLocalProject(button.dataset.projectPath);
+  });
+  on(els.openLocalProjectForm, "submit", (ev) => {
+    ev.preventDefault();
+    openLocalProject(els.localProjectPath.value.trim());
+  });
+  on(els.openProjectFromGithubBtn, "click", () => {
+    if (!projectSwitchAllowed()) {
+      setProjectError("Termina o detén la ejecución y revisa la cola antes de cambiar de proyecto.");
+      return;
+    }
+    els.projectPicker.close();
+    openGithubRepoModal();
+  });
 
   // ---------------------------------------------------------------- GitHub Repo Modal
   let githubRepoSubmitting = false;
@@ -2544,6 +2736,7 @@
   // ---------------------------------------------------------------- Wiring
   autoGrowComposer();
 
+  syncSidebarAvailability();
   on(els.toggleSidebarBtn, "click", toggleSidebarPane);
   on(els.drawerBackdrop, "click", closeDrawers);
   on(els.teamChannelBtn, "click", () => selectChannel("team"));
@@ -2564,6 +2757,11 @@
   });
 
   on(els.messageStream, "click", (ev) => {
+    const runBtn = ev.target?.closest?.("[data-open-run-diff]");
+    if (runBtn) {
+      openDiffModal({ type: "run", runId: runBtn.dataset.openRunDiff });
+      return;
+    }
     const diffBtn = ev.target && ev.target.closest ? ev.target.closest("[data-open-diff]") : null;
     if (diffBtn) {
       openDiffModal({ type: "agent", agentId: diffBtn.dataset.openDiff });
@@ -2639,6 +2837,13 @@
       removeQueuedItem(removeBtn.dataset.queueRemove || "");
       return;
     }
+    const toggleBtn = target?.closest?.("[data-queue-toggle]");
+    if (toggleBtn) {
+      state.queueExpanded = !state.queueExpanded;
+      renderQueueTray();
+      els.queueTray.querySelector("[data-queue-toggle]")?.focus();
+      return;
+    }
     const clearBtn = target && target.closest ? target.closest("[data-queue-clear]") : null;
     if (clearBtn) {
       ev.preventDefault();
@@ -2672,6 +2877,7 @@
     els.composerInput.value = "";
     hideMentionPopover();
     autoGrowComposer();
+    state.forceScroll = true;
     state.sending = true;
     updateComposerControls();
     let refreshAfterSend = false;
@@ -4099,6 +4305,7 @@
   });
 
   on(window, "resize", () => {
+    syncSidebarAvailability();
     if (popoverState.open && popoverState.anchorEl) positionPopover(popoverState.anchorEl);
     if (hoveredUsageAccountId !== null) {
       const anchorEl = findUsageRingButton(hoveredUsageAccountId);

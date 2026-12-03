@@ -405,6 +405,35 @@ class WebAndChatHubTests(unittest.TestCase):
             # Final system summary in #equipo displays token breakdown by tier
             self.assertIn("Tokens —", hub_plan.team_messages[-1]["content"])
 
+    def test_run_card_records_checks_files_and_manual_application(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_git_repo(Path(tmp))
+            cfg = build_mock_config(preset="lead-workers")
+            cfg.review_mode = "final"
+            cfg.verify_cmds = ["git diff --check"]
+            cfg.auto_merge_target = False
+            hub = ChatHub(repo_root=repo, config=cfg, dry_run=False)
+            result = hub.start_run("Genera archivos de prueba", async_exec=False, auto_merge=False)
+            self.assertEqual(result["status"], "completed")
+            run_id = result["run_id"]
+            notes = [
+                msg["meta"]["run_summary"] for msg in hub.team_messages
+                if msg.get("meta", {}).get("run_summary")
+            ]
+            self.assertEqual(len(notes), 1)
+            card = notes[0]
+            self.assertEqual(card["run_id"], run_id)
+            self.assertEqual(card["tasks_done"], 3)
+            self.assertEqual(len(card["files"]), 3)
+            self.assertTrue(card["has_diff"])
+            self.assertFalse(card["merged_to_branch"])
+            self.assertEqual(card["verification"]["checks"], [
+                {"command": "git diff --check", "passed": True, "timed_out": False},
+            ])
+            hub.merge_run(run_id)
+            run = next(run for run in hub.snapshot()["runs"] if run["run_id"] == run_id)
+            self.assertEqual(run["merged_to_branch"], git_ops.git_status(repo)["branch"])
+
     def test_team_chat_auto_worktree_routing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _init_git_repo(Path(tmp))
@@ -522,7 +551,8 @@ class WebAndChatHubTests(unittest.TestCase):
             "composerAddBtn",
             "composerAddMenu",
             "menuAttachLocalBtn",
-            "menuAddGithubRepoBtn",
+            "projectPicker",
+            "openProjectFromGithubBtn",
             "githubRepoModal",
         ]
         for control in required_controls:
@@ -541,8 +571,9 @@ class WebAndChatHubTests(unittest.TestCase):
         self.assertIn("USAGE_VIEWPORT_RIGHT_MARGIN = 24", js)
 
         # GitHub modal copy is simplified and branch input is removed.
-        self.assertIn("<span>Añadir desde Github</span>", html)
-        self.assertIn('<h2 id="githubRepoModalTitle">Añadir desde Github</h2>', html)
+        self.assertIn('id="openProjectFromGithubBtn"', html)
+        self.assertNotIn('id="menuAddGithubRepoBtn"', html)
+        self.assertIn('<h2 id="githubRepoModalTitle">Abrir desde GitHub</h2>', html)
         self.assertIn('placeholder="https://github.com/owner/repo"', html)
         self.assertIn('<button id="githubRepoSubmitBtn" class="btn-primary" type="submit">Añadir</button>', html)
         self.assertNotIn("githubRepoBranchInput", js)

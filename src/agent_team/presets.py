@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from agent_team import git_ops
 from agent_team.adapters import AgentRequest, create_adapter
-from agent_team.models import AgentSpec, RunState, TaskSpec, TaskState, TeamConfig
+from agent_team.models import AgentSpec, RunState, TaskSpec, TaskState, TeamConfig, VerifyResult
 from agent_team.prompts import (
     OutputParseError,
     build_final_reviewer_brief,
@@ -223,6 +223,7 @@ class Orchestrator:
         auto_push: bool | None = None,
     ) -> RunState:
         delivery_ok = True
+        state.integration_verification = None
         try:
             if state.preset == "lead-workers":
                 ok = self._run_lead_workers(
@@ -242,7 +243,7 @@ class Orchestrator:
                 state.status = "cancelled"
                 state.error = "Cancelled by user."
                 self.store.save_state(state)
-                self._emit("run_status", {"run_id": state.run_id, "status": "cancelled", "error": state.error})
+                self._emit_run_finished(state)
                 return state
 
             state.status = "completed" if ok else "failed"
@@ -285,6 +286,10 @@ class Orchestrator:
                     f"branch after a delivery failure."
                 )
 
+        self._emit_run_finished(state)
+        return state
+
+    def _emit_run_finished(self, state: RunState) -> None:
         self._emit(
             "run_finished",
             {
@@ -301,7 +306,6 @@ class Orchestrator:
                 "error": state.error,
             },
         )
-        return state
 
     def _maybe_auto_merge_and_push(
         self,
@@ -486,6 +490,16 @@ class Orchestrator:
                 cmds.append(cmd)
         return cmds
 
+    @staticmethod
+    def _record_integrated_verification(state: RunState, result: VerifyResult) -> None:
+        state.integration_verification = {
+            "passed": result.passed,
+            "checks": [
+                {"command": check.command, "passed": check.passed, "timed_out": check.timed_out}
+                for check in result.commands
+            ],
+        }
+
     def _run_final_review_loop(self, state: RunState) -> bool:
         """Run integrated verification + 1-turn tool-less review + bounded cheap-worker fixups."""
         if "reviewer" not in self.config.roles:
@@ -495,18 +509,6 @@ class Orchestrator:
         full_diff = git_ops.run_git(
             integration_wt, ["diff", f"{state.base_sha}..HEAD"], check=False
         ).stdout
-        if not full_diff.strip():
-            state.final_review = {
-                "approved": True,
-                "summary": "Sin cambios en diff; revisión omitida (0 tokens).",
-                "issues": [],
-                "affected_tasks": [],
-                "round": 0,
-            }
-            self.store.save_state(state)
-            self.log(f"[run:{state.run_id}] Final review skipped (empty diff).")
-            return True
-
         integrated_verify_cmds = self._collect_integrated_verify_cmds(state)
         verify_summary = "All task verifications passed."
         verify_needs_check = bool(integrated_verify_cmds)
@@ -538,6 +540,7 @@ class Orchestrator:
                     timeout_seconds=self.config.verify_timeout_seconds,
                     cancel_event=self.cancel_event,
                 )
+                self._record_integrated_verification(state, vres)
                 verify_summary = vres.summary
                 verify_needs_check = False
                 if self._is_cancelled():
@@ -572,6 +575,17 @@ class Orchestrator:
 
             # Gate 2: invoke tool-less Reviewer only after integrated verification is green.
             if not fix_feedback:
+                if not full_diff.strip():
+                    state.final_review = {
+                        "approved": True,
+                        "summary": "Sin cambios en diff; revisión omitida (0 tokens).",
+                        "issues": [],
+                        "affected_tasks": [],
+                        "round": 0,
+                    }
+                    self.store.save_state(state)
+                    self.log(f"[run:{state.run_id}] Final review skipped (empty diff).")
+                    return True
                 if not reviewer_called:
                     review_brief = build_final_reviewer_brief(
                         role_prompt=reviewer_prompt,
@@ -824,6 +838,9 @@ class Orchestrator:
                     integration_wt, ["diff", f"{state.base_sha}..HEAD"], check=False
                 ).stdout
 
+            # The fixup's own result cannot certify the merged branch.
+            state.integration_verification = None
+            verify_needs_check = bool(integrated_verify_cmds)
             self._emit("agent_status", {"agent_id": fix_aid, "status": "completed", "detail": f"Corregido ({fix_sha[:8]})"})
             self._emit(
                 "team_note",
@@ -1033,6 +1050,7 @@ class Orchestrator:
                         timeout_seconds=self.config.verify_timeout_seconds,
                         cancel_event=self.cancel_event,
                     )
+                    self._record_integrated_verification(state, vres)
                     if not vres.passed:
                         state.error = f"Integrated verification failed:\n{vres.failure_report(3000)}"
                         self.store.save_state(state)
