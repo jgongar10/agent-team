@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import time
@@ -14,6 +16,8 @@ from agent_team.adapters.base import AdapterError, AgentAdapter, AgentRequest, A
 from agent_team.prompts import OutputParseError, extract_json_object
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
+_GEMINI_NATIVE_API_STYLES = {"gemini", "google", "google-gemini", "generativelanguage"}
 
 
 def apply_file_mutations(workdir: Path, payload: dict[str, Any]) -> list[str]:
@@ -76,13 +80,264 @@ class HTTPAdapter(AgentAdapter):
             )
         return key
 
-    def _build_messages_payload(self, request: AgentRequest) -> tuple[str | None, list[dict[str, str]]]:
+    @staticmethod
+    def _normalize_mime_type(value: Any) -> str:
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        if not isinstance(value, str):
+            return ""
+        return value.split(";", 1)[0].strip().lower()
+
+    @staticmethod
+    def _split_data_uri(value: str) -> tuple[str, str]:
+        """Return (media_type, base64_payload) from a data URI or raw base64 text."""
+        raw = value.strip()
+        media_type = ""
+        if raw.lower().startswith("data:"):
+            header, separator, payload = raw.partition(",")
+            if not separator:
+                return "", ""
+            params = header[5:].split(";")
+            media_type = params[0].strip().lower() if params else ""
+            if not any(part.strip().lower() == "base64" for part in params[1:]):
+                return "", ""
+            raw = payload
+        return media_type, "".join(raw.split())
+
+    @staticmethod
+    def _canonical_base64(payload: str) -> str | None:
+        """Validate and normalize a base64 payload, enforcing the inline size cap."""
+        if not payload:
+            return None
+        max_encoded_chars = (MAX_INLINE_IMAGE_BYTES * 4 // 3) + 4
+        if len(payload) > max_encoded_chars:
+            return None
+        try:
+            data = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError):
+            try:
+                urlsafe = payload.translate(str.maketrans("-_", "+/"))
+                data = base64.b64decode(urlsafe, validate=True)
+            except (binascii.Error, ValueError):
+                return None
+        if not data or len(data) > MAX_INLINE_IMAGE_BYTES:
+            return None
+        return base64.b64encode(data).decode("ascii")
+
+    @staticmethod
+    def _read_attachment_file(request: AgentRequest, raw_path: str) -> str | None:
+        """Read a local image file and return canonical base64, or None when unsafe/unreadable."""
+        raw_path = raw_path.strip()
+        if not raw_path or "\x00" in raw_path:
+            return None
+
+        normalized = raw_path.replace("\\", "/")
+        candidate = Path(normalized).expanduser()
+        if not candidate.is_absolute():
+            if ".." in Path(normalized).parts:
+                return None
+            candidate = Path(request.workdir).expanduser() / candidate
+            if not candidate.exists() and normalized.startswith("uploads/"):
+                candidate = Path(request.workdir).expanduser() / ".agent-team" / normalized
+
+        try:
+            resolved = candidate.resolve()
+            if not resolved.is_file():
+                return None
+            with resolved.open("rb") as handle:
+                data = handle.read(MAX_INLINE_IMAGE_BYTES + 1)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not data or len(data) > MAX_INLINE_IMAGE_BYTES:
+            return None
+        return base64.b64encode(data).decode("ascii")
+
+    def _collect_image_attachments(self, request: AgentRequest) -> list[dict[str, str]]:
+        """Return inline-ready image payloads, silently skipping non-images or bad entries."""
+        images: list[dict[str, str]] = []
+        for attachment in request.attachments or []:
+            if not isinstance(attachment, dict):
+                continue
+            try:
+                mime_type = self._normalize_mime_type(
+                    attachment.get("mime_type")
+                    or attachment.get("mime")
+                    or attachment.get("content_type")
+                )
+                if not mime_type.startswith("image/"):
+                    continue
+
+                encoded: str | None = None
+                for key in ("data_uri", "base64"):
+                    value = attachment.get(key)
+                    if isinstance(value, bytes):
+                        value = value.decode("ascii", errors="ignore")
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    uri_mime, payload = self._split_data_uri(value)
+                    encoded = self._canonical_base64(payload)
+                    if encoded is not None:
+                        if uri_mime.startswith("image/"):
+                            mime_type = uri_mime
+                        break
+
+                if encoded is None:
+                    raw_path = (
+                        attachment.get("path")
+                        or attachment.get("abs_path")
+                        or attachment.get("rel_path")
+                    )
+                    if isinstance(raw_path, os.PathLike):
+                        raw_path = os.fspath(raw_path)
+                    if isinstance(raw_path, str) and raw_path.strip():
+                        encoded = self._read_attachment_file(request, raw_path)
+
+                if encoded is None:
+                    continue
+                if mime_type == "image/jpg":
+                    mime_type = "image/jpeg"
+                images.append(
+                    {
+                        "mime_type": mime_type,
+                        "base64": encoded,
+                        "data_uri": f"data:{mime_type};base64,{encoded}",
+                    }
+                )
+            except (OSError, TypeError, ValueError):
+                continue
+        return images
+
+    @staticmethod
+    def _format_user_content(
+        text: str,
+        images: list[dict[str, str]],
+        *,
+        anthropic: bool,
+    ) -> str | list[dict[str, Any]]:
+        if not images:
+            return text
+        if anthropic:
+            return [
+                *[
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image["mime_type"],
+                            "data": image["base64"],
+                        },
+                    }
+                    for image in images
+                ],
+                {"type": "text", "text": text},
+            ]
+        return [
+            {"type": "text", "text": text},
+            *[
+                {"type": "image_url", "image_url": {"url": image["data_uri"]}}
+                for image in images
+            ],
+        ]
+
+    def _attach_images_to_final_user_message(
+        self,
+        messages: list[dict[str, Any]],
+        images: list[dict[str, str]],
+        fallback_text: str,
+        *,
+        anthropic: bool,
+    ) -> list[dict[str, Any]]:
+        """Attach images to the last user turn, preserving text-only behavior when empty."""
+        prepared = [dict(message) for message in messages]
+        if not images:
+            return prepared
+
+        target_index: int | None = None
+        for index in range(len(prepared) - 1, -1, -1):
+            if prepared[index].get("role") == "user":
+                target_index = index
+                break
+        if target_index is None:
+            prepared.append({"role": "user", "content": fallback_text})
+            target_index = len(prepared) - 1
+
+        content = prepared[target_index].get("content", "")
+        text = content if isinstance(content, str) else str(content)
+        prepared[target_index] = {
+            **prepared[target_index],
+            "content": self._format_user_content(text, images, anthropic=anthropic),
+        }
+        return prepared
+
+    @staticmethod
+    def _gemini_contents(
+        messages: list[dict[str, Any]],
+        images: list[dict[str, str]],
+        fallback_text: str,
+    ) -> list[dict[str, Any]]:
+        contents: list[dict[str, Any]] = []
+        for message in messages:
+            role = "model" if message.get("role") == "assistant" else "user"
+            text = message.get("content", "")
+            contents.append(
+                {
+                    "role": role,
+                    "parts": [{"text": text if isinstance(text, str) else str(text)}],
+                }
+            )
+        if not contents:
+            contents.append({"role": "user", "parts": [{"text": fallback_text}]})
+        if images:
+            target = next(
+                (entry for entry in reversed(contents) if entry.get("role") == "user"),
+                None,
+            )
+            if target is None:
+                target = {"role": "user", "parts": [{"text": fallback_text}]}
+                contents.append(target)
+            target["parts"].extend(
+                {
+                    "inline_data": {
+                        "mime_type": image["mime_type"],
+                        "data": image["base64"],
+                    }
+                }
+                for image in images
+            )
+        return contents
+
+    def _is_gemini_native(self) -> bool:
+        """Whether this agent targets Gemini's native ``generateContent`` API."""
+        style = (self.spec.api_style or "").strip().lower()
+        if style in _GEMINI_NATIVE_API_STYLES:
+            return True
+        api_base = (self.spec.api_base or "").strip().lower()
+        if ":generatecontent" in api_base:
+            return True
+        return "generativelanguage.googleapis.com" in api_base and "/openai" not in api_base
+
+    def _gemini_generate_content_url(self, api_base: str) -> str:
+        base = api_base.rstrip("/")
+        if base.lower().endswith("/openai"):
+            base = base[: -len("/openai")]
+        lower = base.lower()
+        model = (self.spec.model or "").strip()
+        if ":generatecontent" in lower:
+            return base
+        if lower.endswith("/models"):
+            return f"{base}/{model}:generateContent"
+        if "/models/" in lower:
+            return f"{base}:generateContent"
+        model_path = model if model.startswith("models/") else f"models/{model}"
+        return f"{base}/{model_path}:generateContent"
+
+    def _build_messages_payload(self, request: AgentRequest) -> tuple[str | None, list[dict[str, Any]]]:
         """Return (system_text, chat_messages) supporting single prompt or multi-turn history."""
         if not request.messages:
             return None, [{"role": "user", "content": request.prompt}]
 
         system_parts: list[str] = []
-        msgs: list[dict[str, str]] = []
+        msgs: list[dict[str, Any]] = []
         for item in request.messages:
             role = str(item.get("role", "user"))
             content = str(item.get("content", ""))
@@ -106,16 +361,37 @@ class HTTPAdapter(AgentAdapter):
         api_key = self._resolve_api_key()
         headers = {"Content-Type": "application/json", **self.spec.extra_headers}
         system_text, chat_msgs = self._build_messages_payload(request)
+        images = self._collect_image_attachments(request)
+
+        if self._is_gemini_native():
+            url = self._gemini_generate_content_url(api_base)
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+            body: dict[str, Any] = {
+                "contents": self._gemini_contents(chat_msgs, images, request.prompt),
+            }
+            if system_text:
+                body["systemInstruction"] = {"parts": [{"text": system_text}]}
+            generation_config: dict[str, Any] = {"maxOutputTokens": self.spec.max_tokens}
+            if self.spec.temperature is not None:
+                generation_config["temperature"] = self.spec.temperature
+            body["generationConfig"] = generation_config
+            return url, headers, body
 
         if self.spec.api_style == "anthropic":
             url = f"{api_base}/messages"
             if api_key:
                 headers["x-api-key"] = api_key
             headers.setdefault("anthropic-version", "2023-06-01")
-            body: dict[str, Any] = {
+            body = {
                 "model": self.spec.model,
                 "max_tokens": self.spec.max_tokens,
-                "messages": chat_msgs,
+                "messages": self._attach_images_to_final_user_message(
+                    chat_msgs,
+                    images,
+                    request.prompt,
+                    anthropic=True,
+                ),
             }
             if system_text:
                 body["system"] = system_text
@@ -135,7 +411,13 @@ class HTTPAdapter(AgentAdapter):
         url = f"{api_base}/chat/completions"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        full_msgs = ([{"role": "system", "content": system_text}] if system_text else []) + chat_msgs
+        prepared_msgs = self._attach_images_to_final_user_message(
+            chat_msgs,
+            images,
+            request.prompt,
+            anthropic=False,
+        )
+        full_msgs = ([{"role": "system", "content": system_text}] if system_text else []) + prepared_msgs
         body = {
             "model": self.spec.model,
             "max_tokens": self.spec.max_tokens,
@@ -152,6 +434,24 @@ class HTTPAdapter(AgentAdapter):
     def _extract_response_parts(self, raw_json: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
         """Extract (text, reasoning, usage) from a non-streaming JSON payload."""
         usage = raw_json.get("usage") if isinstance(raw_json.get("usage"), dict) else {}
+
+        if self._is_gemini_native():
+            if isinstance(raw_json.get("usageMetadata"), dict):
+                usage = raw_json["usageMetadata"]
+            candidates = raw_json.get("candidates", [])
+            texts: list[str] = []
+            reasonings: list[str] = []
+            if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+                content = candidates[0].get("content", {})
+                parts = content.get("parts", []) if isinstance(content, dict) else []
+                for part in parts:
+                    if not isinstance(part, dict) or not part.get("text"):
+                        continue
+                    if part.get("thought"):
+                        reasonings.append(str(part["text"]))
+                    else:
+                        texts.append(str(part["text"]))
+            return "\n".join(texts).strip(), "\n".join(reasonings).strip(), usage
 
         if self.spec.api_style == "anthropic":
             blocks = raw_json.get("content", [])
@@ -292,6 +592,10 @@ class HTTPAdapter(AgentAdapter):
         started = time.monotonic()
         try:
             use_stream = bool(request.on_event is not None and not request.allow_file_edits)
+            if self._is_gemini_native():
+                # Native Gemini streaming uses a different SSE dialect; keep the
+                # existing event flow by using the non-streaming endpoint.
+                use_stream = False
             url, headers, body = self._build_http_request(request, stream=use_stream)
             if use_stream:
                 text, reasoning, usage = self._post_streaming(url, headers, body, request.on_event)
