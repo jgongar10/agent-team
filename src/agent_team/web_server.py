@@ -1142,6 +1142,15 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, snapshot)
             return
 
+        if path == "/api/queue":
+            qs = urllib.parse.parse_qs(parsed.query)
+            channel = (qs.get("channel", [""])[0] or "").strip() or None
+            self._send_json(
+                200,
+                {"ok": True, "queue": self.server.hub.list_pending_queue(channel)},
+            )
+            return
+
         if path == "/api/models/config":
             self._send_json(200, self.server.hub.get_models_config_view())
             return
@@ -1271,7 +1280,15 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                     auto_execute=bool(body.get("auto_execute", True)),
                     async_exec=True,
                 )
-                self._send_json(202, {"ok": True, "message": msg})
+                self._send_json(
+                    202,
+                    {
+                        "ok": True,
+                        "message": msg,
+                        "queued": bool((msg.get("meta") or {}).get("queued")),
+                        "queue": self.server.hub.list_pending_queue(),
+                    },
+                )
                 return
 
             if path.startswith("/api/chat/agent/"):
@@ -1286,11 +1303,21 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                     attachments=attachments,
                     async_exec=True,
                 )
-                self._send_json(202, {"ok": True, "message": msg})
+                self._send_json(
+                    202,
+                    {
+                        "ok": True,
+                        "message": msg,
+                        "queued": bool((msg.get("meta") or {}).get("queued")),
+                        "queue": self.server.hub.list_pending_queue(),
+                    },
+                )
                 return
 
             if path == "/api/cancel":
-                result = self.server.hub.cancel_active()
+                result = self.server.hub.cancel_active(
+                    clear_queue=bool(body.get("clear_queue", True))
+                )
                 self._send_json(200, result)
                 return
 
@@ -1319,7 +1346,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             if run_action is not None:
                 run_id, action = run_action
                 if action == "cancel":
-                    result = self.server.hub.cancel_active(run_id=run_id)
+                    result = self.server.hub.cancel_active(
+                        run_id=run_id, clear_queue=False
+                    )
                     self._send_json(200, result)
                     return
                 if action == "resume":
@@ -1442,6 +1471,30 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/api/queue":
+            qs = urllib.parse.parse_qs(parsed.query)
+            channel = (qs.get("channel", [""])[0] or "").strip() or None
+            cleared = self.server.hub.clear_pending_queue(channel)
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "cleared": cleared,
+                    "queue": self.server.hub.list_pending_queue(channel),
+                },
+            )
+            return
+        if path.startswith("/api/queue/"):
+            item_id = urllib.parse.unquote(path[len("/api/queue/") :]).strip()
+            removed = bool(item_id) and self.server.hub.remove_queued_task(item_id)
+            queue = self.server.hub.list_pending_queue()
+            if removed:
+                self._send_json(200, {"ok": True, "removed": True, "queue": queue})
+            else:
+                self._send_json(
+                    404, {"ok": False, "error": "Not found", "queue": queue}
+                )
+            return
         if path.startswith("/api/accounts/"):
             account_id = urllib.parse.unquote(path[len("/api/accounts/") :]).strip()
             try:
