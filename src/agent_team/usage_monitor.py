@@ -329,6 +329,26 @@ def _clean_group_name(raw_group: str) -> str:
     return name or "Gemini"
 
 
+_CLAUDE_GPT_GROUP = re.compile(
+    r"^claude\s*(?:and|&|\+)\s*gpt\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_group_name(raw_group: str) -> str:
+    """Normalize provider group names into the compact UI contract.
+
+    ``agy usage`` reports the combined Anthropic/OpenAI pool as groups such as
+    ``"Claude and GPT"``, ``"Claude and GPT models"``, or ``"Claude & GPT"``.
+    The Web UI presents that pool as a single ``"Claude"`` group while keeping
+    every other group (notably Gemini) untouched.
+    """
+    name = _clean_group_name(raw_group)
+    if _CLAUDE_GPT_GROUP.match(name):
+        return "Claude"
+    return name
+
+
 def _window_ring_id(window: dict[str, Any], index: int) -> str:
     if _is_weekly(window):
         base = "weekly"
@@ -377,7 +397,7 @@ def _normalize_quota_groups(
         if not isinstance(entry, dict):
             continue
         raw_group = str(entry.get("group") or "").strip() or "Gemini"
-        group_name = _clean_group_name(raw_group)
+        group_name = _normalize_group_name(raw_group)
         key = group_name.casefold()
         group = by_name.get(key)
         if group is None:

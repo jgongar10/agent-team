@@ -208,7 +208,102 @@ class UsageSnapshotTests(unittest.TestCase):
         fallback = claude_only["accounts"][0]
         self.assertEqual(len(fallback["rings"]), 1)
         self.assertEqual(fallback["rings"][0]["remaining"], 40)
-        self.assertEqual([group["name"] for group in fallback["groups"]], ["Claude and GPT"])
+        self.assertEqual([group["name"] for group in fallback["groups"]], ["Claude"])
+
+    def test_group_name_normalizes_claude_and_gpt_variants(self) -> None:
+        variants = (
+            "Claude and GPT",
+            "Claude and GPT models",
+            "Claude & GPT",
+            "Claude & GPT Models",
+            "claude and gpt",
+            "Claude Models",
+        )
+        for raw_group in variants:
+            with self.subTest(raw_group=raw_group):
+                snapshot = build_usage_snapshot(
+                    [
+                        {
+                            "id": "default:antigravity",
+                            "provider": "antigravity",
+                            "label": "Principal",
+                            "installed": True,
+                            "authenticated": True,
+                            "quota": [
+                                {
+                                    "group": raw_group,
+                                    "window": "Weekly Limit Remaining",
+                                    "remaining": "10%",
+                                    "resets_at": "2026-12-08T18:00:00Z",
+                                },
+                                {
+                                    "group": "Gemini Models",
+                                    "window": "Five Hour Limit Remaining",
+                                    "remaining": "18%",
+                                    "resets_at": "2026-12-03T17:16:00+00:00",
+                                },
+                            ],
+                        }
+                    ],
+                    now=_NOW,
+                )
+                account = snapshot["accounts"][0]
+
+                self.assertEqual(
+                    [group["name"] for group in account["groups"]],
+                    ["Claude", "Gemini"],
+                )
+                claude_windows = account["groups"][0]["windows"]
+                self.assertEqual([window["label"] for window in claude_windows], ["Semanal"])
+                self.assertEqual([window["remaining"] for window in claude_windows], [10])
+                self.assertEqual(
+                    [window["resets_at"] for window in claude_windows],
+                    ["5 d 3 h"],
+                )
+
+                # The Gemini outer ring stays bound to the Gemini 5-hour window.
+                self.assertEqual(len(account["rings"]), 1)
+                self.assertEqual(account["rings"][0]["id"], "5h")
+                self.assertEqual(account["rings"][0]["remaining"], 18)
+                self.assertEqual(account["rings"][0]["resets_at"], "2 h 16 min")
+
+    def test_claude_and_gpt_variants_merge_into_one_group(self) -> None:
+        snapshot = build_usage_snapshot(
+            [
+                {
+                    "id": "default:antigravity",
+                    "provider": "antigravity",
+                    "label": "Principal",
+                    "installed": True,
+                    "authenticated": True,
+                    "quota": [
+                        {
+                            "group": "Claude and GPT",
+                            "window": "Weekly Limit Remaining",
+                            "remaining": "10%",
+                            "resets_at": "2026-12-08T18:00:00Z",
+                        },
+                        {
+                            "group": "Claude and GPT models",
+                            "window": "Five Hour Limit Remaining",
+                            "remaining": "37%",
+                            "resets_at": "2026-12-03T17:16:00+00:00",
+                        },
+                    ],
+                }
+            ],
+            now=_NOW,
+        )
+        account = snapshot["accounts"][0]
+
+        self.assertEqual([group["name"] for group in account["groups"]], ["Claude"])
+        windows = account["groups"][0]["windows"]
+        self.assertEqual([window["label"] for window in windows], ["5 horas", "Semanal"])
+        self.assertEqual([window["remaining"] for window in windows], [37, 10])
+        self.assertEqual(
+            [window["resets_at"] for window in windows],
+            ["2 h 16 min", "5 d 3 h"],
+        )
 
     def test_localize_window_recognizes_agy_variants(self) -> None:
         cases = {

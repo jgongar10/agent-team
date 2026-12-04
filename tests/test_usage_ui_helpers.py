@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPERS_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "ui_helpers.js"
+APP_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "app.js"
 STYLES_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "styles.css"
 INDEX_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "index.html"
 NODE = shutil.which("node")
@@ -104,6 +105,42 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 "Semanal",
                 "5 horas",
                 "Mensual",
+                "",
+                "",
+            ],
+        )
+
+    def test_format_usage_group_labels_collapse_claude_and_gpt(self) -> None:
+        labels = self._eval(
+            "data.map((v) => h.formatUsageGroupLabel(v))",
+            data=[
+                "Claude and GPT",
+                "Claude and GPT models",
+                "Claude & GPT",
+                "claude and gpt models",
+                "CLAUDE & GPT MODELS",
+                "Claude and OpenAI",
+                "Gemini Models",
+                "Claude",
+                "GPT",
+                "OpenCode Relay",
+                "",
+                None,
+            ],
+        )
+        self.assertEqual(
+            labels,
+            [
+                "Claude",
+                "Claude",
+                "Claude",
+                "Claude",
+                "Claude",
+                "Claude",
+                "Gemini Models",
+                "Claude",
+                "GPT",
+                "OpenCode Relay",
                 "",
                 "",
             ],
@@ -506,8 +543,9 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
             },
         )
         self.assertEqual(popover.count('class="usage-popover-group"'), 2)
-        self.assertIn("Gemini Models", popover)
-        self.assertIn("Claude and GPT models", popover)
+        self.assertIn('class="usage-popover-group-title">Gemini Models</div>', popover)
+        self.assertIn('class="usage-popover-group-title">Claude</div>', popover)
+        self.assertNotIn("Claude and GPT", popover)
         self.assertEqual(popover.count('class="usage-popover-row"'), 4)
 
     def test_usage_ring_icons_are_optically_sized_and_centered(self) -> None:
@@ -704,7 +742,8 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
 
         self.assertIn('class="usage-popover-group"', html)
         self.assertIn('class="usage-popover-group-title">Gemini Models</div>', html)
-        self.assertIn('class="usage-popover-group-title">Claude and GPT models</div>', html)
+        self.assertIn('class="usage-popover-group-title">Claude</div>', html)
+        self.assertNotIn("Claude and GPT", html)
         self.assertEqual(html.count('class="usage-popover-row"'), 4)
 
         self.assertIn('class="usage-popover-window">5 horas</span>', html)
@@ -720,6 +759,37 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertNotIn("usage-popover-hint", html)
         self.assertNotIn("Clic para gestionar cuentas", html)
         self.assertNotIn("usage-popover-empty", html)
+
+    def test_usage_popover_collapses_every_claude_and_gpt_group_variant(self) -> None:
+        variants = (
+            "Claude and GPT",
+            "Claude and GPT models",
+            "Claude & GPT",
+            "claude and gpt models",
+        )
+        groups = [
+            {
+                "name": name,
+                "windows": [{"label": "Semanal", "remaining": 90, "level": "ok"}],
+            }
+            for name in variants
+        ]
+        groups.append(
+            {
+                "name": "Gemini Models",
+                "windows": [{"label": "5 horas", "remaining": 80, "level": "ok"}],
+            }
+        )
+        html = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={"provider": "antigravity", "label": "Gemini · Cuenta 1", "groups": groups},
+        )
+
+        self.assertEqual(html.count('class="usage-popover-group-title">Claude</div>'), 4)
+        self.assertIn('class="usage-popover-group-title">Gemini Models</div>', html)
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertNotIn(variant, html)
 
     def test_usage_popover_email_labels_fit_with_full_title_attribute(self) -> None:
         email_label = "Gemini · alice.long.address@gmail.com"
@@ -879,6 +949,7 @@ class UsageUiHelperStaticTests(unittest.TestCase):
         for name in (
             "usageLevelFromRemaining",
             "formatUsageWindowLabel",
+            "formatUsageGroupLabel",
             "formatUsageResetLabel",
             "renderProviderIconSvg",
             "renderUsageRingSvg",
@@ -966,6 +1037,7 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             "formatFileSize",
             "usageLevelFromRemaining",
             "formatUsageWindowLabel",
+            "formatUsageGroupLabel",
             "formatUsageResetLabel",
             "renderProviderIconSvg",
             "renderUsageRingSvg",
@@ -975,10 +1047,33 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, keys)
 
+    def test_live_usage_update_patches_arcs_from_live_radius(self) -> None:
+        source = APP_PATH.read_text(encoding="utf-8")
+        self.assertIn('handle("usage_update"', source)
+        self.assertIn("function applyUsageSnapshot", source)
+        self.assertIn("function renderUsageRings", source)
+        self.assertIn("function patchUsageRingButton", source)
+        self.assertIn("function usageArcDashOffset", source)
+        self.assertIn('svgAttrNumber(freshArc, "r")', source)
+        self.assertIn("copySvgAttributes(arc, freshArc", source)
+        self.assertIn('arc.setAttribute("stroke-dashoffset"', source)
+        self.assertNotIn("14.5", source, "arcs must use the rendered circle radius, not a stale constant")
+
     @unittest.skipUnless(NODE, "node is required for syntax checks")
     def test_ui_helpers_javascript_syntax(self) -> None:
         proc = subprocess.run(
             [NODE, "--check", str(HELPERS_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    @unittest.skipUnless(NODE, "node is required for syntax checks")
+    def test_app_javascript_syntax(self) -> None:
+        proc = subprocess.run(
+            [NODE, "--check", str(APP_PATH)],
             capture_output=True,
             text=True,
             timeout=30,
