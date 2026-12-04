@@ -511,23 +511,12 @@
     return /^(?:5|five)[\s-]*(?:h|hr|hrs|hour|hours|horas?)\b/.test(label);
   }
 
-  function limitingUsageRing(rings) {
-    let selected = null;
-    let lowest = null;
-    for (const ring of Array.isArray(rings) ? rings : []) {
-      if (!ring || typeof ring !== "object") continue;
-      const pct = usagePercent(ring.remaining);
-      if (pct == null) continue;
-      if (
-        lowest == null ||
-        pct < lowest ||
-        (pct === lowest && isFiveHourUsageRing(ring) && !isFiveHourUsageRing(selected))
-      ) {
-        lowest = pct;
-        selected = ring;
-      }
+  function preferredGeminiUsageRing(rings) {
+    const list = Array.isArray(rings) ? rings : [];
+    for (const ring of list) {
+      if (ring && typeof ring === "object" && isFiveHourUsageRing(ring)) return ring;
     }
-    return selected || (Array.isArray(rings) && rings.length ? rings[0] : null);
+    return list.length ? list[0] : null;
   }
 
   function usageProviderLabel(provider) {
@@ -580,7 +569,8 @@
     const rings = Array.isArray(acc.rings) ? acc.rings : [];
     // Gemini always mirrors OpenCode's single-ring, large-icon geometry. Cached
     // snapshots from older backends may still carry two rings; collapse them to
-    // the binding (lowest remaining) window instead of shrinking the icon.
+    // the five-hour window (the short-term limit users watch most) instead of
+    // shrinking the icon, falling back to the first window when it is absent.
     const gemini = usageAccountIsGemini(acc);
     const icon = usageAccountIcon(acc);
     const opencode = !gemini && icon === "opencode";
@@ -592,7 +582,7 @@
         ]
       : [
           {
-            ring: gemini ? limitingUsageRing(rings) : rings[0] || null,
+            ring: gemini ? preferredGeminiUsageRing(rings) : rings[0] || null,
             radius: 15.5,
             strokeWidth: 2.4,
           },
