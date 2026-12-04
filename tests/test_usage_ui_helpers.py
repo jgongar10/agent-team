@@ -164,10 +164,10 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('fill="#474747"', opencode)
         self.assertIn('fill-rule="evenodd"', opencode)
         self.assertIn(
-            'd="M3.36 1.2h17.28v21.6H3.36zM7.68 5.52h8.64v12.96H7.68z"',
+            'd="M2 1.2h20v21.6H2zM7 5.52h10v12.96H7z"',
             opencode,
         )
-        self.assertIn('<rect x="7.68" y="9.84" width="8.64" height="8.64"', opencode)
+        self.assertIn('<rect x="7" y="9.84" width="10" height="8.64"', opencode)
         self.assertNotIn('fill="#71717a"', opencode.lower())
         self.assertNotIn('stroke="#e4e4e7"', opencode.lower())
         self.assertNotIn('fill="#e4e4e7"', opencode.lower())
@@ -270,19 +270,19 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
 
         single = outputs["single"]
         self.assertIn('class="usage-ring-svg"', single)
-        self.assertIn('width="32"', single)
-        self.assertIn('height="32"', single)
+        self.assertIn('width="34"', single)
+        self.assertIn('height="34"', single)
         self.assertIn('viewBox="0 0 36 36"', single)
-        self.assertIn('r="14.5"', single)
-        self.assertIn('stroke-width="2.8"', single)
+        self.assertIn('r="15.5"', single)
+        self.assertIn('stroke-width="2.5"', single)
         self.assertIn('usage-ring-track', single)
         self.assertIn('usage-ring-arc level-ok', single)
         self.assertIn('stroke-linecap="round"', single)
         self.assertIn('transform="rotate(-90 18 18)"', single)
-        self.assertIn('stroke-dasharray="91.11"', single)
-        self.assertIn('stroke-dashoffset="23.69"', single)
-        self.assertIn('width="14"', single)
-        self.assertIn('transform="translate(11 11)"', single)
+        self.assertIn('stroke-dasharray="97.39"', single)
+        self.assertIn('stroke-dashoffset="25.32"', single)
+        self.assertIn('width="18"', single)
+        self.assertIn('transform="translate(9 9)"', single)
         self.assertIn("provider-icon-gemini", single)
         self.assertIn("radialGradient", single)
         single_arcs = re.findall(r'<circle class="usage-ring-arc[^>]*>', single)
@@ -293,22 +293,22 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertEqual(single.count("usage-ring-arc"), 1)
 
         dual = outputs["dual"]
-        self.assertIn('r="15.5"', dual)
-        self.assertIn('r="11.5"', dual)
-        self.assertEqual(dual.count('stroke-width="2.6"'), 4)
+        self.assertIn('r="16"', dual)
+        self.assertIn('r="12.2"', dual)
+        self.assertEqual(dual.count('stroke-width="2.4"'), 4)
         self.assertIn('level-ok', dual)
         self.assertIn('level-warn', dual)
-        self.assertIn('width="12"', dual)
-        self.assertIn('transform="translate(12 12)"', dual)
+        self.assertIn('width="16"', dual)
+        self.assertIn('transform="translate(10 10)"', dual)
         self.assertIn("provider-icon-gemini", dual)
-        self.assertIn('stroke-dashoffset="25.32"', dual)
-        self.assertIn('stroke-dashoffset="59.25"', dual)
+        self.assertIn('stroke-dashoffset="26.14"', dual)
+        self.assertIn('stroke-dashoffset="62.86"', dual)
         self.assertEqual(dual.count("usage-ring-track"), 2)
         self.assertEqual(dual.count("usage-ring-arc"), 2)
 
         empty = outputs["empty"]
-        self.assertIn('r="14.5"', empty)
-        self.assertIn('width="14"', empty)
+        self.assertIn('r="15.5"', empty)
+        self.assertIn('width="18"', empty)
         self.assertIn('provider-icon-opencode', empty)
         self.assertEqual(empty.count("usage-ring-arc"), 1)
 
@@ -321,6 +321,40 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                     self.assertIn(' opacity="0"', arc)
                 self.assertIn("usage-ring-track", html)
 
+    def test_usage_ring_icons_are_enlarged_and_centered(self) -> None:
+        single, dual = self._eval(
+            """[
+              h.renderUsageRingSvg({icon: 'gemini', rings: [{remaining: 74, level: 'ok'}]}),
+              h.renderUsageRingSvg({
+                icon: 'opencode',
+                rings: [
+                  {remaining: 74, level: 'ok'},
+                  {remaining: 18, level: 'warn'},
+                ],
+              }),
+            ]"""
+        )
+
+        for html, minimum in ((single, 18), (dual, 16)):
+            with self.subTest(minimum=minimum):
+                match = re.search(
+                    r'<g transform="translate\(([0-9.]+) ([0-9.]+)\)"><svg width="([0-9.]+)" height="([0-9.]+)"',
+                    html,
+                )
+                self.assertIsNotNone(match, html)
+                offset_x, offset_y, icon_w, icon_h = (float(value) for value in match.groups())
+                self.assertGreaterEqual(icon_w, minimum)
+                self.assertEqual(icon_w, icon_h)
+                self.assertAlmostEqual(offset_x, (36 - icon_w) / 2)
+                self.assertAlmostEqual(offset_y, (36 - icon_h) / 2)
+
+        button_rule = self._css_rule(".usage-ring-btn")
+        svg_rule = self._css_rule(".usage-ring-svg")
+        self.assertRegex(button_rule, r"width:\s*34px")
+        self.assertRegex(button_rule, r"height:\s*34px")
+        self.assertRegex(svg_rule, r"width:\s*34px")
+        self.assertRegex(svg_rule, r"height:\s*34px")
+
     def test_ring_dash_offsets_track_remaining_percentage(self) -> None:
         html = self._eval(
             "h.renderUsageRingSvg({icon: 'gemini', rings: [{remaining: 100, level: 'ok'}]})"
@@ -332,7 +366,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         )
         match = re.search(r'stroke-dashoffset="([0-9.]+)"', html)
         self.assertIsNotNone(match)
-        self.assertAlmostEqual(float(match.group(1)), (2 * 3.141592653589793 * 14.5) / 2, places=2)
+        self.assertAlmostEqual(float(match.group(1)), (2 * 3.141592653589793 * 15.5) / 2, places=2)
 
     # ---------------------------------------------------------- rings strip
 
@@ -447,7 +481,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn("<span>Uso</span>", html)
         self.assertIn('class="usage-popover-account"', html)
         self.assertIn('class="usage-popover-account-title">Gemini · Cuenta 1</span>', html)
-        self.assertIn('width="16"', html)
+        self.assertIn('width="18"', html)
 
         self.assertIn('class="usage-popover-group"', html)
         self.assertIn('class="usage-popover-group-title">Gemini Models</div>', html)
