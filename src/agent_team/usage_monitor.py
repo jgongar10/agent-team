@@ -117,15 +117,6 @@ _COOLDOWN_KEYS = (
     "in_cooldown",
     "cooling_down",
 )
-_RESET_KEYS = (
-    "resets_at",
-    "reset_at",
-    "cooldown_until",
-    "rate_limited_until",
-    "retry_after_until",
-    "next_reset",
-    "next_reset_at",
-)
 _SESSION_KEYS = (
     "relay_session",
     "session_id",
@@ -164,6 +155,11 @@ def _coerce_int(value: Any, default: int = 0) -> int:
     if number is None:
         return default
     return int(round(number))
+
+
+def _optional_int(value: Any) -> int | None:
+    """Coerce an optional count, preserving ``None`` and clamping negatives."""
+    return None if value is None else max(0, _coerce_int(value, 0))
 
 
 def _first_number(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | float | None:
@@ -350,27 +346,24 @@ def _normalize_group_name(raw_group: str) -> str:
     return name
 
 
-def _window_ring_id(window: dict[str, Any], index: int) -> str:
+def _window_ring_id(window: dict[str, Any]) -> str:
     if _is_weekly(window):
-        base = "weekly"
-    elif _is_five_hour(window):
-        base = "5h"
-    else:
-        base = re.sub(r"[^a-z0-9]+", "_", str(window.get("label") or "window").lower()).strip("_")
-        base = base or "window"
-    return f"{base}_{index}" if index else base
+        return "weekly"
+    if _is_five_hour(window):
+        return "5h"
+    label = str(window.get("label") or "window").lower()
+    return re.sub(r"[^a-z0-9]+", "_", label).strip("_") or "window"
 
 
 def _ring_from_window(
     window: dict[str, Any],
-    index: int = 0,
     now: float | None = None,
 ) -> dict[str, Any]:
     remaining = window.get("remaining")
     if remaining is not None:
         remaining = int(remaining)
     return {
-        "id": _window_ring_id(window, index),
+        "id": _window_ring_id(window),
         "label": str(window.get("label") or "Cuota"),
         "remaining": remaining,
         "resets_at": format_reset_countdown(str(window.get("resets_at") or ""), now=now),
@@ -476,13 +469,14 @@ def _clean_account_name(provider: str, raw_label: Any, index: int) -> str:
         "gemini api",
         "opencode",
         "opencode cli",
+        "principal",
+        "default",
+        "cuenta principal",
+        "default account",
+        "cuenta 1",
     }
-    if provider in ("antigravity", "opencode"):
-        generic.update(
-            {"principal", "default", "cuenta principal", "default account", "cuenta 1"}
-        )
     if text.casefold() in generic:
-        return "" if provider == "opencode" else f"Cuenta {index + 1}"
+        return f"Cuenta {index + 1}"
     return text
 
 
@@ -601,15 +595,9 @@ def _normalize_live(raw: Any, fallback: dict[str, Any] | None = None) -> dict[st
             input_tokens + output_tokens + thinking_tokens,
         ),
         "relay_session": str(source.get("relay_session") or ""),
-        "relay_used": None
-        if source.get("relay_used") is None
-        else max(0, _coerce_int(source.get("relay_used"), 0)),
-        "relay_limit": None
-        if source.get("relay_limit") is None
-        else max(0, _coerce_int(source.get("relay_limit"), 0)),
-        "relay_remaining": None
-        if source.get("relay_remaining") is None
-        else max(0, _coerce_int(source.get("relay_remaining"), 0)),
+        "relay_used": _optional_int(source.get("relay_used")),
+        "relay_limit": _optional_int(source.get("relay_limit")),
+        "relay_remaining": _optional_int(source.get("relay_remaining")),
     }
 
 
@@ -648,7 +636,7 @@ def _relay_metrics(
             if isinstance(nested, dict):
                 status = {**status, **nested}
 
-    installed = bool(status.get("installed", False)) if status else False
+    installed = bool(status.get("installed", False))
     if "active" in status:
         connected = bool(status.get("active"))
     elif "installed" in status:
@@ -699,47 +687,26 @@ def _relay_metrics(
         or any(token in text for token in ("warn", "error", "fail", "degraded"))
         or str(status.get("proxy_ok", True)).lower() == "false"
     )
-    resets_at = _first_text(status, _RESET_KEYS)
-
+    # Percent-only payloads keep reporting counters verbatim; the IP ring no
+    # longer renders a request percentage, but the counter math stays intact.
+    reports_percent = (
+        _first_number(status, _PERCENT_KEYS) is not None
+        or _first_number(status, _USED_PERCENT_KEYS) is not None
+    )
     limit = _first_number(status, _LIMIT_KEYS)
     remaining = _first_number(status, _REMAINING_KEYS)
     used = _first_number(status, _USED_KEYS)
-    percent = _first_number(status, _PERCENT_KEYS)
-    used_percent = _first_number(status, _USED_PERCENT_KEYS)
-
-    if percent is not None:
-        percent_value = _parse_percent(percent)
-    elif used_percent is not None and _coerce_number(used_percent) is not None:
-        percent_value = _parse_percent(max(0.0, 100.0 - float(_coerce_number(used_percent) or 0.0)))
-    elif limit is not None and float(limit) > 0 and remaining is not None:
-        percent_value = int(round(max(0.0, min(100.0, float(remaining) / float(limit) * 100.0))))
-    elif limit is not None and float(limit) > 0 and used is not None:
-        remaining = max(0.0, float(limit) - float(used))
-        percent_value = int(round(max(0.0, min(100.0, float(remaining) / float(limit) * 100.0))))
-    elif limit is not None and float(limit) > 0:
-        remaining = float(limit)
-        percent_value = 100
-    elif remaining is not None and float(remaining) == 0.0:
-        percent_value = 0
-    else:
-        percent_value = None
-
-    if exhausted:
-        percent_value = 0
-
-    if percent_value is not None:
-        level = level_for_remaining(percent_value)
-    elif not connected:
-        level = "muted"
-    elif cooldown:
-        percent_value = 25
-        level = "warn"
-    elif warning:
-        percent_value = 30
-        level = "warn"
-    else:
-        percent_value = 100
-        level = "ok"
+    if (
+        remaining is None
+        and not reports_percent
+        and limit is not None
+        and float(limit) > 0
+    ):
+        remaining = (
+            max(0.0, float(limit) - float(used))
+            if used is not None
+            else float(limit)
+        )
 
     relay_limit = None if limit is None else max(0, int(round(float(limit))))
     if remaining is not None:
@@ -778,11 +745,6 @@ def _relay_metrics(
     return {
         "installed": installed,
         "connected": connected,
-        "percent": percent_value,
-        "level": level,
-        "resets_at": resets_at,
-        "capacity": capacity,
-        "free_blocks": free_blocks,
         "ip_percent": ip_percent,
         "ip_level": ip_level,
         "ip_blocks_text": ip_blocks_text,
@@ -812,13 +774,8 @@ def _format_total_tokens(total: Any) -> str:
     return f"{text}M tokens"
 
 
-def _opencode_groups(
-    relay: dict[str, Any],
-    live: dict[str, Any],
-    ring: dict[str, Any],
-) -> list[dict[str, Any]]:
+def _opencode_groups(live: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the single OpenCode relay group with only the worker token total."""
-    del relay, ring
     total_tokens = max(0, _coerce_int(live.get("worker_tokens"), 0))
     return [
         {
@@ -852,18 +809,16 @@ def build_usage_snapshot(
     with Antigravity first.
     """
     ts = float(now) if now is not None else time.time()
-    indexed: list[tuple[int, int, dict[str, Any]]] = []
-    for index, item in enumerate(_account_entries(accounts)):
+    ordered: list[tuple[int, dict[str, Any]]] = []
+    for item in _account_entries(accounts):
         provider = str(item.get("provider") or "").strip().lower()
-        if provider not in FOCUS_PROVIDERS:
-            continue
-        order = FOCUS_PROVIDERS.index(provider)
-        indexed.append((order, index, item))
-    indexed.sort(key=lambda row: (row[0], row[1]))
+        if provider in FOCUS_PROVIDERS:
+            ordered.append((FOCUS_PROVIDERS.index(provider), item))
+    ordered.sort(key=lambda row: row[0])
 
     result: list[dict[str, Any]] = []
     seen_by_provider: dict[str, int] = {provider: 0 for provider in FOCUS_PROVIDERS}
-    for order, _index, item in indexed:
+    for order, item in ordered:
         provider = FOCUS_PROVIDERS[order]
         seen_by_provider[provider] += 1
         account_id = str(item.get("id") or f"{provider}:default").strip() or f"{provider}:default"
@@ -938,7 +893,7 @@ def build_usage_snapshot(
                 "level": str(relay.get("ip_level") or "muted"),
             }
             rings = [ring]
-            groups = _opencode_groups(relay, live, ring)
+            groups = _opencode_groups(live)
 
         result.append(
             {
