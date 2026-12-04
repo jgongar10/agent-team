@@ -421,6 +421,20 @@
     return String(Math.round(num));
   }
 
+  // Mirror usage_monitor._format_total_tokens so cached/legacy payloads and the
+  // live backend always render the same worker token figure.
+  function formatUsageTotalTokens(total) {
+    const raw = Number(total);
+    const value = Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+    if (value < 1000) return `${value} tokens`;
+    if (value < 999950) {
+      const text = (value / 1000).toFixed(1).replace(/0+$/, "").replace(/\.$/, "");
+      return `${text}k tokens`;
+    }
+    const text = (value / 1e6).toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+    return `${text}M tokens`;
+  }
+
   function formatSvgNumber(value) {
     return String(Math.round(Number(value) * 100) / 100);
   }
@@ -702,6 +716,42 @@
     return `En vivo: ${parts.join(" · ")}`;
   }
 
+  function opencodeWorkerTokensText(groups, live) {
+    const windows = [];
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const rawWindow of usageGroupWindows(group)) {
+        const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
+        const label = String(win.label || win.raw_window || win.window || "");
+        windows.push({ win, tokenLabel: /tokens?/i.test(label) });
+      }
+    }
+    // Token-labelled windows always win over unrelated legacy rows.
+    windows.sort((a, b) => Number(b.tokenLabel) - Number(a.tokenLabel));
+
+    for (const entry of windows) {
+      const text = String(entry.win.value_text ?? "").trim();
+      if (text) return text;
+    }
+    for (const entry of windows) {
+      const rawTotal = entry.win.total_tokens;
+      if (rawTotal == null || rawTotal === "") continue;
+      const total = Number(rawTotal);
+      if (Number.isFinite(total)) return formatUsageTotalTokens(total);
+    }
+
+    const liveInfo = live && typeof live === "object" ? live : {};
+    const rawWorker = liveInfo.worker_tokens;
+    if (rawWorker != null && rawWorker !== "") {
+      const worker = Number(rawWorker);
+      if (Number.isFinite(worker)) return formatUsageTotalTokens(worker);
+    }
+    const summed = ["input_tokens", "output_tokens", "thinking_tokens"].reduce((sum, key) => {
+      const value = Number(liveInfo[key]);
+      return sum + (Number.isFinite(value) ? value : 0);
+    }, 0);
+    return formatUsageTotalTokens(summed);
+  }
+
   function renderUsagePopoverHtml(account) {
     const acc = account && typeof account === "object" ? account : {};
     const icon = usageAccountIcon(acc);
@@ -714,41 +764,53 @@
       if (!title || /^principal$/i.test(title)) title = "OpenCode";
     }
     const groups = Array.isArray(acc.groups) ? acc.groups : [];
-    const rows = [];
+    let body;
 
-    for (const group of groups) {
-      const windows = usageGroupWindows(group);
-      const items = [];
-      for (const rawWindow of windows) {
-        const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
-        const label = formatUsageWindowLabel(win.label || win.raw_window || win.window || "");
-        // Metric-only windows (for example the total worker tokens of the
-        // opencode-relay) carry a text value and no quota, so they must not
-        // render an empty progress bar.
-        if (win.metric_only === true || (win.remaining == null && win.value_text)) {
-          const valueText = String(win.value_text ?? "").trim() || usageWindowStatus(acc, win);
+    if (isOpenCode) {
+      // OpenCode always exposes a single aggregated worker-token metric. Older
+      // cached payloads may still carry Sesión/Peticiones rows (or omit the
+      // metric entirely); ignore them and never fall back to the connection
+      // status ("Conectada"), which is not a token count.
+      const tokensText = opencodeWorkerTokensText(groups, acc.live);
+      body =
+        `<div class="usage-popover-group"><div class="usage-popover-group-title">opencode-relay</div>` +
+        `<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens workers</span>` +
+        `<span class="usage-popover-metric-val">${esc(tokensText)}</span></div></div>`;
+    } else {
+      const rows = [];
+      for (const group of groups) {
+        const windows = usageGroupWindows(group);
+        const items = [];
+        for (const rawWindow of windows) {
+          const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
+          const label = formatUsageWindowLabel(win.label || win.raw_window || win.window || "");
+          // Metric-only windows (for example the total worker tokens of the
+          // opencode-relay) carry a text value and no quota, so they must not
+          // render an empty progress bar.
+          if (win.metric_only === true || (win.remaining == null && win.value_text)) {
+            const valueText = String(win.value_text ?? "").trim() || usageWindowStatus(acc, win);
+            items.push(
+              `<div class="usage-popover-metric-row"><span class="usage-popover-window">${esc(label)}</span><span class="usage-popover-metric-val">${esc(valueText)}</span></div>`
+            );
+            continue;
+          }
+          const pct = usagePercent(win.remaining);
+          const level = normalizeUsageLevel(win.level, pct);
+          const pctText = pct == null ? usageWindowStatus(acc, win) : `${formatUsagePercent(pct)} % restante`;
+          const width = pct == null ? 0 : pct;
+          const reset = formatUsageResetLabel(win.resets_at || win.reset || "");
           items.push(
-            `<div class="usage-popover-metric-row"><span class="usage-popover-window">${esc(label)}</span><span class="usage-popover-metric-val">${esc(valueText)}</span></div>`
+            `<div class="usage-popover-row"><span class="usage-popover-window">${esc(label)}</span><div class="usage-bar-track"><div class="usage-bar-fill level-${level}" style="width: ${formatUsagePercent(width)}%"></div></div><span class="usage-popover-pct level-${level}">${esc(pctText)}</span><span class="usage-popover-reset">${esc(reset)}</span></div>`
           );
-          continue;
         }
-        const pct = usagePercent(win.remaining);
-        const level = normalizeUsageLevel(win.level, pct);
-        const pctText = pct == null ? usageWindowStatus(acc, win) : `${formatUsagePercent(pct)} % restante`;
-        const width = pct == null ? 0 : pct;
-        const reset = formatUsageResetLabel(win.resets_at || win.reset || "");
-        items.push(
-          `<div class="usage-popover-row"><span class="usage-popover-window">${esc(label)}</span><div class="usage-bar-track"><div class="usage-bar-fill level-${level}" style="width: ${formatUsagePercent(width)}%"></div></div><span class="usage-popover-pct level-${level}">${esc(pctText)}</span><span class="usage-popover-reset">${esc(reset)}</span></div>`
+        rows.push(
+          `<div class="usage-popover-group"><div class="usage-popover-group-title">${esc(formatUsageGroupLabel(usageGroupTitle(group)))}</div>${items.join("")}</div>`
         );
       }
-      rows.push(
-        `<div class="usage-popover-group"><div class="usage-popover-group-title">${esc(formatUsageGroupLabel(usageGroupTitle(group)))}</div>${items.join("")}</div>`
-      );
+      body = rows.length
+        ? rows.join("")
+        : `<div class="usage-popover-empty">${esc(acc.detail || acc.status_label || "Sin datos de uso disponibles.")}</div>`;
     }
-
-    const body = rows.length
-      ? rows.join("")
-      : `<div class="usage-popover-empty">${esc(acc.detail || acc.status_label || "Sin datos de uso disponibles.")}</div>`;
 
     let live = "";
     // OpenCode shows the relay panel with the aggregated worker tokens only;
@@ -903,6 +965,7 @@
     usageLevelFromRemaining,
     formatUsageWindowLabel,
     formatUsageGroupLabel,
+    formatUsageTotalTokens,
     formatUsageResetLabel,
     renderProviderIconSvg,
     renderUsageRingSvg,
