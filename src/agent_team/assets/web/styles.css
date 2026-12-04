@@ -3185,6 +3185,7 @@ span.composer-att-thumb {
   width: 20px;
   height: 20px;
   pointer-events: none;
+  shape-rendering: geometricPrecision;
 }
 .settings-gear-btn:hover {
   background: rgba(255, 255, 255, 0.08);
@@ -3208,6 +3209,7 @@ span.composer-att-thumb {
   height: 34px;
   overflow: visible;
   pointer-events: none;
+  shape-rendering: geometricPrecision;
 }
 .usage-ring-track {
   fill: none;
