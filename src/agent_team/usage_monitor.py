@@ -50,6 +50,7 @@ _LIVE_KEYS = {
     "input_tokens",
     "output_tokens",
     "thinking_tokens",
+    "worker_tokens",
     "relay_session",
     "relay_used",
     "relay_limit",
@@ -476,10 +477,12 @@ def _clean_account_name(provider: str, raw_label: Any, index: int) -> str:
         "opencode",
         "opencode cli",
     }
-    if provider == "antigravity":
-        generic.update({"principal", "default", "cuenta principal", "default account"})
+    if provider in ("antigravity", "opencode"):
+        generic.update(
+            {"principal", "default", "cuenta principal", "default account", "cuenta 1"}
+        )
     if text.casefold() in generic:
-        return f"Cuenta {index + 1}"
+        return "" if provider == "opencode" else f"Cuenta {index + 1}"
     return text
 
 
@@ -509,10 +512,74 @@ def _infer_live_provider(mapping: dict[str, Any]) -> str | None:
         provider = _provider_from_value(mapping.get(key))
         if provider:
             return provider
-    for key in ("sender_label", "agent_id", "model", "label", "name"):
+    for key in (
+        "sender_label",
+        "agent_id",
+        "sender_id",
+        "spec_name",
+        "model",
+        "label",
+        "name",
+    ):
         provider = _provider_from_value(mapping.get(key))
         if provider:
             return provider
+    return None
+
+
+def _agent_role_hint(payload: dict[str, Any], agent_id: str) -> str:
+    """Infer a coarse role from explicit fields or the agent identifier."""
+    for key in ("role", "sender_role", "agent_role"):
+        role = str(payload.get(key) or "").strip().casefold()
+        if role:
+            return role
+    lower = agent_id.strip().casefold()
+    if not lower:
+        return ""
+    if lower.startswith("task:scout") or lower.startswith("scout"):
+        return "scout"
+    if lower.startswith("task") or lower.startswith("worker"):
+        return "task"
+    if lower.startswith("lead"):
+        return "lead"
+    if "reviewer" in lower or "review" in lower:
+        return "reviewer"
+    if "escalator" in lower:
+        return "escalator"
+    if lower in ("spec", "judge"):
+        return lower
+    return ""
+
+
+def _fallback_provider_for_usage(
+    payload: dict[str, Any],
+    agent_id: str,
+) -> str | None:
+    """Attribute ambiguous scheduler events without ever feeding Gemini leads.
+
+    Scheduler payloads (``agent_stream`` / ``team_note``) carry only an agent id,
+    so when no explicit provider or registration mapping exists we fall back to
+    the role convention: lead/reviewer/escalator/spec/judge belong to Gemini and
+    task/scout/worker agents belong to OpenCode.
+    """
+    role = _agent_role_hint(payload, agent_id)
+    if role in ("lead", "reviewer", "escalator", "spec", "judge"):
+        return "antigravity"
+    if role in ("worker", "task", "scout"):
+        return "opencode"
+    return None
+
+
+def _usage_from_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract usage from flat events and nested ``agent_stream`` events."""
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        return usage
+    event = payload.get("event")
+    if isinstance(event, dict):
+        nested = event.get("usage")
+        if isinstance(nested, dict):
+            return nested
     return None
 
 
@@ -520,12 +587,19 @@ def _normalize_live(raw: Any, fallback: dict[str, Any] | None = None) -> dict[st
     source = dict(fallback or {})
     if isinstance(raw, dict):
         source.update(raw)
+    input_tokens = max(0, _coerce_int(source.get("input_tokens"), 0))
+    output_tokens = max(0, _coerce_int(source.get("output_tokens"), 0))
+    thinking_tokens = max(0, _coerce_int(source.get("thinking_tokens"), 0))
     return {
         "active": bool(source.get("active", False)),
         "requests": max(0, _coerce_int(source.get("requests"), 0)),
-        "input_tokens": max(0, _coerce_int(source.get("input_tokens"), 0)),
-        "output_tokens": max(0, _coerce_int(source.get("output_tokens"), 0)),
-        "thinking_tokens": max(0, _coerce_int(source.get("thinking_tokens"), 0)),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "thinking_tokens": thinking_tokens,
+        "worker_tokens": max(
+            _coerce_int(source.get("worker_tokens"), 0),
+            input_tokens + output_tokens + thinking_tokens,
+        ),
         "relay_session": str(source.get("relay_session") or ""),
         "relay_used": None
         if source.get("relay_used") is None
@@ -569,9 +643,10 @@ def _relay_metrics(
     status: dict[str, Any] = {}
     if isinstance(relay_status, dict):
         status = dict(relay_status)
-        nested = status.get("relay")
-        if isinstance(nested, dict):
-            status = {**status, **nested}
+        for nested_key in ("relay", "stats"):
+            nested = status.get(nested_key)
+            if isinstance(nested, dict):
+                status = {**status, **nested}
 
     installed = bool(status.get("installed", False)) if status else False
     if "active" in status:
@@ -581,12 +656,37 @@ def _relay_metrics(
     else:
         connected = bool(status)
 
+    # OpenCode rotates through a pool of available /64 blocks. The circular
+    # indicator is calibrated against that pool (256 IPs by default), not
+    # against request counts: a full pool renders at 100% and drains as blocks
+    # are burnt.
+    capacity_value = _coerce_int(status.get("capacity"), 256)
+    capacity = capacity_value if capacity_value > 0 else 256
+    free_blocks_value = _coerce_number(status.get("free_blocks"))
+    burnt_blocks_value = _coerce_number(status.get("burnt_blocks"))
+    if free_blocks_value is not None:
+        free_blocks: int | None = max(0, int(round(free_blocks_value)))
+    elif burnt_blocks_value is not None:
+        free_blocks = max(0, capacity - int(round(burnt_blocks_value)))
+    else:
+        free_blocks = None
+    ip_blocks_text = f"{free_blocks}/{capacity} IPs" if free_blocks is not None else ""
+
     text = " ".join(
         str(status.get(key) or "")
         for key in ("status", "state", "health", "detail", "error", "last_error", "message", "reason")
     ).casefold()
     if any(token in text for token in ("disconnected", "offline", "not running", "unavailable")):
         connected = False
+
+    if connected and free_blocks is not None:
+        ip_percent: int | None = int(
+            round(max(0, min(free_blocks, capacity)) / capacity * 100)
+        )
+        ip_level = level_for_remaining(ip_percent)
+    else:
+        ip_percent = None
+        ip_level = "muted"
     exhausted = any(_truthy(status.get(key)) for key in _EXHAUSTED_KEYS) or any(
         token in text
         for token in ("429", "quotaexceeded", "quota exceeded", "usage limit", "exhausted", "freeusagelimit")
@@ -681,6 +781,11 @@ def _relay_metrics(
         "percent": percent_value,
         "level": level,
         "resets_at": resets_at,
+        "capacity": capacity,
+        "free_blocks": free_blocks,
+        "ip_percent": ip_percent,
+        "ip_level": ip_level,
+        "ip_blocks_text": ip_blocks_text,
         "relay_limit": relay_limit,
         "relay_remaining": relay_remaining,
         "relay_used": relay_used,
@@ -693,18 +798,18 @@ def _relay_metrics(
     }
 
 
-def _format_tokens(live: dict[str, Any]) -> str:
-    total = (
-        int(live.get("input_tokens") or 0)
-        + int(live.get("output_tokens") or 0)
-        + int(live.get("thinking_tokens") or 0)
-    )
-    return (
-        f"Entrada {int(live.get('input_tokens') or 0):,} · "
-        f"Salida {int(live.get('output_tokens') or 0):,} · "
-        f"Pensamiento {int(live.get('thinking_tokens') or 0):,} "
-        f"({total:,} tokens)"
-    ).replace(",", ".")
+def _format_total_tokens(total: Any) -> str:
+    """Format a worker token total compactly (``842``, ``12.4k``, ``1.25M``)."""
+    value = max(0, _coerce_int(total, 0))
+    if value < 1_000:
+        return f"{value} tokens"
+    if value < 999_950:
+        scaled = value / 1_000
+        text = f"{scaled:.1f}".rstrip("0").rstrip(".")
+        return f"{text}k tokens"
+    scaled = value / 1_000_000
+    text = f"{scaled:.2f}".rstrip("0").rstrip(".")
+    return f"{text}M tokens"
 
 
 def _opencode_groups(
@@ -712,45 +817,23 @@ def _opencode_groups(
     live: dict[str, Any],
     ring: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    session = str(relay.get("relay_session") or live.get("relay_session") or "").strip()
-    used = relay.get("relay_used")
-    limit = relay.get("relay_limit")
-    if limit is not None and used is not None:
-        request_text = f"{used}/{limit} peticiones"
-    elif used is not None:
-        request_text = f"{used} peticiones usadas"
-    else:
-        request_text = f"{int(live.get('requests') or 0)} peticiones live"
-
-    level = str(ring.get("level") or "muted")
-    remaining = ring.get("remaining")
-    resets_at = str(ring.get("resets_at") or "")
-
+    """Return the single OpenCode relay group with only the worker token total."""
+    del relay, ring
+    total_tokens = max(0, _coerce_int(live.get("worker_tokens"), 0))
     return [
         {
-            "name": "OpenCode Relay",
+            "name": "opencode-relay",
             "windows": [
                 {
-                    "label": "Sesión",
-                    "raw_window": session or "Sin sesión activa",
-                    "remaining": remaining,
-                    "resets_at": resets_at,
-                    "level": level,
-                },
-                {
-                    "label": "Peticiones",
-                    "raw_window": request_text,
-                    "remaining": remaining,
-                    "resets_at": resets_at,
-                    "level": level,
-                },
-                {
-                    "label": "Tokens",
-                    "raw_window": _format_tokens(live),
+                    "label": "Tokens workers",
+                    "raw_window": "worker_tokens",
                     "remaining": None,
                     "resets_at": "",
-                    "level": "muted",
-                },
+                    "level": "ok",
+                    "metric_only": True,
+                    "value_text": _format_total_tokens(total_tokens),
+                    "total_tokens": total_tokens,
+                }
             ],
         }
     ]
@@ -788,12 +871,18 @@ def build_usage_snapshot(
         email = (
             str(item.get("email") or "").strip() if provider == "antigravity" else ""
         )
-        account_name = email or _clean_account_name(
-            provider,
-            item.get("label") or item.get("account_label"),
-            max(0, account_number - 1),
-        )
-        label = f"{_PROVIDER_HEADINGS[provider]} · {account_name}"
+        if provider == "opencode":
+            # OpenCode is a single relay account: never render "· Principal" or
+            # any synthetic account suffix.
+            account_name = ""
+            label = "OpenCode"
+        else:
+            account_name = email or _clean_account_name(
+                provider,
+                item.get("label") or item.get("account_label"),
+                max(0, account_number - 1),
+            )
+            label = f"{_PROVIDER_HEADINGS[provider]} · {account_name}"
 
         select_live = _select_live_telemetry(live_telemetry, provider, account_id)
         live = _normalize_live(item.get("live"))
@@ -841,26 +930,13 @@ def build_usage_snapshot(
                 detail = str(relay.get("detail") or detail)
             elif not status_label:
                 status_label = relay_label or "Sin sesión"
-            if relay.get("percent") is not None:
-                ring = {
-                    "id": "relay_quota",
-                    "label": "Cuota",
-                    "remaining": int(relay["percent"]),
-                    "resets_at": format_reset_countdown(
-                        str(relay.get("resets_at") or ""), now=ts
-                    ),
-                    "level": str(relay.get("level") or level_for_remaining(relay["percent"])),
-                }
-            else:
-                ring = {
-                    "id": "relay_status",
-                    "label": "Estado",
-                    "remaining": None,
-                    "resets_at": format_reset_countdown(
-                        str(relay.get("resets_at") or ""), now=ts
-                    ),
-                    "level": str(relay.get("level") or "muted"),
-                }
+            ring = {
+                "id": "relay_ips",
+                "label": "IPs disponibles",
+                "remaining": relay.get("ip_percent"),
+                "resets_at": str(relay.get("ip_blocks_text") or ""),
+                "level": str(relay.get("ip_level") or "muted"),
+            }
             rings = [ring]
             groups = _opencode_groups(relay, live, ring)
 
@@ -921,7 +997,7 @@ class UsageMonitor:
             provider: _normalize_live(None) for provider in FOCUS_PROVIDERS
         }
         self._agent_providers: dict[str, str] = {}
-        self._usage_seen: dict[str, tuple[int, int, int]] = {}
+        self._usage_seen: dict[str, dict[str, int]] = {}
         self._active_agents: dict[str, set[str]] = {provider: set() for provider in FOCUS_PROVIDERS}
         self._active_runs: set[tuple[str, str | None]] = set()
 
@@ -1109,13 +1185,24 @@ class UsageMonitor:
         if event_type in ("agent_registered", "agent_context"):
             self._learn_agent_provider(payload)
             return
-        if event_type not in ("agent_status", "run_status", "chat_message", "usage"):
+        if event_type not in (
+            "agent_status",
+            "agent_stream",
+            "team_note",
+            "run_status",
+            "chat_message",
+            "usage",
+        ):
             return
 
         with self._lock:
             before = self._live_state_key_locked()
             if event_type == "agent_status":
                 self._on_agent_status_locked(payload)
+            elif event_type == "agent_stream":
+                self._on_agent_stream_locked(payload)
+            elif event_type == "team_note":
+                self._on_team_note_locked(payload)
             elif event_type == "run_status":
                 self._on_run_status_locked(payload)
             elif event_type in ("chat_message", "usage"):
@@ -1135,14 +1222,19 @@ class UsageMonitor:
                 self._agent_providers[agent_id] = provider
 
     def _provider_for_payload_locked(self, payload: dict[str, Any]) -> str | None:
-        provider = _infer_live_provider(payload)
-        if provider:
-            agent_id = str(payload.get("agent_id") or payload.get("sender_id") or "")
-            if agent_id:
-                self._agent_providers[agent_id] = provider
-            return provider
         agent_id = str(payload.get("agent_id") or payload.get("sender_id") or "")
-        return self._agent_providers.get(agent_id)
+        provider = _infer_live_provider(payload)
+        if provider is None:
+            event = payload.get("event")
+            if isinstance(event, dict):
+                provider = _infer_live_provider(event)
+        if provider is None:
+            provider = self._agent_providers.get(agent_id)
+        if provider is None:
+            provider = _fallback_provider_for_usage(payload, agent_id)
+        if agent_id and provider:
+            self._agent_providers[agent_id] = provider
+        return provider
 
     def _is_provider_active_locked(self, provider: str) -> bool:
         if self._active_agents[provider]:
@@ -1190,10 +1282,24 @@ class UsageMonitor:
                     row for row in self._active_runs if row[0] != run_id
                 }
 
+    def _on_agent_stream_locked(self, payload: dict[str, Any]) -> None:
+        """Process scheduler ``agent_stream`` events (usage lives under ``event``)."""
+        agent_id = str(payload.get("agent_id") or payload.get("sender_id") or "")
+        provider = self._provider_for_payload_locked(payload)
+        self._apply_usage_locked(payload, agent_id, provider)
+
+    def _on_team_note_locked(self, payload: dict[str, Any]) -> None:
+        """Process final ``team_note`` usage emitted after an agent completes."""
+        sender_id = str(payload.get("sender_id") or payload.get("agent_id") or "")
+        provider = self._provider_for_payload_locked(payload)
+        self._apply_usage_locked(payload, sender_id, provider)
+
     def _on_chat_message_locked(self, payload: dict[str, Any]) -> None:
         sender_id = str(payload.get("sender_id") or payload.get("agent_id") or "")
-        provider = self._provider_for_payload_locked(payload) or "opencode"
-        live = self._telemetry[provider]
+        provider = self._provider_for_payload_locked(payload)
+        # Requests remain visible for compatibility, but token attribution stays
+        # strict: unknown senders are never guessed into OpenCode.
+        live = self._telemetry[provider or "opencode"]
         live["requests"] = max(0, _coerce_int(live.get("requests"), 0) + 1)
         self._apply_usage_locked(payload, sender_id, provider)
 
@@ -1203,34 +1309,69 @@ class UsageMonitor:
         agent_id: str,
         provider: str | None,
     ) -> None:
-        usage = payload.get("usage")
+        usage = _usage_from_payload(payload)
         if not isinstance(usage, dict):
             return
         keys = _TOKEN_INPUT_KEYS + _TOKEN_OUTPUT_KEYS + _TOKEN_THINKING_KEYS
-        if not any(key in usage for key in keys):
+        if not any(key in usage for key in keys) and "total_tokens" not in usage:
             return
 
-        target_provider = provider or self._agent_providers.get(agent_id) or "opencode"
-        current = (
-            _first_usage_value(usage, _TOKEN_INPUT_KEYS),
-            _first_usage_value(usage, _TOKEN_OUTPUT_KEYS),
-            _first_usage_value(usage, _TOKEN_THINKING_KEYS),
-        )
-        current = tuple(max(0, value) for value in current)
-        usage_key = f"{target_provider}:{agent_id or 'anonymous'}"
-        previous = self._usage_seen.get(usage_key)
-        if previous == current:
+        target_provider = provider or self._agent_providers.get(agent_id)
+        if target_provider not in FOCUS_PROVIDERS:
+            target_provider = _fallback_provider_for_usage(payload, agent_id)
+        if target_provider not in FOCUS_PROVIDERS:
             return
-        if previous is None or any(cur < prev for cur, prev in zip(current, previous)):
-            delta = current
+
+        input_tokens = max(0, _first_usage_value(usage, _TOKEN_INPUT_KEYS))
+        output_tokens = max(0, _first_usage_value(usage, _TOKEN_OUTPUT_KEYS))
+        thinking_tokens = max(0, _first_usage_value(usage, _TOKEN_THINKING_KEYS))
+        component_total = input_tokens + output_tokens + thinking_tokens
+        reported_total = (
+            max(0, _coerce_int(usage.get("total_tokens"), 0))
+            if usage.get("total_tokens") is not None
+            else 0
+        )
+        total_tokens = max(component_total, reported_total)
+
+        task_id = str(payload.get("task_id") or "").strip()
+        identity = agent_id or task_id or "anonymous"
+        if task_id and task_id not in identity:
+            identity = f"{identity}|task:{task_id}"
+        usage_key = f"{target_provider}:{identity}"
+
+        current = {
+            "total": total_tokens,
+            "input": input_tokens,
+            "output": output_tokens,
+            "thinking": thinking_tokens,
+        }
+        previous = self._usage_seen.get(usage_key)
+        if previous is None or total_tokens < int(previous.get("total", 0)):
+            # First observation, or a fresh invocation reusing an agent/role id:
+            # count the full snapshot instead of regressing the accumulated total.
+            delta = dict(current)
         else:
-            delta = tuple(cur - prev for cur, prev in zip(current, previous))
+            delta = {
+                "total": total_tokens - int(previous.get("total", 0)),
+                "input": max(0, input_tokens - int(previous.get("input", 0))),
+                "output": max(0, output_tokens - int(previous.get("output", 0))),
+                "thinking": max(0, thinking_tokens - int(previous.get("thinking", 0))),
+            }
         self._usage_seen[usage_key] = current
 
         live = self._telemetry[target_provider]
-        live["input_tokens"] = max(0, _coerce_int(live.get("input_tokens"), 0) + delta[0])
-        live["output_tokens"] = max(0, _coerce_int(live.get("output_tokens"), 0) + delta[1])
-        live["thinking_tokens"] = max(0, _coerce_int(live.get("thinking_tokens"), 0) + delta[2])
+        live["input_tokens"] = max(
+            0, _coerce_int(live.get("input_tokens"), 0) + delta["input"]
+        )
+        live["output_tokens"] = max(
+            0, _coerce_int(live.get("output_tokens"), 0) + delta["output"]
+        )
+        live["thinking_tokens"] = max(
+            0, _coerce_int(live.get("thinking_tokens"), 0) + delta["thinking"]
+        )
+        live["worker_tokens"] = max(
+            0, _coerce_int(live.get("worker_tokens"), 0) + delta["total"]
+        )
 
     # ------------------------------------------------------------ debounce/poll
 

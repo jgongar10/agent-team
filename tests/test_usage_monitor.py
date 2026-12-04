@@ -403,8 +403,8 @@ class UsageSnapshotTests(unittest.TestCase):
             "installed": True,
             "active": True,
             "proxy_ok": True,
-            "capacity": 100,
-            "free_blocks": 73,
+            "capacity": 256,
+            "free_blocks": 253,
             "requests": 27,
             "session_id": "ses_live_123",
             "resets_at": "2026-12-03T21:00",
@@ -423,35 +423,140 @@ class UsageSnapshotTests(unittest.TestCase):
 
         self.assertEqual(account["provider"], "opencode")
         self.assertEqual(account["icon"], "opencode")
-        self.assertEqual(account["label"], "OpenCode · Principal")
-        self.assertEqual(account["rings"][0]["label"], "Cuota")
-        self.assertEqual(account["rings"][0]["remaining"], 73)
-        self.assertEqual(account["rings"][0]["level"], "ok")
-        self.assertEqual(account["rings"][0]["resets_at"], "6 h")
+        self.assertEqual(account["label"], "OpenCode")
+        self.assertEqual(account["account_name"], "")
+
+        # The single ring tracks available /64 blocks out of the 256-IP pool.
+        self.assertEqual(len(account["rings"]), 1)
+        ring = account["rings"][0]
+        self.assertEqual(ring["id"], "relay_ips")
+        self.assertEqual(ring["label"], "IPs disponibles")
+        self.assertEqual(ring["remaining"], 99)
+        self.assertEqual(ring["level"], "ok")
+        self.assertEqual(ring["resets_at"], "253/256 IPs")
 
         self.assertTrue(account["live"]["active"])
         self.assertEqual(account["live"]["requests"], 4)
         self.assertEqual(account["live"]["input_tokens"], 1200)
         self.assertEqual(account["live"]["output_tokens"], 340)
         self.assertEqual(account["live"]["thinking_tokens"], 60)
+        self.assertEqual(account["live"]["worker_tokens"], 1600)
         self.assertEqual(account["live"]["relay_session"], "ses_live_123")
         self.assertEqual(account["live"]["relay_used"], 27)
-        self.assertEqual(account["live"]["relay_limit"], 100)
-        self.assertEqual(account["live"]["relay_remaining"], 73)
+        self.assertEqual(account["live"]["relay_limit"], 256)
+        self.assertEqual(account["live"]["relay_remaining"], 253)
 
+        # Exactly one group with one metric-only row: total worker tokens.
+        self.assertEqual([group["name"] for group in account["groups"]], ["opencode-relay"])
         windows = account["groups"][0]["windows"]
-        self.assertEqual([window["label"] for window in windows], ["Sesión", "Peticiones", "Tokens"])
-        self.assertEqual(windows[0]["raw_window"], "ses_live_123")
-        self.assertIn("27/100", windows[1]["raw_window"])
-        self.assertIn("1.200", windows[2]["raw_window"])
+        self.assertEqual(len(windows), 1)
+        window = windows[0]
+        self.assertEqual(
+            window,
+            {
+                "label": "Tokens workers",
+                "raw_window": "worker_tokens",
+                "remaining": None,
+                "resets_at": "",
+                "level": "ok",
+                "metric_only": True,
+                "value_text": "1.6k tokens",
+                "total_tokens": 1600,
+            },
+        )
+        labels = [item["label"] for item in windows]
+        self.assertNotIn("Sesión", labels)
+        self.assertNotIn("Peticiones", labels)
+
+    def test_opencode_label_is_always_plain(self) -> None:
+        for account_label in ("Principal", "principal", "default", "opencode", "Cuenta 1"):
+            with self.subTest(account_label=account_label):
+                snapshot = build_usage_snapshot(
+                    [_opencode_account(account_label=account_label)],
+                    {"installed": True, "active": True, "free_blocks": 256},
+                    now=_NOW,
+                )
+                account = snapshot["accounts"][0]
+                self.assertEqual(account["label"], "OpenCode")
+                self.assertEqual(account["account_name"], "")
+
+    def test_opencode_ring_uses_256_ip_pool_and_depletes_proportionally(self) -> None:
+        cases = (
+            (256, 100, "ok"),
+            (253, 99, "ok"),
+            (128, 50, "ok"),
+            (32, 12, "critical"),
+            (0, 0, "critical"),
+        )
+        for free_blocks, expected_percent, expected_level in cases:
+            with self.subTest(free_blocks=free_blocks):
+                snapshot = build_usage_snapshot(
+                    [_opencode_account()],
+                    {
+                        "installed": True,
+                        "active": True,
+                        "capacity": 256,
+                        "free_blocks": free_blocks,
+                    },
+                    now=_NOW,
+                )
+                ring = snapshot["accounts"][0]["rings"][0]
+                self.assertEqual(ring["id"], "relay_ips")
+                self.assertEqual(ring["label"], "IPs disponibles")
+                self.assertEqual(ring["remaining"], expected_percent)
+                self.assertEqual(ring["level"], expected_level)
+                self.assertEqual(ring["resets_at"], f"{free_blocks}/256 IPs")
+
+        # Missing capacity defaults to the maximum 256-IP pool.
+        defaulted = build_usage_snapshot(
+            [_opencode_account()],
+            {"installed": True, "active": True, "free_blocks": 256},
+            now=_NOW,
+        )
+        ring = defaulted["accounts"][0]["rings"][0]
+        self.assertEqual(ring["remaining"], 100)
+        self.assertEqual(ring["resets_at"], "256/256 IPs")
+
+        # burnt_blocks is enough to reconstruct free_blocks.
+        burnt = build_usage_snapshot(
+            [_opencode_account()],
+            {"installed": True, "active": True, "burnt_blocks": 3},
+            now=_NOW,
+        )
+        ring = burnt["accounts"][0]["rings"][0]
+        self.assertEqual(ring["remaining"], 99)
+        self.assertEqual(ring["resets_at"], "253/256 IPs")
+
+        inactive = build_usage_snapshot(
+            [_opencode_account()],
+            {
+                "installed": True,
+                "active": False,
+                "capacity": 256,
+                "free_blocks": 253,
+            },
+            now=_NOW,
+        )
+        inactive_ring = inactive["accounts"][0]["rings"][0]
+        self.assertIsNone(inactive_ring["remaining"])
+        self.assertEqual(inactive_ring["level"], "muted")
+
+        unknown = build_usage_snapshot(
+            [_opencode_account()],
+            {"installed": True, "active": True},
+            now=_NOW,
+        )
+        unknown_ring = unknown["accounts"][0]["rings"][0]
+        self.assertIsNone(unknown_ring["remaining"])
+        self.assertEqual(unknown_ring["level"], "muted")
+        self.assertEqual(unknown_ring["resets_at"], "")
 
         exhausted = build_usage_snapshot(
             [_opencode_account()],
             {
                 "installed": True,
                 "active": True,
-                "capacity": 100,
-                "remaining": 80,
+                "free_blocks": 0,
                 "status": "429 FreeUsageLimit",
             },
         )
@@ -460,21 +565,25 @@ class UsageSnapshotTests(unittest.TestCase):
         self.assertEqual(exhausted_ring["level"], "critical")
         self.assertEqual(exhausted["accounts"][0]["status_label"], "Límite alcanzado")
 
-        cooldown = build_usage_snapshot(
-            [_opencode_account()],
-            {"installed": True, "active": True, "cooldown": True, "cooldown_until": "30s"},
+    def test_opencode_worker_token_value_formatting(self) -> None:
+        cases = (
+            (0, "0 tokens"),
+            (842, "842 tokens"),
+            (12_400, "12.4k tokens"),
+            (1_250_000, "1.25M tokens"),
         )
-        cooldown_ring = cooldown["accounts"][0]["rings"][0]
-        self.assertEqual(cooldown_ring["remaining"], 25)
-        self.assertEqual(cooldown_ring["level"], "warn")
-
-        disconnected = build_usage_snapshot(
-            [_opencode_account()],
-            {"installed": True, "active": False},
-        )
-        disconnected_ring = disconnected["accounts"][0]["rings"][0]
-        self.assertIsNone(disconnected_ring["remaining"])
-        self.assertEqual(disconnected_ring["level"], "muted")
+        for total, expected in cases:
+            with self.subTest(total=total):
+                snapshot = build_usage_snapshot(
+                    [_opencode_account()],
+                    {"installed": True, "active": True, "free_blocks": 256},
+                    {"opencode": {"worker_tokens": total}},
+                    now=_NOW,
+                )
+                window = snapshot["accounts"][0]["groups"][0]["windows"][0]
+                self.assertEqual(window["total_tokens"], total)
+                self.assertEqual(window["value_text"], expected)
+                self.assertTrue(window["metric_only"])
 
 
 class UsageMonitorTests(unittest.TestCase):
@@ -547,6 +656,194 @@ class UsageMonitorTests(unittest.TestCase):
             self.assertEqual(gemini["live"]["input_tokens"], 120)
             self.assertEqual(gemini["live"]["output_tokens"], 40)
             self.assertEqual(gemini["live"]["thinking_tokens"], 12)
+        finally:
+            monitor.stop()
+
+    def test_live_worker_tokens_accumulate_without_double_counting(self) -> None:
+        bus = EventBus()
+        accounts = [_gemini_account(), _opencode_account()]
+        monitor = UsageMonitor(
+            bus,
+            lambda refresh=False: accounts,
+            relay_probe=lambda refresh=False: {
+                "installed": True,
+                "active": True,
+                "capacity": 256,
+                "free_blocks": 253,
+            },
+            debounce_s=60.0,
+        )
+
+        def usage_event(event_type, payload):
+            monitor._handle_event({"type": event_type, "payload": payload})
+
+        def opencode_live():
+            snapshot = monitor.get_snapshot()
+            account = next(a for a in snapshot["accounts"] if a["provider"] == "opencode")
+            return account["live"]
+
+        def gemini_live():
+            snapshot = monitor.get_snapshot()
+            account = next(a for a in snapshot["accounts"] if a["provider"] == "antigravity")
+            return account["live"]
+
+        try:
+            monitor.get_snapshot(refresh=True)
+            monitor._handle_event(
+                {
+                    "type": "agent_registered",
+                    "payload": {
+                        "agent_id": "task:t1",
+                        "preset": "opencode",
+                        "adapter": "cli",
+                    },
+                }
+            )
+
+            # Partial stream, then the same cumulative snapshot arrives again as
+            # agent_status and again as the final team_note: count it exactly once.
+            stream_usage = {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "thinking_tokens": 5,
+            }
+            usage_event(
+                "agent_stream",
+                {
+                    "agent_id": "task:t1",
+                    "event": {"type": "usage", "usage": stream_usage},
+                },
+            )
+            usage_event(
+                "agent_status",
+                {
+                    "agent_id": "task:t1",
+                    "status": "working",
+                    "usage": stream_usage,
+                },
+            )
+            usage_event(
+                "team_note",
+                {
+                    "sender_id": "task:t1",
+                    "content": "done",
+                    "usage": stream_usage,
+                },
+            )
+            usage_event(
+                "team_note",
+                {
+                    "sender_id": "task:t1",
+                    "content": "duplicate final snapshot",
+                    "usage": stream_usage,
+                },
+            )
+
+            live = opencode_live()
+            self.assertTrue(live["active"])
+            self.assertEqual(live["input_tokens"], 100)
+            self.assertEqual(live["output_tokens"], 20)
+            self.assertEqual(live["thinking_tokens"], 5)
+            self.assertEqual(live["worker_tokens"], 125)
+
+            # A second OpenCode worker adds its own tokens.
+            usage_event(
+                "team_note",
+                {
+                    "sender_id": "task:t2",
+                    "content": "done",
+                    "usage": {"input_tokens": 50, "output_tokens": 10},
+                },
+            )
+            live = opencode_live()
+            self.assertEqual(live["worker_tokens"], 185)
+            self.assertEqual(live["input_tokens"], 150)
+            self.assertEqual(live["output_tokens"], 30)
+
+            # total_tokens wins only when it is larger than the component sum.
+            usage_event(
+                "team_note",
+                {
+                    "sender_id": "task:t3",
+                    "content": "done",
+                    "usage": {
+                        "input_tokens": 1,
+                        "output_tokens": 2,
+                        "total_tokens": 100,
+                    },
+                },
+            )
+            self.assertEqual(opencode_live()["worker_tokens"], 285)
+
+            # A reused role/agent id starting from a smaller snapshot must add the
+            # new work instead of regressing the accumulated total.
+            usage_event(
+                "team_note",
+                {
+                    "sender_id": "task:t1",
+                    "content": "new invocation",
+                    "usage": {"input_tokens": 10, "output_tokens": 2},
+                },
+            )
+            self.assertEqual(opencode_live()["worker_tokens"], 297)
+
+            # Gemini leads/reviewers/escalators are attributed strictly to
+            # antigravity, never to OpenCode.
+            before_opencode = opencode_live()["worker_tokens"]
+            for agent_id, role in (
+                ("lead", "lead"),
+                ("reviewer", "reviewer"),
+                ("escalator", "escalator"),
+            ):
+                usage_event(
+                    "agent_status",
+                    {
+                        "agent_id": agent_id,
+                        "role": role,
+                        "status": "working",
+                        "usage": {
+                            "input_tokens": 900,
+                            "output_tokens": 100,
+                            "thinking_tokens": 50,
+                        },
+                    },
+                )
+            self.assertEqual(opencode_live()["worker_tokens"], before_opencode)
+            gemini = gemini_live()
+            self.assertEqual(gemini["worker_tokens"], 3 * 1050)
+            self.assertEqual(gemini["input_tokens"], 3 * 900)
+
+            # A task explicitly registered as Antigravity must also stay out of
+            # the OpenCode bucket even though its id looks like a worker.
+            monitor._handle_event(
+                {
+                    "type": "agent_registered",
+                    "payload": {
+                        "agent_id": "task:gemini-1",
+                        "preset": "antigravity",
+                        "adapter": "cli",
+                    },
+                }
+            )
+            usage_event(
+                "team_note",
+                {
+                    "sender_id": "task:gemini-1",
+                    "content": "gemini worker done",
+                    "usage": {"input_tokens": 7, "output_tokens": 3},
+                },
+            )
+            self.assertEqual(opencode_live()["worker_tokens"], before_opencode)
+            self.assertEqual(gemini_live()["worker_tokens"], 3 * 1050 + 10)
+
+            group = next(
+                account
+                for account in monitor.get_snapshot()["accounts"]
+                if account["provider"] == "opencode"
+            )["groups"][0]
+            self.assertEqual(group["name"], "opencode-relay")
+            self.assertEqual(group["windows"][0]["total_tokens"], before_opencode)
+            self.assertEqual(group["windows"][0]["value_text"], "297 tokens")
         finally:
             monitor.stop()
 
