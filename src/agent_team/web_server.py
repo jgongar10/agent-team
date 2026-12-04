@@ -297,6 +297,16 @@ def _parse_run_action(path: str) -> tuple[str, str] | None:
     return None
 
 
+def _query_param(query: str, name: str, default: str = "") -> str:
+    """Return the first value for a query-string parameter, or ``default``."""
+    return urllib.parse.parse_qs(query).get(name, [default])[0]
+
+
+def _query_flag(query: str, name: str) -> bool:
+    """Return True when a query-string parameter uses a truthy textual value."""
+    return _query_param(query, name, "0") in ("1", "true", "yes")
+
+
 class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """Multi-threaded HTTP server supporting concurrent SSE streams and API calls."""
 
@@ -1084,364 +1094,33 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
 
         self._send_json(201, {"attachments": saved, "attachment": saved[0]})
 
-    def do_GET(self) -> None:
-        if not self._validate_request_origin(mutating=False):
-            return
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        # Static web UI assets
-        if path in STATIC_MIME:
-            filename, mime = STATIC_MIME[path]
-            content = _read_web_asset(filename)
-            self.send_response(200)
-            self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "no-store")
-            self._send_security_headers()
-            self.end_headers()
-            self.wfile.write(content)
-            return
-
-        if path.startswith("/api/attachments/"):
-            attachment_id = urllib.parse.unquote(path[len("/api/attachments/") :])
-            resolved = resolve_attachment_path(self.server.hub.repo_root, attachment_id)
-            if resolved is None:
-                self._send_json(404, {"error": "Adjunto no encontrado."})
-                return
-            file_path, meta = resolved
-            try:
-                content = file_path.read_bytes()
-            except OSError:
-                self._send_json(404, {"error": "Adjunto no encontrado."})
-                return
-
-            mime_type = str(meta.get("mime_type") or "application/octet-stream")
-            is_inline_image = (
-                str(meta.get("kind") or "").lower() == "image"
-                and mime_type in ALLOWED_IMAGE_MIMES
-            )
-            safe_name = _header_safe_filename(str(meta.get("name") or file_path.name))
-            disposition = "inline" if is_inline_image else "attachment"
-            self.send_response(200)
-            self.send_header(
-                "Content-Type",
-                mime_type if is_inline_image else "application/octet-stream",
-            )
-            self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "private, max-age=3600")
-            self.send_header("Content-Disposition", f'{disposition}; filename="{safe_name}"')
-            self._send_security_headers()
-            self.end_headers()
-            self.wfile.write(content)
-            return
-
-        if path == "/api/state":
-            snapshot = self.server.hub.snapshot()
-            snapshot["usage"] = self.server.get_usage_payload(refresh=False)
-            self._send_json(200, snapshot)
-            return
-
-        if path == "/api/queue":
-            qs = urllib.parse.parse_qs(parsed.query)
-            channel = (qs.get("channel", [""])[0] or "").strip() or None
-            self._send_json(
-                200,
-                {"ok": True, "queue": self.server.hub.list_pending_queue(channel)},
-            )
-            return
-
-        if path == "/api/models/config":
-            self._send_json(200, self.server.hub.get_models_config_view())
-            return
-
-        if path == "/api/models/discover":
-            qs = urllib.parse.parse_qs(parsed.query)
-            adapter = qs.get("adapter", [""])[0]
-            preset = qs.get("preset", [""])[0]
-            account_id = qs.get("account_id", [""])[0]
-            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-            payload = self.server.discover_models_payload(
-                adapter, preset, account_id=account_id, refresh=refresh
-            )
-            self._send_json(200, payload)
-            return
-
-        if path == "/api/accounts":
-            qs = urllib.parse.parse_qs(parsed.query)
-            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-            self._send_json(200, self.server.get_accounts_payload(refresh=refresh))
-            return
-
-        if path == "/api/usage":
-            qs = urllib.parse.parse_qs(parsed.query)
-            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-            self._send_json(200, self.server.get_usage_payload(refresh=refresh))
-            return
-
-        if path == "/api/agy/status":
-            qs = urllib.parse.parse_qs(parsed.query)
-            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-            self._send_json(200, self.server.get_agy_status_payload(refresh=refresh))
-            return
-
-        if path == "/api/relay-status":
-            qs = urllib.parse.parse_qs(parsed.query)
-            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-            self._send_json(200, self.server.get_relay_status_payload(refresh=refresh))
-            return
-
-        if path == "/api/projects":
-            self._send_json(200, self.server.list_projects())
-            return
-
-        if path == "/api/projects/browse":
-            qs = urllib.parse.parse_qs(parsed.query)
-            try:
-                payload = self.server.browse_projects(qs.get("path", [""])[0])
-            except PermissionError as exc:
-                self._send_json(403, {"error": str(exc)})
-                return
-            except FileNotFoundError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return
-            except (ValueError, OSError) as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            self._send_json(200, payload)
-            return
-
-        if path == "/api/events":
-            self._handle_sse(parsed.query)
-            return
-
-        if path.startswith("/api/agents/") and path.endswith("/diff"):
-            encoded_id = path[len("/api/agents/") : -len("/diff")]
-            agent_id = urllib.parse.unquote(encoded_id)
-            try:
-                diff = self.server.hub.get_agent_diff(agent_id)
-            except KeyError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return
-            self._send_json(200, {"agent_id": agent_id, "diff": diff})
-            return
-
+    def _read_json_body_or_reply(self) -> dict[str, Any] | None:
+        """Read the request JSON body, replying with a JSON error when it is invalid."""
         try:
-            run_action = _parse_run_action(path)
-        except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-        if run_action is not None and run_action[1] == "diff":
-            try:
-                payload = self.server.hub.run_integrated_diff(run_action[0])
-            except FileNotFoundError as exc:
-                self._send_json(404, {"error": str(exc)})
-                return
-            except (ValueError, RuntimeError) as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            self._send_json(200, payload)
-            return
-
-        self._send_json(404, {"error": f"Not found: {path}"})
-
-    def do_POST(self) -> None:
-        if not self._validate_request_origin(mutating=True):
-            return
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        if path == "/api/attachments":
-            self._handle_attachment_upload()
-            return
-
-        try:
-            body = self._read_json_body()
+            return self._read_json_body()
         except _HttpStatusError as exc:
             self._send_json(exc.status, {"error": exc.message})
-            return
         except AttachmentTooLargeError as exc:
             self._send_json(413, {"error": str(exc)})
-            return
         except (json.JSONDecodeError, ValueError) as exc:
             self._send_json(400, {"error": f"Invalid JSON: {exc}"})
-            return
+        return None
 
-        try:
-            if path == "/api/chat/team":
-                attachments = body.get("attachments") or []
-                if not isinstance(attachments, list):
-                    self._send_json(400, {"error": "Los adjuntos deben ser una lista."})
-                    return
-                msg = self.server.hub.send_team_message(
-                    str(body.get("content", "")),
-                    attachments=attachments,
-                    allow_delegation=bool(body.get("allow_delegation", True)),
-                    auto_execute=bool(body.get("auto_execute", True)),
-                    async_exec=True,
-                )
-                self._send_json(
-                    202,
-                    {
-                        "ok": True,
-                        "message": msg,
-                        "queued": bool((msg.get("meta") or {}).get("queued")),
-                        "queue": self.server.hub.list_pending_queue(),
-                    },
-                )
-                return
+    def _handle_route_exception(
+        self, exc: Exception, *, fallback_status: int | None = None
+    ) -> bool:
+        """Translate a known route failure into a JSON response.
 
-            if path.startswith("/api/chat/agent/"):
-                agent_id = urllib.parse.unquote(path[len("/api/chat/agent/") :])
-                attachments = body.get("attachments") or []
-                if not isinstance(attachments, list):
-                    self._send_json(400, {"error": "Los adjuntos deben ser una lista."})
-                    return
-                msg = self.server.hub.send_direct_message(
-                    agent_id,
-                    str(body.get("content", "")),
-                    attachments=attachments,
-                    async_exec=True,
-                )
-                self._send_json(
-                    202,
-                    {
-                        "ok": True,
-                        "message": msg,
-                        "queued": bool((msg.get("meta") or {}).get("queued")),
-                        "queue": self.server.hub.list_pending_queue(),
-                    },
-                )
-                return
-
-            if path == "/api/cancel":
-                result = self.server.hub.cancel_active(
-                    clear_queue=bool(body.get("clear_queue", True))
-                )
-                self._send_json(200, result)
-                return
-
-            if path == "/api/runs/start":
-                res = self.server.hub.start_run(
-                    str(body.get("goal", "")),
-                    preset=str(body["preset"]) if body.get("preset") else None,
-                    dry_run=bool(body.get("dry_run", False)),
-                    async_exec=True,
-                    auto_merge=_optional_bool(body.get("auto_merge"), field="auto_merge"),
-                    auto_push=_optional_bool(body.get("auto_push"), field="auto_push"),
-                )
-                self._send_json(202, res)
-                return
-
-            if path == "/api/runs/select":
-                run_id = str(body.get("run_id", "")).strip()
-                state = self.server.hub.select_run(run_id)
-                self._send_json(
-                    200,
-                    {"ok": True, "run": state.to_dict() if state is not None else None},
-                )
-                return
-
-            run_action = _parse_run_action(path)
-            if run_action is not None:
-                run_id, action = run_action
-                if action == "cancel":
-                    result = self.server.hub.cancel_active(
-                        run_id=run_id, clear_queue=False
-                    )
-                    self._send_json(200, result)
-                    return
-                if action == "resume":
-                    result = self.server.hub.resume_run(
-                        run_id,
-                        async_exec=True,
-                        auto_merge=_optional_bool(body.get("auto_merge"), field="auto_merge"),
-                        auto_push=_optional_bool(body.get("auto_push"), field="auto_push"),
-                    )
-                    self._send_json(202, result)
-                    return
-                if action == "merge":
-                    result = self.server.hub.merge_run(
-                        run_id, squash=bool(body.get("squash", False))
-                    )
-                    self._send_json(200, result)
-                    return
-                if action == "pr":
-                    result = self.server.hub.open_run_pr(
-                        run_id, draft=bool(body.get("draft", True))
-                    )
-                    self._send_json(200, result)
-                    return
-                if action == "cleanup":
-                    result = self.server.hub.cleanup_run(
-                        run_id, delete_branches=bool(body.get("delete_branches", False))
-                    )
-                    self._send_json(200, result)
-                    return
-
-            if path == "/api/projects/select":
-                result = self.server.select_project(str(body.get("path", "")))
-                self._send_json(200, result)
-                return
-
-            if path == "/api/projects/github":
-                result = self.server.open_github_project(
-                    body.get("repo"),
-                    branch=body.get("branch"),
-                    switch=body.get("switch", True),
-                )
-                status = 201 if result.get("cloned") else 200
-                self._send_json(status, result)
-                return
-
-            if path == "/api/models/config":
-                result = self.server.hub.update_models_config(body)
-                if result.get("save_scope") == "global":
-                    self.server._sync_global_config_across_hubs(self.server.hub)
-                self._send_json(200, result)
-                return
-
-            if path.startswith("/api/agents/") and path.endswith("/config"):
-                encoded_id = path[len("/api/agents/") : -len("/config")]
-                member_id = urllib.parse.unquote(encoded_id)
-                result = self.server.hub.update_member_config(member_id, body)
-                if result.get("save_scope") == "global":
-                    self.server._sync_global_config_across_hubs(self.server.hub)
-                self._send_json(200, result)
-                return
-
-            if path == "/api/agy/login":
-                result = self.server.handle_agy_login(body)
-                self._send_json(200, result)
-                return
-
-            if path == "/api/accounts":
-                result = self.server.handle_add_account(body)
-                self._send_json(201, result)
-                return
-
-            if path.startswith("/api/accounts/") and path.endswith("/login"):
-                encoded_id = path[len("/api/accounts/") : -len("/login")]
-                account_id = urllib.parse.unquote(encoded_id)
-                result = self.server.handle_account_login(account_id, body)
-                self._send_json(200, result)
-                return
-
-            if path.startswith("/api/accounts/") and path.endswith("/delete"):
-                encoded_id = path[len("/api/accounts/") : -len("/delete")]
-                account_id = urllib.parse.unquote(encoded_id)
-                result = self.server.handle_delete_account(account_id)
-                self._send_json(200, result)
-                return
-        except _HttpStatusError as exc:
+        Returns False when the exception is not part of the HTTP contract so the
+        caller can let it propagate like any other unexpected server error.
+        """
+        if isinstance(exc, _HttpStatusError):
             self._send_json(exc.status, {"error": exc.message})
-            return
-        except git_ops.MergeConflictError as exc:
+        elif isinstance(exc, git_ops.MergeConflictError):
             self._send_json(
                 409, {"error": str(exc), "conflicted_files": exc.conflicted_files}
             )
-            return
-        except git_ops.WorkingTreeDirtyError as exc:
+        elif isinstance(exc, git_ops.WorkingTreeDirtyError):
             self._send_json(
                 400,
                 {
@@ -1450,21 +1129,400 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                     "branch": exc.branch,
                 },
             )
-            return
-        except PermissionError as exc:
+        elif isinstance(exc, PermissionError):
             self._send_json(403, {"error": str(exc)})
-            return
-        except KeyError as exc:
+        elif isinstance(exc, KeyError):
             self._send_json(404, {"error": str(exc)})
-            return
-        except FileNotFoundError as exc:
+        elif isinstance(exc, FileNotFoundError):
             self._send_json(404, {"error": str(exc)})
-            return
-        except (ValueError, RuntimeError) as exc:
+        elif isinstance(exc, (ValueError, RuntimeError)):
             self._send_json(400, {"error": str(exc)})
+        elif fallback_status is not None:
+            self._send_json(fallback_status, {"error": str(exc)})
+        else:
+            return False
+        return True
+
+    def _run_json_route(self, route: Callable[[], bool]) -> bool:
+        """Run a JSON route handler, mapping known domain errors to HTTP replies.
+
+        ``route`` returns True when it matched the request. Unexpected exceptions
+        are re-raised so they keep surfacing as server errors.
+        """
+        try:
+            return route()
+        except Exception as exc:
+            if self._handle_route_exception(exc):
+                return True
+            raise
+
+    def _serve_static_asset(self, path: str) -> None:
+        filename, mime = STATIC_MIME[path]
+        content = _read_web_asset(filename)
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _serve_attachment(self, path: str) -> None:
+        attachment_id = urllib.parse.unquote(path[len("/api/attachments/") :])
+        resolved = resolve_attachment_path(self.server.hub.repo_root, attachment_id)
+        if resolved is None:
+            self._send_json(404, {"error": "Adjunto no encontrado."})
+            return
+        file_path, meta = resolved
+        try:
+            content = file_path.read_bytes()
+        except OSError:
+            self._send_json(404, {"error": "Adjunto no encontrado."})
             return
 
-        self._send_json(404, {"error": f"Not found: {path}"})
+        mime_type = str(meta.get("mime_type") or "application/octet-stream")
+        is_inline_image = (
+            str(meta.get("kind") or "").lower() == "image"
+            and mime_type in ALLOWED_IMAGE_MIMES
+        )
+        safe_name = _header_safe_filename(str(meta.get("name") or file_path.name))
+        disposition = "inline" if is_inline_image else "attachment"
+        self.send_response(200)
+        self.send_header(
+            "Content-Type",
+            mime_type if is_inline_image else "application/octet-stream",
+        )
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("Content-Disposition", f'{disposition}; filename="{safe_name}"')
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(content)
+
+    # ---------------------------------------------------------------- GET routes
+
+    def _get_state(self, path: str, query: str) -> bool:
+        if path != "/api/state":
+            return False
+        snapshot = self.server.hub.snapshot()
+        snapshot["usage"] = self.server.get_usage_payload(refresh=False)
+        self._send_json(200, snapshot)
+        return True
+
+    def _get_queue(self, path: str, query: str) -> bool:
+        if path != "/api/queue":
+            return False
+        channel = _query_param(query, "channel").strip() or None
+        self._send_json(
+            200,
+            {"ok": True, "queue": self.server.hub.list_pending_queue(channel)},
+        )
+        return True
+
+    def _get_models(self, path: str, query: str) -> bool:
+        if path == "/api/models/config":
+            self._send_json(200, self.server.hub.get_models_config_view())
+            return True
+        if path == "/api/models/discover":
+            payload = self.server.discover_models_payload(
+                _query_param(query, "adapter"),
+                _query_param(query, "preset"),
+                account_id=_query_param(query, "account_id"),
+                refresh=_query_flag(query, "refresh"),
+            )
+            self._send_json(200, payload)
+            return True
+        return False
+
+    def _get_accounts(self, path: str, query: str) -> bool:
+        if path != "/api/accounts":
+            return False
+        self._send_json(
+            200,
+            self.server.get_accounts_payload(refresh=_query_flag(query, "refresh")),
+        )
+        return True
+
+    def _get_usage(self, path: str, query: str) -> bool:
+        refresh = _query_flag(query, "refresh")
+        if path == "/api/usage":
+            self._send_json(200, self.server.get_usage_payload(refresh=refresh))
+            return True
+        if path == "/api/agy/status":
+            self._send_json(200, self.server.get_agy_status_payload(refresh=refresh))
+            return True
+        if path == "/api/relay-status":
+            self._send_json(200, self.server.get_relay_status_payload(refresh=refresh))
+            return True
+        return False
+
+    def _get_projects(self, path: str, query: str) -> bool:
+        if path == "/api/projects":
+            self._send_json(200, self.server.list_projects())
+            return True
+        if path == "/api/projects/browse":
+            try:
+                payload = self.server.browse_projects(_query_param(query, "path"))
+            except (ValueError, OSError) as exc:
+                # PermissionError/FileNotFoundError keep their 403/404 mapping;
+                # any other filesystem failure remains a 400 for this route.
+                self._handle_route_exception(exc, fallback_status=400)
+                return True
+            self._send_json(200, payload)
+            return True
+        return False
+
+    def _get_events(self, path: str, query: str) -> bool:
+        if path != "/api/events":
+            return False
+        self._handle_sse(query)
+        return True
+
+    def _get_agents(self, path: str, query: str) -> bool:
+        if not (path.startswith("/api/agents/") and path.endswith("/diff")):
+            return False
+        encoded_id = path[len("/api/agents/") : -len("/diff")]
+        agent_id = urllib.parse.unquote(encoded_id)
+        diff = self.server.hub.get_agent_diff(agent_id)
+        self._send_json(200, {"agent_id": agent_id, "diff": diff})
+        return True
+
+    def _get_runs(self, path: str, query: str) -> bool:
+        run_action = _parse_run_action(path)
+        if run_action is None or run_action[1] != "diff":
+            return False
+        payload = self.server.hub.run_integrated_diff(run_action[0])
+        self._send_json(200, payload)
+        return True
+
+    def _dispatch_get(self, path: str, query: str) -> bool:
+        if path in STATIC_MIME:
+            self._serve_static_asset(path)
+            return True
+        if path.startswith("/api/attachments/"):
+            self._serve_attachment(path)
+            return True
+        return self._run_json_route(lambda: self._dispatch_get_api(path, query))
+
+    def _dispatch_get_api(self, path: str, query: str) -> bool:
+        for route in (
+            self._get_state,
+            self._get_queue,
+            self._get_models,
+            self._get_accounts,
+            self._get_usage,
+            self._get_projects,
+            self._get_events,
+            self._get_agents,
+            self._get_runs,
+        ):
+            if route(path, query):
+                return True
+        return False
+
+    def do_GET(self) -> None:
+        if not self._validate_request_origin(mutating=False):
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if self._dispatch_get(parsed.path, parsed.query):
+            return
+        self._send_json(404, {"error": f"Not found: {parsed.path}"})
+
+    # --------------------------------------------------------------- POST routes
+
+    def _attachments_field(self, body: dict[str, Any]) -> list[Any] | None:
+        attachments = body.get("attachments") or []
+        if not isinstance(attachments, list):
+            self._send_json(400, {"error": "Los adjuntos deben ser una lista."})
+            return None
+        return attachments
+
+    def _post_chat(self, path: str, body: dict[str, Any]) -> bool:
+        if path == "/api/chat/team":
+            attachments = self._attachments_field(body)
+            if attachments is None:
+                return True
+            msg = self.server.hub.send_team_message(
+                str(body.get("content", "")),
+                attachments=attachments,
+                allow_delegation=bool(body.get("allow_delegation", True)),
+                auto_execute=bool(body.get("auto_execute", True)),
+                async_exec=True,
+            )
+        elif path.startswith("/api/chat/agent/"):
+            agent_id = urllib.parse.unquote(path[len("/api/chat/agent/") :])
+            attachments = self._attachments_field(body)
+            if attachments is None:
+                return True
+            msg = self.server.hub.send_direct_message(
+                agent_id,
+                str(body.get("content", "")),
+                attachments=attachments,
+                async_exec=True,
+            )
+        else:
+            return False
+        self._send_json(
+            202,
+            {
+                "ok": True,
+                "message": msg,
+                "queued": bool((msg.get("meta") or {}).get("queued")),
+                "queue": self.server.hub.list_pending_queue(),
+            },
+        )
+        return True
+
+    def _post_cancel(self, path: str, body: dict[str, Any]) -> bool:
+        if path != "/api/cancel":
+            return False
+        result = self.server.hub.cancel_active(
+            clear_queue=bool(body.get("clear_queue", True))
+        )
+        self._send_json(200, result)
+        return True
+
+    def _post_runs(self, path: str, body: dict[str, Any]) -> bool:
+        if path == "/api/runs/start":
+            result = self.server.hub.start_run(
+                str(body.get("goal", "")),
+                preset=str(body["preset"]) if body.get("preset") else None,
+                dry_run=bool(body.get("dry_run", False)),
+                async_exec=True,
+                auto_merge=_optional_bool(body.get("auto_merge"), field="auto_merge"),
+                auto_push=_optional_bool(body.get("auto_push"), field="auto_push"),
+            )
+            self._send_json(202, result)
+            return True
+        if path == "/api/runs/select":
+            run_id = str(body.get("run_id", "")).strip()
+            state = self.server.hub.select_run(run_id)
+            self._send_json(
+                200,
+                {"ok": True, "run": state.to_dict() if state is not None else None},
+            )
+            return True
+
+        run_action = _parse_run_action(path)
+        if run_action is None:
+            return False
+        run_id, action = run_action
+        if action == "cancel":
+            result = self.server.hub.cancel_active(run_id=run_id, clear_queue=False)
+            status = 200
+        elif action == "resume":
+            result = self.server.hub.resume_run(
+                run_id,
+                async_exec=True,
+                auto_merge=_optional_bool(body.get("auto_merge"), field="auto_merge"),
+                auto_push=_optional_bool(body.get("auto_push"), field="auto_push"),
+            )
+            status = 202
+        elif action == "merge":
+            result = self.server.hub.merge_run(
+                run_id, squash=bool(body.get("squash", False))
+            )
+            status = 200
+        elif action == "pr":
+            result = self.server.hub.open_run_pr(
+                run_id, draft=bool(body.get("draft", True))
+            )
+            status = 200
+        elif action == "cleanup":
+            result = self.server.hub.cleanup_run(
+                run_id, delete_branches=bool(body.get("delete_branches", False))
+            )
+            status = 200
+        else:
+            return False
+        self._send_json(status, result)
+        return True
+
+    def _post_projects(self, path: str, body: dict[str, Any]) -> bool:
+        if path == "/api/projects/select":
+            result = self.server.select_project(str(body.get("path", "")))
+            self._send_json(200, result)
+            return True
+        if path == "/api/projects/github":
+            result = self.server.open_github_project(
+                body.get("repo"),
+                branch=body.get("branch"),
+                switch=body.get("switch", True),
+            )
+            self._send_json(201 if result.get("cloned") else 200, result)
+            return True
+        return False
+
+    def _post_models(self, path: str, body: dict[str, Any]) -> bool:
+        if path != "/api/models/config":
+            return False
+        result = self.server.hub.update_models_config(body)
+        if result.get("save_scope") == "global":
+            self.server._sync_global_config_across_hubs(self.server.hub)
+        self._send_json(200, result)
+        return True
+
+    def _post_agents(self, path: str, body: dict[str, Any]) -> bool:
+        if not (path.startswith("/api/agents/") and path.endswith("/config")):
+            return False
+        encoded_id = path[len("/api/agents/") : -len("/config")]
+        member_id = urllib.parse.unquote(encoded_id)
+        result = self.server.hub.update_member_config(member_id, body)
+        if result.get("save_scope") == "global":
+            self.server._sync_global_config_across_hubs(self.server.hub)
+        self._send_json(200, result)
+        return True
+
+    def _post_agy(self, path: str, body: dict[str, Any]) -> bool:
+        if path != "/api/agy/login":
+            return False
+        self._send_json(200, self.server.handle_agy_login(body))
+        return True
+
+    def _post_accounts(self, path: str, body: dict[str, Any]) -> bool:
+        if path == "/api/accounts":
+            self._send_json(201, self.server.handle_add_account(body))
+            return True
+        if path.startswith("/api/accounts/") and path.endswith("/login"):
+            encoded_id = path[len("/api/accounts/") : -len("/login")]
+            account_id = urllib.parse.unquote(encoded_id)
+            self._send_json(200, self.server.handle_account_login(account_id, body))
+            return True
+        if path.startswith("/api/accounts/") and path.endswith("/delete"):
+            encoded_id = path[len("/api/accounts/") : -len("/delete")]
+            account_id = urllib.parse.unquote(encoded_id)
+            self._send_json(200, self.server.handle_delete_account(account_id))
+            return True
+        return False
+
+    def _dispatch_post(self, path: str, body: dict[str, Any]) -> bool:
+        for route in (
+            self._post_chat,
+            self._post_cancel,
+            self._post_runs,
+            self._post_projects,
+            self._post_models,
+            self._post_agents,
+            self._post_agy,
+            self._post_accounts,
+        ):
+            if route(path, body):
+                return True
+        return False
+
+    def do_POST(self) -> None:
+        if not self._validate_request_origin(mutating=True):
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/attachments":
+            self._handle_attachment_upload()
+            return
+        body = self._read_json_body_or_reply()
+        if body is None:
+            return
+        if self._run_json_route(lambda: self._dispatch_post(parsed.path, body)):
+            return
+        self._send_json(404, {"error": f"Not found: {parsed.path}"})
 
     def do_DELETE(self) -> None:
         if not self._validate_request_origin(mutating=True):
