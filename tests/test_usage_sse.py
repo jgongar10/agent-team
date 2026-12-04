@@ -127,8 +127,8 @@ class _UsageHarness:
             "installed": True,
             "active": True,
             "proxy_ok": True,
-            "capacity": 100,
-            "free_blocks": 73,
+            "capacity": 256,
+            "free_blocks": 253,
             "requests": 27,
             "session_id": "ses_live_123",
         }
@@ -180,6 +180,24 @@ class UsageWebServerTests(unittest.TestCase):
                     [window["label"] for window in gemini["groups"][0]["windows"]],
                     ["5 horas", "Semanal"],
                 )
+                opencode = payload["accounts"][1]
+                self.assertEqual(opencode["label"], "OpenCode")
+                self.assertEqual(opencode["account_name"], "")
+                self.assertEqual(opencode["rings"][0]["id"], "relay_ips")
+                self.assertEqual(opencode["rings"][0]["label"], "IPs disponibles")
+                self.assertEqual(opencode["rings"][0]["remaining"], 99)
+                self.assertEqual(opencode["rings"][0]["level"], "ok")
+                self.assertEqual(opencode["rings"][0]["resets_at"], "253/256 IPs")
+                self.assertEqual(
+                    [group["name"] for group in opencode["groups"]],
+                    ["opencode-relay"],
+                )
+                worker_windows = opencode["groups"][0]["windows"]
+                self.assertEqual(len(worker_windows), 1)
+                self.assertEqual(worker_windows[0]["label"], "Tokens workers")
+                self.assertTrue(worker_windows[0]["metric_only"])
+                self.assertEqual(worker_windows[0]["total_tokens"], 0)
+                self.assertEqual(worker_windows[0]["value_text"], "0 tokens")
                 self.assertEqual(harness.calls(), {"accounts": 1, "relay": 1})
 
                 cached = _get_json(harness.base_url, "/api/usage")
@@ -279,6 +297,100 @@ class UsageWebServerTests(unittest.TestCase):
                 self.assertEqual(gemini["live"]["input_tokens"], 120)
                 self.assertEqual(gemini["live"]["output_tokens"], 40)
                 self.assertEqual(gemini["live"]["thinking_tokens"], 12)
+            finally:
+                harness.close()
+                self.assertIsNone(harness.monitor._listener_thread)
+                self.assertIsNone(harness.monitor._poll_thread)
+
+    def test_sse_accumulates_opencode_worker_tokens_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = _UsageHarness(Path(tmp))
+            try:
+                harness.monitor.get_snapshot(refresh=True)
+
+                received: list[dict[str, Any]] = []
+                ready = threading.Event()
+
+                def _read_sse() -> None:
+                    with urllib.request.urlopen(
+                        f"{harness.base_url}/api/events", timeout=5
+                    ) as resp:
+                        event_type = ""
+                        while True:
+                            line = resp.readline().decode("utf-8", errors="replace").strip()
+                            if line == ": connected":
+                                ready.set()
+                            elif line.startswith("event: "):
+                                event_type = line[len("event: ") :]
+                            elif line.startswith("data: ") and event_type == "usage_update":
+                                payload = json.loads(line[len("data: ") :])["payload"]
+                                received.append(payload)
+                                opencode = next(
+                                    account
+                                    for account in payload["accounts"]
+                                    if account["provider"] == "opencode"
+                                )
+                                if opencode["live"]["worker_tokens"] >= 125:
+                                    break
+
+                reader = threading.Thread(target=_read_sse, daemon=True)
+                reader.start()
+                self.assertTrue(ready.wait(timeout=3.0))
+                self.assertTrue(_wait_for(harness.server.has_sse_clients))
+
+                usage = {"input_tokens": 100, "output_tokens": 20, "thinking_tokens": 5}
+                harness.hub.bus.emit(
+                    "agent_registered",
+                    {"agent_id": "task:opencode-1", "preset": "opencode"},
+                )
+                harness.hub.bus.emit(
+                    "agent_stream",
+                    {
+                        "agent_id": "task:opencode-1",
+                        "event": {"type": "usage", "usage": usage},
+                    },
+                )
+                # Completion snapshots carry the same cumulative usage: they must
+                # not double-count the streamed totals.
+                harness.hub.bus.emit(
+                    "agent_status",
+                    {"agent_id": "task:opencode-1", "status": "completed", "usage": usage},
+                )
+                harness.hub.bus.emit(
+                    "team_note",
+                    {"sender_id": "task:opencode-1", "content": "done", "usage": usage},
+                )
+
+                reader.join(timeout=4.0)
+                self.assertFalse(reader.is_alive(), "SSE usage_update was not delivered")
+                self.assertTrue(received)
+                opencode = next(
+                    account
+                    for account in received[-1]["accounts"]
+                    if account["provider"] == "opencode"
+                )
+                self.assertEqual(opencode["live"]["worker_tokens"], 125)
+                self.assertEqual(opencode["groups"][0]["name"], "opencode-relay")
+                self.assertEqual(
+                    opencode["groups"][0]["windows"][0]["total_tokens"], 125
+                )
+                self.assertEqual(
+                    opencode["groups"][0]["windows"][0]["value_text"], "125 tokens"
+                )
+
+                final = _get_json(harness.base_url, "/api/usage")
+                final_opencode = next(
+                    account
+                    for account in final["accounts"]
+                    if account["provider"] == "opencode"
+                )
+                self.assertEqual(final_opencode["live"]["worker_tokens"], 125)
+                gemini = next(
+                    account
+                    for account in final["accounts"]
+                    if account["provider"] == "antigravity"
+                )
+                self.assertEqual(gemini["live"]["worker_tokens"], 0)
             finally:
                 harness.close()
                 self.assertIsNone(harness.monitor._listener_thread)
