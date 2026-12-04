@@ -184,6 +184,29 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('width="13"', fallback)
         self.assertIn("<svg ", fallback)
 
+    def test_gemini_and_opencode_icons_share_visual_footprint(self) -> None:
+        gemini, opencode = self._eval(
+            "[h.renderProviderIconSvg('gemini', 18), h.renderProviderIconSvg('opencode', 18)]"
+        )
+
+        star = re.search(r'<clipPath[^>]*><path d="([^"]+)"', gemini)
+        self.assertIsNotNone(star, gemini)
+        # Tips sit at (12, 22.5), (1.5, 12), (12, 1.5) and (22.5, 12), i.e. a
+        # 21x21 footprint centered in the 24x24 viewBox.
+        self.assertIn(
+            'M12 22.5A12.516 12.516 0 0 0 1.5 12 12.516 12.516 0 0 0 12 1.5'
+            "a12.516 12.516 0 0 0 10.5 10.5 12.516 12.516 0 0 0-10.5 10.5Z",
+            star.group(1),
+        )
+
+        # OpenCode's outer frame is x 2..22 and y 1.2..22.8, so both logos fill
+        # the same generous footprint inside the 24x24 viewBox.
+        self.assertIn('M2 1.2h20v21.6H2z', opencode)
+        self.assertIn('width="18"', gemini)
+        self.assertIn('height="18"', gemini)
+        self.assertIn('width="18"', opencode)
+        self.assertIn('height="18"', opencode)
+
     def test_gemini_gradient_ids_stay_local_to_each_render(self) -> None:
         first, second = self._eval(
             "[h.renderProviderIconSvg('gemini', 14), h.renderProviderIconSvg('gemini', 12)]"
@@ -250,7 +273,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 rings: [{id: 'weekly', label: 'Semanal', remaining: 74, level: 'ok'}],
               }),
               dual: h.renderUsageRingSvg({
-                provider: 'antigravity', icon: 'gemini',
+                provider: 'opencode', icon: 'opencode',
                 rings: [
                   {id: 'weekly', label: 'Semanal', remaining: 74, level: 'ok'},
                   {id: 'five-hour', label: '5 horas', remaining: 18, level: 'warn'},
@@ -300,7 +323,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('level-warn', dual)
         self.assertIn('width="16"', dual)
         self.assertIn('transform="translate(10 10)"', dual)
-        self.assertIn("provider-icon-gemini", dual)
+        self.assertIn("provider-icon-opencode", dual)
         self.assertIn('stroke-dashoffset="26.14"', dual)
         self.assertIn('stroke-dashoffset="62.86"', dual)
         self.assertEqual(dual.count("usage-ring-track"), 2)
@@ -321,10 +344,148 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                     self.assertIn(' opacity="0"', arc)
                 self.assertIn("usage-ring-track", html)
 
+    def test_gemini_always_renders_one_ring_like_opencode(self) -> None:
+        outputs = self._eval(
+            """({
+              gemini_two: h.renderUsageRingSvg({
+                provider: 'antigravity',
+                icon: 'gemini',
+                rings: [
+                  {id: 'weekly', label: 'Semanal', remaining: 74, level: 'ok'},
+                  {id: '5h', label: '5 horas', remaining: 18, level: 'warn'},
+                ],
+              }),
+              gemini_provider_only: h.renderUsageRingSvg({
+                provider: 'antigravity',
+                rings: [
+                  {id: 'weekly', label: 'Semanal', remaining: 74, level: 'ok'},
+                  {id: '5h', label: '5 horas', remaining: 42, level: 'ok'},
+                ],
+              }),
+              gemini_icon_only: h.renderUsageRingSvg({
+                icon: 'gemini',
+                rings: [
+                  {id: 'a', remaining: 60, level: 'ok'},
+                  {id: 'b', remaining: 12, level: 'critical'},
+                ],
+              }),
+              gemini_tie: h.renderUsageRingSvg({
+                provider: 'antigravity',
+                rings: [
+                  {id: 'weekly', label: 'Semanal', remaining: 42, level: 'ok'},
+                  {id: '5h', label: '5 horas', remaining: 42, level: 'ok'},
+                ],
+              }),
+              opencode_single: h.renderUsageRingSvg({
+                provider: 'opencode',
+                icon: 'opencode',
+                rings: [{id: 'relay_quota', label: 'Cuota', remaining: 74, level: 'ok'}],
+              }),
+              opencode_two: h.renderUsageRingSvg({
+                provider: 'opencode',
+                icon: 'opencode',
+                rings: [
+                  {id: 'a', remaining: 74, level: 'ok'},
+                  {id: 'b', remaining: 18, level: 'warn'},
+                ],
+              }),
+            })"""
+        )
+
+        gemini_two = outputs["gemini_two"]
+        self.assertIn('r="15.5"', gemini_two)
+        self.assertIn('stroke-width="2.5"', gemini_two)
+        self.assertNotIn('r="16"', gemini_two)
+        self.assertNotIn('r="12.2"', gemini_two)
+        self.assertIn('data-ring-id="5h"', gemini_two)
+        self.assertIn('usage-ring-arc level-warn', gemini_two)
+        self.assertEqual(gemini_two.count("usage-ring-track"), 1)
+        self.assertEqual(gemini_two.count("usage-ring-arc"), 1)
+        self.assertIn("provider-icon-gemini", gemini_two)
+
+        # Provider-only, icon-only and tied Gemini accounts take the same path;
+        # ties favor the five-hour window so the short-term reset stays visible.
+        for key, ring_id in (
+            ("gemini_provider_only", "5h"),
+            ("gemini_icon_only", "b"),
+            ("gemini_tie", "5h"),
+        ):
+            with self.subTest(key=key):
+                html = outputs[key]
+                self.assertIn(f'data-ring-id="{ring_id}"', html)
+                self.assertIn('r="15.5"', html)
+                self.assertEqual(html.count("usage-ring-arc"), 1)
+
+        # OpenCode still renders two rings when the account actually has two windows.
+        opencode_two = outputs["opencode_two"]
+        self.assertIn('r="16"', opencode_two)
+        self.assertIn('r="12.2"', opencode_two)
+        self.assertEqual(opencode_two.count("usage-ring-arc"), 2)
+        self.assertIn('width="16"', opencode_two)
+        self.assertIn('transform="translate(10 10)"', opencode_two)
+
+        # Gemini's single ring uses exactly the same geometry and icon box as
+        # OpenCode's single ring, so both topbar icons are equally large.
+        for key in (
+            "gemini_two",
+            "gemini_provider_only",
+            "gemini_icon_only",
+            "gemini_tie",
+            "opencode_single",
+        ):
+            with self.subTest(key=key):
+                html = outputs[key]
+                self.assertIn('r="15.5"', html)
+                self.assertIn('stroke-width="2.5"', html)
+                self.assertIn('width="18"', html)
+                self.assertIn('height="18"', html)
+                self.assertIn('transform="translate(9 9)"', html)
+
+        # Collapsing the ring never removes the detailed groups from the popover.
+        popover = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "antigravity",
+                "icon": "gemini",
+                "label": "Gemini · Cuenta 1",
+                "rings": [
+                    {"id": "weekly", "label": "Semanal", "remaining": 74, "level": "ok"},
+                    {"id": "5h", "label": "5 horas", "remaining": 18, "level": "warn"},
+                ],
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "windows": [
+                            {"label": "5 horas", "remaining": 100, "level": "ok"},
+                            {"label": "Semanal", "remaining": 18, "level": "warn"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "windows": [
+                            {"label": "5 horas", "remaining": 74, "level": "ok"},
+                            {"label": "Semanal", "remaining": 97, "level": "ok"},
+                        ],
+                    },
+                ],
+            },
+        )
+        self.assertEqual(popover.count('class="usage-popover-group"'), 2)
+        self.assertIn("Gemini Models", popover)
+        self.assertIn("Claude and GPT models", popover)
+        self.assertEqual(popover.count('class="usage-popover-row"'), 4)
+
     def test_usage_ring_icons_are_enlarged_and_centered(self) -> None:
-        single, dual = self._eval(
+        single, gemini_multi, dual = self._eval(
             """[
               h.renderUsageRingSvg({icon: 'gemini', rings: [{remaining: 74, level: 'ok'}]}),
+              h.renderUsageRingSvg({
+                icon: 'gemini',
+                rings: [
+                  {remaining: 74, level: 'ok'},
+                  {remaining: 18, level: 'warn'},
+                ],
+              }),
               h.renderUsageRingSvg({
                 icon: 'opencode',
                 rings: [
@@ -335,15 +496,15 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
             ]"""
         )
 
-        for html, minimum in ((single, 18), (dual, 16)):
-            with self.subTest(minimum=minimum):
+        for html, expected in ((single, 18), (gemini_multi, 18), (dual, 16)):
+            with self.subTest(expected=expected):
                 match = re.search(
                     r'<g transform="translate\(([0-9.]+) ([0-9.]+)\)"><svg width="([0-9.]+)" height="([0-9.]+)"',
                     html,
                 )
                 self.assertIsNotNone(match, html)
                 offset_x, offset_y, icon_w, icon_h = (float(value) for value in match.groups())
-                self.assertGreaterEqual(icon_w, minimum)
+                self.assertEqual(icon_w, expected)
                 self.assertEqual(icon_w, icon_h)
                 self.assertAlmostEqual(offset_x, (36 - icon_w) / 2)
                 self.assertAlmostEqual(offset_y, (36 - icon_h) / 2)
