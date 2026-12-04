@@ -408,6 +408,12 @@ def _gemini_rings(
     groups: list[dict[str, Any]],
     now: float | None = None,
 ) -> list[dict[str, Any]]:
+    """Return the single Gemini Models ring shown next to the account.
+
+    The detailed per-window breakdown stays in ``account["groups"]`` for the hover
+    popover; the ring itself only surfaces the binding (lowest remaining) window of
+    the Gemini Models group so Gemini accounts render exactly one ring, like OpenCode.
+    """
     if not groups:
         return [_status_ring()]
     primary = next(
@@ -418,19 +424,17 @@ def _gemini_rings(
     if not windows:
         return [_status_ring()]
 
-    weekly = next((w for w in windows if _is_weekly(w)), None)
-    five_hour = next((w for w in windows if _is_five_hour(w)), None)
+    numeric = [w for w in windows if w.get("remaining") is not None]
+    if not numeric:
+        return [_ring_from_window(windows[0], now=now)]
 
-    if weekly is not None and five_hour is not None:
-        selected = [weekly, five_hour]
-    elif five_hour is not None:
-        selected = [five_hour]
-    elif weekly is not None:
-        selected = [weekly]
-    else:
-        selected = [windows[0]]
-
-    return [_ring_from_window(window, now=now) for window in selected]
+    # Lowest remaining quota binds; ties favor the five-hour window so the live
+    # short-term reset is shown when both windows report the same percentage.
+    selected = min(
+        numeric,
+        key=lambda w: (int(w["remaining"]), 0 if _is_five_hour(w) else 1),
+    )
+    return [_ring_from_window(selected, now=now)]
 
 
 def _clean_account_name(provider: str, raw_label: Any, index: int) -> str:

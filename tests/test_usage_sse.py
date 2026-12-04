@@ -167,6 +167,18 @@ class UsageWebServerTests(unittest.TestCase):
                     [account["icon"] for account in payload["accounts"]],
                     ["gemini", "opencode"],
                 )
+                gemini = payload["accounts"][0]
+                self.assertEqual(len(gemini["rings"]), 1)
+                self.assertEqual(gemini["rings"][0]["id"], "5h")
+                self.assertEqual(gemini["rings"][0]["remaining"], 18)
+                self.assertEqual(
+                    [group["name"] for group in gemini["groups"]],
+                    ["Gemini"],
+                )
+                self.assertEqual(
+                    [window["label"] for window in gemini["groups"][0]["windows"]],
+                    ["5 horas", "Semanal"],
+                )
                 self.assertEqual(harness.calls(), {"accounts": 1, "relay": 1})
 
                 cached = _get_json(harness.base_url, "/api/usage")
