@@ -146,14 +146,18 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('class="provider-icon-svg provider-icon-gemini"', gemini)
         self.assertIn('shape-rendering="geometricPrecision"', gemini)
         self.assertIn('preserveAspectRatio="xMidYMid meet"', gemini)
-        self.assertEqual(gemini.count("<linearGradient "), 3)
-        self.assertNotIn("<radialGradient", gemini)
+        self.assertEqual(gemini.count("<radialGradient "), 4)
+        self.assertNotIn("<linearGradient", gemini)
         self.assertNotIn("<clipPath", gemini)
         self.assertNotIn("<rect", gemini)
         self.assertIn('fill="#3186FF"', gemini)
-        self.assertIn('stop-color="#08B962"', gemini)
-        self.assertIn('stop-color="#F94543"', gemini)
-        self.assertIn('stop-color="#FABC12"', gemini)
+        self.assertIn('stop-color="#FA4442"', gemini)
+        self.assertIn('stop-color="#F9BD12"', gemini)
+        self.assertIn('stop-color="#09BA61"', gemini)
+        self.assertIn('cx="14" cy="0" r="13"', gemini)
+        self.assertIn('cx="0" cy="14" r="13"', gemini)
+        self.assertIn('cx="14" cy="28" r="13"', gemini)
+        self.assertIn('cx="28" cy="14" r="18"', gemini)
         self.assertIn('fill="url(#gemini-gradient-', gemini)
         self.assertIn(
             'd="M14 28C14 26.0633 13.6267 24.2433 12.88 22.54C12.1567 20.8367 11.165 19.355'
@@ -166,7 +170,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
             ' 19.355 15.8317 20.8367 15.085 22.54C14.3617 24.2433 14 26.0633 14 28Z"',
             gemini,
         )
-        self.assertEqual(gemini.count("<path "), 4)
+        self.assertEqual(gemini.count("<path "), 5)
 
         self.assertIn('width="14"', opencode)
         self.assertIn('height="14"', opencode)
@@ -174,8 +178,8 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('class="provider-icon-svg provider-icon-opencode"', opencode)
         self.assertIn('shape-rendering="geometricPrecision"', opencode)
         self.assertIn('preserveAspectRatio="xMidYMid meet"', opencode)
-        self.assertIn('fill="#F1ECEC"', opencode)
-        self.assertIn('fill="#4B4646"', opencode)
+        self.assertIn('fill="#EEEEEE"', opencode)
+        self.assertIn('fill="#4B4B4B"', opencode)
         self.assertIn('d="M24 32H8V16H24V32Z"', opencode)
         self.assertIn('d="M24 8H8V32H24V8ZM32 40H0V0H32V40Z"', opencode)
         self.assertNotIn("<rect", opencode)
@@ -210,7 +214,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         # block and an open upper slot, all on whole-unit coordinates.
         self.assertIn("M24 32H8V16H24V32Z", opencode)
         self.assertIn("M24 8H8V32H24V8ZM32 40H0V0H32V40Z", opencode)
-        frame = re.search(r'<path d="([^"]+)" fill="#F1ECEC"', opencode)
+        frame = re.search(r'<path d="([^"]+)" fill="#EEEEEE"', opencode)
         self.assertIsNotNone(frame, opencode)
         self.assertNotIn(".", frame.group(1), "OpenCode frame must use integer coordinates")
 
@@ -230,14 +234,14 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         renders = (first, second, third)
         id_sets = [set(re.findall(r'id="([^"]+)"', svg)) for svg in renders]
         for ids in id_sets:
-            self.assertEqual(len(ids), 3, "green, red and yellow gradients are expected")
+            self.assertEqual(len(ids), 4, "red, yellow, green and blue gradients are expected")
             self.assertTrue(all(value.startswith("gemini-gradient-") for value in ids))
-        self.assertEqual(len(set().union(*id_sets)), 9, "gradient ids must never collide")
+        self.assertEqual(len(set().union(*id_sets)), 12, "gradient ids must never collide")
 
         for svg in renders:
             ids = set(re.findall(r'id="([^"]+)"', svg))
             refs = set(re.findall(r"url\(#([^)]+)\)", svg))
-            self.assertEqual(len(refs), 3)
+            self.assertEqual(len(refs), 4)
             self.assertEqual(refs - ids, set())
 
     def _css_rule(self, selector: str) -> str:
@@ -325,7 +329,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('width="18"', single)
         self.assertIn('transform="translate(9 9)"', single)
         self.assertIn("provider-icon-gemini", single)
-        self.assertIn("linearGradient", single)
+        self.assertIn("radialGradient", single)
         single_arcs = re.findall(r'<circle class="usage-ring-arc[^>]*>', single)
         self.assertTrue(single_arcs)
         for arc in single_arcs:
@@ -845,15 +849,15 @@ class UsageUiHelperStaticTests(unittest.TestCase):
 
         for token in (
             "#3186FF",
-            "#F94543",
-            "#FABC12",
-            "#08B962",
-            "#F1ECEC",
-            "#4B4646",
+            "#FA4442",
+            "#F9BD12",
+            "#09BA61",
+            "#EEEEEE",
+            "#4B4B4B",
             'viewBox="0 0 28 28"',
             'viewBox="0 0 32 40"',
             'preserveAspectRatio="xMidYMid meet"',
-            "linearGradient",
+            "radialGradient",
             'shape-rendering="geometricPrecision"',
             'stroke="currentColor"',
             "rotate(-90 18 18)",
@@ -869,7 +873,7 @@ class UsageUiHelperStaticTests(unittest.TestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, source)
-        self.assertNotIn("radialGradient", source)
+        self.assertNotIn("linearGradient", source)
         self.assertNotIn("clipPath", source)
         self.assertNotIn("GEMINI_WEDGE_PATHS", source)
         self.assertNotIn("usage-popover-hint", source)

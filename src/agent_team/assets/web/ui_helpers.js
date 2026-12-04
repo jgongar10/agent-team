@@ -430,8 +430,8 @@
   }
 
   // Official Google Gemini sparkle (2025 four-color mark), 28x28 viewBox.
-  // The blue arm is the base fill; green, red and yellow gradient washes tint
-  // the remaining three arms like Google's official icon.
+  // Each arm gets a radial wash anchored at its tip; a final blue wash keeps
+  // the centre and right arm blue, matching Google's four-colour icon.
   const GEMINI_SPARKLE_PATH =
     "M14 28C14 26.0633 13.6267 24.2433 12.88 22.54C12.1567 20.8367 11.165 19.355 9.905 18.095C8.645 16.835 7.16333 15.8433 5.46 15.12C3.75667 14.3733 1.93667 14 0 14C1.93667 14 3.75667 13.6383 5.46 12.915C7.16333 12.1683 8.645 11.165 9.905 9.905C11.165 8.645 12.1567 7.16333 12.88 5.46C13.6267 3.75667 14 1.93667 14 0C14 1.93667 14.3617 3.75667 15.085 5.46C15.8317 7.16333 16.835 8.645 18.095 9.905C19.355 11.165 20.8367 12.1683 22.54 12.915C24.2433 13.6383 26.0633 14 28 14C26.0633 14 24.2433 14.3733 22.54 15.12C20.8367 15.8433 19.355 16.835 18.095 18.095C16.835 19.355 15.8317 20.8367 15.085 22.54C14.3617 24.2433 14 26.0633 14 28Z";
 
@@ -440,34 +440,39 @@
   const OPENCODE_FRAME_PATH = "M24 8H8V32H24V8ZM32 40H0V0H32V40Z";
   const OPENCODE_INNER_PATH = "M24 32H8V16H24V32Z";
 
+  function geminiArmGradient(id, cx, cy, radius, color) {
+    return (
+      `<radialGradient id="${id}" gradientUnits="userSpaceOnUse" cx="${cx}" cy="${cy}" r="${radius}">` +
+      `<stop stop-color="${color}"/><stop offset=".6" stop-color="${color}"/><stop offset="1" stop-color="${color}" stop-opacity="0"/>` +
+      `</radialGradient>`
+    );
+  }
+
   function renderGeminiIconSvg(px) {
     const uid = ++providerIconUid;
-    const greenId = `gemini-gradient-${uid}-green`;
     const redId = `gemini-gradient-${uid}-red`;
     const yellowId = `gemini-gradient-${uid}-yellow`;
+    const greenId = `gemini-gradient-${uid}-green`;
+    const blueId = `gemini-gradient-${uid}-blue`;
     return (
       `<svg ${providerIconAttrs(px)} viewBox="0 0 28 28" fill="none" preserveAspectRatio="xMidYMid meet" class="provider-icon-svg provider-icon-gemini" shape-rendering="geometricPrecision">` +
       `<defs>` +
-      `<linearGradient id="${greenId}" gradientUnits="userSpaceOnUse" x1="8.17" y1="18.08" x2="12.83" y2="14">` +
-      `<stop stop-color="#08B962"/><stop offset="1" stop-color="#08B962" stop-opacity="0"/>` +
-      `</linearGradient>` +
-      `<linearGradient id="${redId}" gradientUnits="userSpaceOnUse" x1="9.33" y1="6.42" x2="13.42" y2="12.83">` +
-      `<stop stop-color="#F94543"/><stop offset="1" stop-color="#F94543" stop-opacity="0"/>` +
-      `</linearGradient>` +
-      `<linearGradient id="${yellowId}" gradientUnits="userSpaceOnUse" x1="4.08" y1="15.75" x2="20.42" y2="14">` +
-      `<stop stop-color="#FABC12"/><stop offset=".46" stop-color="#FABC12" stop-opacity="0"/>` +
-      `</linearGradient>` +
+      geminiArmGradient(redId, 14, 0, 13, "#FA4442") +
+      geminiArmGradient(yellowId, 0, 14, 13, "#F9BD12") +
+      geminiArmGradient(greenId, 14, 28, 13, "#09BA61") +
+      geminiArmGradient(blueId, 28, 14, 18, "#3186FF") +
       `</defs>` +
       `<path d="${GEMINI_SPARKLE_PATH}" fill="#3186FF"/>` +
-      `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${greenId})"/>` +
       `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${redId})"/>` +
       `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${yellowId})"/>` +
+      `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${greenId})"/>` +
+      `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${blueId})"/>` +
       `</svg>`
     );
   }
 
   function renderOpenCodeIconSvg(px) {
-    return `<svg ${providerIconAttrs(px)} viewBox="0 0 32 40" fill="none" preserveAspectRatio="xMidYMid meet" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="${OPENCODE_FRAME_PATH}" fill="#F1ECEC"/><path d="${OPENCODE_INNER_PATH}" fill="#4B4646"/></svg>`;
+    return `<svg ${providerIconAttrs(px)} viewBox="0 0 32 40" fill="none" preserveAspectRatio="xMidYMid meet" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="${OPENCODE_FRAME_PATH}" fill="#EEEEEE"/><path d="${OPENCODE_INNER_PATH}" fill="#4B4B4B"/></svg>`;
   }
 
   function renderProviderIconSvg(icon, size = 14) {
