@@ -90,7 +90,7 @@ def _opencode_account(*, account_label: str = "Principal") -> dict[str, object]:
 
 
 class UsageSnapshotTests(unittest.TestCase):
-    def test_gemini_single_binding_ring_and_full_group_breakdown(self) -> None:
+    def test_gemini_five_hour_ring_and_full_group_breakdown(self) -> None:
         snapshot = build_usage_snapshot(
             [_opencode_account(), _gemini_account()],
             relay_status={"installed": True, "active": True, "proxy_ok": True},
@@ -107,8 +107,8 @@ class UsageSnapshotTests(unittest.TestCase):
         self.assertEqual(gemini["label"], "Gemini · Cuenta 1")
         self.assertEqual(gemini["account_name"], "Cuenta 1")
 
-        # Exactly one ring, derived from the binding Gemini window (18% < 74%),
-        # never from the lower Claude/GPT quota (10%).
+        # Exactly one ring, always the five-hour Gemini Models window, never the
+        # weekly window (74%) nor the lower Claude/GPT quota (10%).
         self.assertEqual(len(gemini["rings"]), 1)
         ring = gemini["rings"][0]
         self.assertEqual(ring["label"], "5 horas")
@@ -141,6 +141,38 @@ class UsageSnapshotTests(unittest.TestCase):
         )
         self.assertEqual(gemini["live"]["requests"], 0)
         self.assertFalse(gemini["live"]["active"])
+
+    def test_gemini_ring_always_uses_five_hour_window_over_lower_weekly(self) -> None:
+        snapshot = build_usage_snapshot(
+            [_gemini_account(remaining_weekly="16%", remaining_five="66%")],
+            now=_NOW,
+        )
+        gemini = snapshot["accounts"][0]
+
+        # The ring follows the 5-hour window even though Weekly is lower (16%)
+        # and the Claude/GPT group is lower still (10%).
+        self.assertEqual(len(gemini["rings"]), 1)
+        ring = gemini["rings"][0]
+        self.assertEqual(ring["id"], "5h")
+        self.assertEqual(ring["label"], "5 horas")
+        self.assertEqual(ring["remaining"], 66)
+        self.assertEqual(ring["level"], "ok")
+        self.assertEqual(ring["resets_at"], "2 h 16 min")
+
+        # The hover popover still receives both Gemini windows and the Claude/GPT group.
+        self.assertEqual([group["name"] for group in gemini["groups"]], ["Gemini", "Claude"])
+        self.assertEqual(
+            [window["label"] for window in gemini["groups"][0]["windows"]],
+            ["5 horas", "Semanal"],
+        )
+        self.assertEqual(
+            [window["remaining"] for window in gemini["groups"][0]["windows"]],
+            [66, 16],
+        )
+        self.assertEqual(
+            [window["remaining"] for window in gemini["groups"][1]["windows"]],
+            [10],
+        )
 
     def test_gemini_single_ring_tie_break_and_group_fallback(self) -> None:
         tied = build_usage_snapshot(
