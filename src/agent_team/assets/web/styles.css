@@ -3171,26 +3171,27 @@ span.composer-att-thumb {
   border: none;
   border-radius: 999px;
   background: transparent;
-  color: #a1a1aa;
+  color: var(--text-secondary);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+  transform: none;
   transition:
     background 140ms var(--ease-ui),
     box-shadow 160ms var(--ease-ui),
-    color 140ms var(--ease-ui),
-    transform 140ms var(--ease-ui);
+    color 140ms var(--ease-ui);
 }
 .settings-gear-btn svg {
   display: block;
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
   pointer-events: none;
 }
 .settings-gear-btn:hover {
   background: rgba(255, 255, 255, 0.08);
   color: #f4f4f5;
+  transform: none;
 }
-.settings-gear-btn:active { transform: scale(0.96); }
+.settings-gear-btn:active { transform: none; }
 .settings-gear-btn:focus-visible {
   outline: 2px solid rgba(242, 242, 245, 0.72);
   outline-offset: 2px;
