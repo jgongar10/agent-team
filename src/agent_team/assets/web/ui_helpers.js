@@ -725,7 +725,7 @@
 
     return (
       `<div class="usage-popover-head">${renderProviderIconSvg("gauge", 14)}<span>Uso</span></div>` +
-      `<div class="usage-popover-account">${renderProviderIconSvg(icon, 18)}<span class="usage-popover-account-title">${esc(title)}</span></div>` +
+      `<div class="usage-popover-account"><span class="usage-popover-account-icon">${renderProviderIconSvg(icon, 18)}</span><span class="usage-popover-account-title" title="${esc(title)}">${esc(title)}</span></div>` +
       body +
       live
     );
