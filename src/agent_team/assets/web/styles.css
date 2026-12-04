@@ -3282,10 +3282,16 @@ span.composer-att-thumb {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin-bottom: 8px;
   color: #f4f4f5;
   font-size: 13.5px;
   font-weight: 600;
+}
+.usage-popover-account-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 .usage-popover-account svg {
   flex-shrink: 0;

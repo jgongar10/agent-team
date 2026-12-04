@@ -94,6 +94,53 @@ def _read_agy_settings(settings_path: Path | None = None) -> dict[str, Any]:
         return {}
 
 
+def read_agy_account_email(
+    home_dir: Path | None = None,
+    *,
+    oauth_token_path: Path | None = None,
+    cache_path: Path | None = None,
+) -> str:
+    """Return the signed-in `agy` account email without ever exposing OAuth secrets.
+
+    Only the non-secret ``id_token_email`` field from the OAuth token file is read.
+    When that file is missing or unreadable, the CLI project-id cache is used as a
+    fallback because its keys are account emails.
+    """
+    base_home = Path(home_dir) if home_dir is not None else Path.home()
+    token_file = oauth_token_path or (
+        base_home / ".gemini" / "antigravity-acp" / "antigravity-oauth-token"
+    )
+    cache_file = cache_path or (
+        base_home
+        / ".gemini"
+        / "antigravity-cli"
+        / "cache"
+        / "default_cloud_project_ids.json"
+    )
+
+    def _load_json_dict(path: Path) -> dict[str, Any]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    token_data = _load_json_dict(token_file)
+    token_email = token_data.get("id_token_email")
+    if isinstance(token_email, str):
+        cleaned = token_email.strip()
+        if cleaned and "@" in cleaned:
+            return cleaned
+
+    cache_data = _load_json_dict(cache_file)
+    email_keys = [str(key).strip() for key in cache_data if "@" in str(key)]
+    if len(email_keys) == 1:
+        return email_keys[0]
+    if len(cache_data) == 1 and email_keys:
+        return email_keys[0]
+    return ""
+
+
 def detect_host_terminal() -> tuple[str, list[str]] | None:
     """Detect a native desktop terminal emulator for launching interactive `agy` login."""
     if sys.platform == "darwin":
@@ -148,6 +195,7 @@ def get_agy_status(
         "model_provider": model_provider,
         "gemini_api_key_set": gemini_key_set,
         "adc_enabled": adc_enabled,
+        "email": "",
         "quota": [],
         "models_count": 0,
         "terminal_available": bool(term_info),
@@ -163,6 +211,7 @@ def get_agy_status(
     if model_provider == "gemini":
         base["auth_mode"] = "gemini_api_key"
         base["authenticated"] = gemini_key_set
+        base["email"] = read_agy_account_email() if gemini_key_set else ""
         base["detail"] = (
             "Modo oficial Gemini API Key activo (`GEMINI_API_KEY` detectada)."
             if gemini_key_set
@@ -188,6 +237,7 @@ def get_agy_status(
     if rc_usage == 0 or models:
         base["authenticated"] = True
         base["auth_mode"] = "adc" if adc_enabled else "oauth"
+        base["email"] = read_agy_account_email()
         if quota:
             base["detail"] = (
                 f"Sesión activa en Antigravity ({len(models)} modelos disponibles)."

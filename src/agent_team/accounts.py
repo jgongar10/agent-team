@@ -513,6 +513,7 @@ class AccountStore:
         subtitle = acc.subtitle or pdef["subtitle"]
         quota: list[dict[str, str]] = []
         auth_mode = acc.auth_mode
+        email = ""
 
         if acc.provider == "mock":
             authenticated = True
@@ -537,6 +538,7 @@ class AccountStore:
                 authenticated = bool(st.get("authenticated", False))
                 auth_mode = str(st.get("auth_mode", "none"))
                 quota = list(st.get("quota", []))
+                email = str(st.get("email") or "").strip()
                 detail = str(st.get("detail", ""))
                 if not installed:
                     status_label = "No instalado"
@@ -685,6 +687,7 @@ class AccountStore:
             "api_key_env": overlay["api_key_env"],
             "api_base": overlay["api_base"],
             "quota": quota,
+            "email": email,
             "terminal_available": bool(self._terminal_detector()),
         }
 

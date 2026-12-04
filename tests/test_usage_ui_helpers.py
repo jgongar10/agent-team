@@ -695,7 +695,11 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn("provider-icon-gauge", html)
         self.assertIn("<span>Uso</span>", html)
         self.assertIn('class="usage-popover-account"', html)
-        self.assertIn('class="usage-popover-account-title">Gemini · Cuenta 1</span>', html)
+        self.assertIn(
+            'class="usage-popover-account-title" title="Gemini · Cuenta 1">Gemini · Cuenta 1</span>',
+            html,
+        )
+        self.assertIn('class="usage-popover-account-icon"', html)
         self.assertIn('width="18"', html)
 
         self.assertIn('class="usage-popover-group"', html)
@@ -716,6 +720,42 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertNotIn("usage-popover-hint", html)
         self.assertNotIn("Clic para gestionar cuentas", html)
         self.assertNotIn("usage-popover-empty", html)
+
+    def test_usage_popover_email_labels_fit_with_full_title_attribute(self) -> None:
+        email_label = "Gemini · alice.long.address@gmail.com"
+        account = {
+            "id": "antigravity:default",
+            "provider": "antigravity",
+            "icon": "gemini",
+            "label": email_label,
+            "authenticated": True,
+            "rings": [{"id": "5h", "label": "Semanal", "remaining": 74, "level": "ok"}],
+            "groups": [],
+        }
+
+        html = self._eval("h.renderUsagePopoverHtml(data)", data=account)
+        self.assertIn(
+            f'class="usage-popover-account-title" title="{email_label}">{email_label}</span>',
+            html,
+        )
+        self.assertIn('class="usage-popover-account-icon"', html)
+
+        rings = self._eval("h.renderUsageRingsHtml(data)", data=[account])
+        self.assertIn(
+            f'aria-label="Uso de {email_label}: Semanal 74 % restante"',
+            rings,
+        )
+
+        hostile_label = 'Gemini · <alice.long.address@gmail.com> & "x"'
+        escaped = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={**account, "label": hostile_label},
+        )
+        escaped_label = "Gemini · &lt;alice.long.address@gmail.com&gt; &amp; &quot;x&quot;"
+        self.assertIn(f'title="{escaped_label}"', escaped)
+        self.assertIn(f'class="usage-popover-account-title" title="{escaped_label}">{escaped_label}</span>', escaped)
+        self.assertNotIn(hostile_label, escaped)
+        self.assertNotIn("<alice.long.address@gmail.com>", escaped)
 
     def test_usage_popover_formats_iso_reset_timestamps(self) -> None:
         future = datetime.now(timezone.utc) + timedelta(days=5, hours=3, minutes=10)
@@ -880,6 +920,26 @@ class UsageUiHelperStaticTests(unittest.TestCase):
         self.assertNotIn("GEMINI_WEDGE_PATHS", source)
         self.assertNotIn("usage-popover-hint", source)
         self.assertNotIn("Clic para gestionar cuentas", source)
+
+    def test_usage_popover_layout_guards_long_email_labels(self) -> None:
+        styles = STYLES_PATH.read_text(encoding="utf-8")
+
+        def rule(selector: str) -> str:
+            match = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", styles)
+            self.assertIsNotNone(match, f"missing CSS rule {selector}")
+            return match.group(1)
+
+        self.assertIn("min-width: 0", rule(".usage-popover-account"))
+        self.assertIn("flex-shrink: 0", rule(".usage-popover-account-icon"))
+        title = rule(".usage-popover-account-title")
+        for declaration in (
+            "min-width: 0",
+            "overflow: hidden",
+            "text-overflow: ellipsis",
+            "white-space: nowrap",
+        ):
+            with self.subTest(declaration=declaration):
+                self.assertIn(declaration, title)
 
     def test_existing_ui_helper_exports_are_preserved(self) -> None:
         if not NODE:
