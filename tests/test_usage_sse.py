@@ -42,13 +42,13 @@ def _gemini_account() -> dict[str, Any]:
             {
                 "group": "Gemini Models",
                 "window": "Weekly",
-                "remaining": "74%",
+                "remaining": "16%",
                 "resets_at": "2026-12-10T09:00",
             },
             {
                 "group": "Gemini Models",
                 "window": "5 hours",
-                "remaining": "18%",
+                "remaining": "66%",
                 "resets_at": "2026-12-03T20:00",
             },
         ],
@@ -170,7 +170,8 @@ class UsageWebServerTests(unittest.TestCase):
                 gemini = payload["accounts"][0]
                 self.assertEqual(len(gemini["rings"]), 1)
                 self.assertEqual(gemini["rings"][0]["id"], "5h")
-                self.assertEqual(gemini["rings"][0]["remaining"], 18)
+                self.assertEqual(gemini["rings"][0]["remaining"], 66)
+                self.assertEqual(gemini["rings"][0]["level"], "ok")
                 self.assertEqual(
                     [group["name"] for group in gemini["groups"]],
                     ["Gemini"],
