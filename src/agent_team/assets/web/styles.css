@@ -3125,18 +3125,18 @@ span.composer-att-thumb {
   color: var(--text-secondary);
   cursor: default;
   -webkit-tap-highlight-color: transparent;
+  transform: none;
   transition:
     background 140ms var(--ease-ui),
     box-shadow 160ms var(--ease-ui),
-    opacity 160ms var(--ease-ui),
-    transform 140ms var(--ease-ui);
+    opacity 160ms var(--ease-ui);
 }
 .usage-ring-btn:hover {
   background: rgba(255, 255, 255, 0.05);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.05);
-  transform: scale(1.04);
+  transform: none;
 }
-.usage-ring-btn:active { transform: scale(0.98); }
+.usage-ring-btn:active { transform: none; }
 .usage-ring-btn:focus-visible {
   outline: 2px solid rgba(242, 242, 245, 0.72);
   outline-offset: 2px;

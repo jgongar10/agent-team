@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPERS_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "ui_helpers.js"
+STYLES_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "styles.css"
 NODE = shutil.which("node")
 
 
@@ -141,16 +142,35 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('width="14"', gemini)
         self.assertIn('height="14"', gemini)
         self.assertIn('viewBox="0 0 24 24"', gemini)
-        self.assertIn('fill="#9b72cb"', gemini)
         self.assertIn('class="provider-icon-svg provider-icon-gemini"', gemini)
-        self.assertIn("<path ", gemini)
+        self.assertIn("<radialGradient ", gemini)
+        self.assertIn("<clipPath ", gemini)
+        self.assertIn('stop-color="#2275e7"', gemini)
+        self.assertIn('fill="#d13f43"', gemini)
+        self.assertIn('fill="#c19500"', gemini)
+        self.assertIn('fill="#02a05b"', gemini)
+        self.assertIn('fill="#cc6659"', gemini)
+        self.assertIn('fill="#6baf53"', gemini)
+        self.assertIn('fill="#377de3"', gemini)
+        self.assertGreaterEqual(gemini.count("<path "), 24)
+        self.assertNotIn('fill="#9b72cb"', gemini.lower())
+        self.assertNotIn('fill="#1f232a"', gemini.lower())
 
         self.assertIn('width="14"', opencode)
-        self.assertIn('fill="#71717a"', opencode)
-        self.assertIn('stroke="#e4e4e7"', opencode)
-        self.assertIn('fill="#e4e4e7"', opencode)
+        self.assertIn('height="14"', opencode)
+        self.assertIn('viewBox="0 0 24 24"', opencode)
         self.assertIn('class="provider-icon-svg provider-icon-opencode"', opencode)
-        self.assertGreaterEqual(opencode.count("<rect "), 3)
+        self.assertIn('fill="#b4b4b4"', opencode)
+        self.assertIn('fill="#474747"', opencode)
+        self.assertIn('fill-rule="evenodd"', opencode)
+        self.assertIn(
+            'd="M3.36 1.2h17.28v21.6H3.36zM7.68 5.52h8.64v12.96H7.68z"',
+            opencode,
+        )
+        self.assertIn('<rect x="7.68" y="9.84" width="8.64" height="8.64"', opencode)
+        self.assertNotIn('fill="#71717a"', opencode.lower())
+        self.assertNotIn('stroke="#e4e4e7"', opencode.lower())
+        self.assertNotIn('fill="#e4e4e7"', opencode.lower())
 
         self.assertIn('stroke="currentColor"', gauge)
         self.assertIn('class="provider-icon-svg provider-icon-gauge"', gauge)
@@ -163,6 +183,62 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         fallback = self._eval("h.renderProviderIconSvg('claude', 13)")
         self.assertIn('width="13"', fallback)
         self.assertIn("<svg ", fallback)
+
+    def test_gemini_gradient_ids_stay_local_to_each_render(self) -> None:
+        first, second = self._eval(
+            "[h.renderProviderIconSvg('gemini', 14), h.renderProviderIconSvg('gemini', 12)]"
+        )
+        first_ids = set(re.findall(r'id="([^"]+)"', first))
+        second_ids = set(re.findall(r'id="([^"]+)"', second))
+        self.assertTrue(first_ids)
+        self.assertTrue(second_ids)
+        self.assertFalse(first_ids & second_ids)
+
+        for svg in (first, second):
+            ids = set(re.findall(r'id="([^"]+)"', svg))
+            refs = set(re.findall(r"url\(#([^)]+)\)", svg))
+            self.assertTrue(refs)
+            self.assertEqual(refs - ids, set())
+
+    def _css_rule(self, selector: str) -> str:
+        source = STYLES_PATH.read_text(encoding="utf-8")
+        match = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", source)
+        self.assertIsNotNone(match, f"missing CSS rule {selector}")
+        return match.group(1)
+
+    def test_usage_ring_buttons_never_shift_on_hover_or_press(self) -> None:
+        base = self._css_rule(".usage-ring-btn")
+        hover = self._css_rule(".usage-ring-btn:hover")
+        active = self._css_rule(".usage-ring-btn:active")
+        focus = self._css_rule(".usage-ring-btn:focus-visible")
+
+        self.assertIn("transform: none", base)
+        self.assertIn("transform: none", hover)
+        self.assertIn("transform: none", active)
+        transition = re.search(r"transition:\s*([^;]+);", base)
+        self.assertIsNotNone(transition)
+        self.assertNotIn("transform", transition.group(1))
+
+        for selector, body in (
+            (".usage-ring-btn:hover", hover),
+            (".usage-ring-btn:active", active),
+            (".usage-ring-btn:focus-visible", focus),
+        ):
+            with self.subTest(selector=selector):
+                for token in ("scale(", "translateY(", "translate(", "rotate("):
+                    self.assertNotIn(token, body)
+                for prop in (
+                    "padding",
+                    "margin",
+                    "border-width",
+                    "top:",
+                    "bottom:",
+                    "left:",
+                    "right:",
+                    "width:",
+                    "height:",
+                ):
+                    self.assertNotIn(prop, body)
 
     # ---------------------------------------------------------------- rings
 
@@ -206,7 +282,13 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('stroke-dasharray="91.11"', single)
         self.assertIn('stroke-dashoffset="23.69"', single)
         self.assertIn('width="14"', single)
-        self.assertNotIn('opacity="0"', single)
+        self.assertIn('transform="translate(11 11)"', single)
+        self.assertIn("provider-icon-gemini", single)
+        self.assertIn("radialGradient", single)
+        single_arcs = re.findall(r'<circle class="usage-ring-arc[^>]*>', single)
+        self.assertTrue(single_arcs)
+        for arc in single_arcs:
+            self.assertNotIn(' opacity="0"', arc)
         self.assertEqual(single.count("usage-ring-track"), 1)
         self.assertEqual(single.count("usage-ring-arc"), 1)
 
@@ -217,6 +299,8 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('level-ok', dual)
         self.assertIn('level-warn', dual)
         self.assertIn('width="12"', dual)
+        self.assertIn('transform="translate(12 12)"', dual)
+        self.assertIn("provider-icon-gemini", dual)
         self.assertIn('stroke-dashoffset="25.32"', dual)
         self.assertIn('stroke-dashoffset="59.25"', dual)
         self.assertEqual(dual.count("usage-ring-track"), 2)
@@ -231,7 +315,10 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         for key in ("zero", "muted"):
             with self.subTest(key=key):
                 html = outputs[key]
-                self.assertIn('opacity="0"', html)
+                arcs = re.findall(r'<circle class="usage-ring-arc[^>]*>', html)
+                self.assertTrue(arcs)
+                for arc in arcs:
+                    self.assertIn(' opacity="0"', arc)
                 self.assertIn("usage-ring-track", html)
 
     def test_ring_dash_offsets_track_remaining_percentage(self) -> None:
@@ -514,9 +601,17 @@ class UsageUiHelperStaticTests(unittest.TestCase):
                 self.assertIn(f"    {name},", source)
 
         for token in (
-            "#9b72cb",
-            "#e4e4e7",
-            "#71717a",
+            "#2275e7",
+            "[209, 63, 67]",
+            "[193, 149, 0]",
+            "[2, 160, 91]",
+            "[204, 102, 89]",
+            "[107, 175, 83]",
+            "[55, 125, 227]",
+            "#b4b4b4",
+            "#474747",
+            "radialGradient",
+            "clipPath",
             'stroke="currentColor"',
             "rotate(-90 18 18)",
             "usage-ring-arc level-",

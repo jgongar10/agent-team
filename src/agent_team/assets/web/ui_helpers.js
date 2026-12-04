@@ -306,15 +306,13 @@
       .join("");
   }
 
+  let providerIconUid = 0;
+
   const PROVIDER_ICONS = {
     claude:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="12" y1="3" x2="12" y2="21"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/><line x1="18.4" y1="5.6" x2="5.6" y2="18.4"/><line x1="7.5" y1="3.8" x2="16.5" y2="20.2"/><line x1="20.2" y1="7.5" x2="3.8" y2="16.5"/></svg>',
     codex:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1"/><path d="M12 3.2a4.3 4.3 0 0 1 4.1 3l2.9 1.7a4.3 4.3 0 0 1 1.4 5.8l-1.5 2.6a4.3 4.3 0 0 1-5.8 1.5l-1.1-.6"/><path d="M12 20.8a4.3 4.3 0 0 1-4.1-3L5 16.1a4.3 4.3 0 0 1-1.4-5.8l1.5-2.6a4.3 4.3 0 0 1 5.8-1.5l1.1.6"/><path d="M9.3 8.9l5.4-3.1M14.7 15.1l-5.4 3.1M9.3 15.1V8.9M14.7 8.9v6.2"/></svg>',
-    opencode:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="5" y="4" width="14" height="16" rx="2"/><rect x="9.2" y="8.5" width="5.6" height="6.8" rx="0.8" fill="currentColor" stroke="none"/></svg>',
-    gemini:
-      '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2c.5 4.8 4.4 8.7 9.2 9.2-4.8.5-8.7 4.4-9.2 9.2-.5-4.8-4.4-8.7-9.2-9.2 4.8-.5 8.7-4.4 9.2-9.2z"/></svg>',
     ollama:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3L12 3z"/><path d="M12 12l7.5-4.7M12 12v9M12 12L4.5 7.3"/></svg>',
     openrouter:
@@ -347,7 +345,8 @@
 
   function iconForProvider(iconOrPreset) {
     const k = String(iconOrPreset || "").toLowerCase();
-    if (k === "antigravity" || k === "gemini") return PROVIDER_ICONS.gemini;
+    if (k === "antigravity" || k === "gemini") return renderGeminiIconSvg(14);
+    if (k === "opencode" || k === "open-code" || k === "open code") return renderOpenCodeIconSvg(14);
     if (k === "anthropic" || k === "claude") return PROVIDER_ICONS.claude;
     if (k === "openai" || k === "codex") return PROVIDER_ICONS.codex;
     return PROVIDER_ICONS[k] || PROVIDER_ICONS.mock;
@@ -426,24 +425,84 @@
     return String(Math.round(Number(value) * 100) / 100);
   }
 
+  function providerIconAttrs(px) {
+    return `width="${px}" height="${px}" aria-hidden="true" focusable="false"`;
+  }
+
+  const GEMINI_STAR_PATH =
+    "M12 22.8A12.874 12.874 0 0 0 1.2 12 12.874 12.874 0 0 0 12 1.2a12.874 12.874 0 0 0 10.8 10.8 12.874 12.874 0 0 0-10.8 10.8Z";
+
+  const GEMINI_WEDGE_PATHS = (() => {
+    const stops = [
+      [0, [34, 117, 231]],
+      [45, [34, 117, 231]],
+      [90, [2, 160, 91]],
+      [135, [107, 175, 83]],
+      [180, [193, 149, 0]],
+      [225, [204, 102, 89]],
+      [270, [209, 63, 67]],
+      [315, [55, 125, 227]],
+      [360, [34, 117, 231]],
+    ];
+    const toHex = (rgb) => `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    const colorAt = (degrees) => {
+      for (let i = 0; i < stops.length - 1; i += 1) {
+        const [start, from] = stops[i];
+        const [end, to] = stops[i + 1];
+        if (degrees >= start && degrees <= end) {
+          const t = (degrees - start) / (end - start);
+          return toHex(from.map((v, index) => Math.round(v + (to[index] - v) * t)));
+        }
+      }
+      return toHex(stops[0][1]);
+    };
+    const point = (degrees) => {
+      const radians = (degrees * Math.PI) / 180;
+      return `${(12 + 30 * Math.cos(radians)).toFixed(3)} ${(12 + 30 * Math.sin(radians)).toFixed(3)}`;
+    };
+    const wedges = [];
+    for (let i = 0; i < 24; i += 1) {
+      const start = (360 * i) / 24 - 180 / 24;
+      const end = start + 360 / 24;
+      const mid = (start + end) / 2;
+      wedges.push(`<path d="M12 12L${point(start)}L${point(end)}Z" fill="${colorAt(mid)}"/>`);
+    }
+    return wedges;
+  })();
+
+  function renderGeminiIconSvg(px) {
+    const uid = ++providerIconUid;
+    const clipId = `gemini-clip-${uid}`;
+    const coreId = `gemini-core-${uid}`;
+    return (
+      `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-gemini">` +
+      `<defs><clipPath id="${clipId}"><path d="${GEMINI_STAR_PATH}"/></clipPath>` +
+      `<radialGradient id="${coreId}" gradientUnits="userSpaceOnUse" cx="12" cy="12" r="7">` +
+      `<stop offset="0" stop-color="#2275e7"/><stop offset=".3" stop-color="#2275e7" stop-opacity=".7"/><stop offset=".6" stop-color="#2275e7" stop-opacity=".4"/><stop offset=".8" stop-color="#2275e7" stop-opacity=".15"/><stop offset="1" stop-color="#2275e7" stop-opacity="0"/>` +
+      `</radialGradient></defs>` +
+      `<g clip-path="url(#${clipId})"><rect width="24" height="24" fill="#2275e7"/>` +
+      GEMINI_WEDGE_PATHS.join("") +
+      `<rect width="24" height="24" fill="url(#${coreId})"/></g></svg>`
+    );
+  }
+
+  function renderOpenCodeIconSvg(px) {
+    return `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="M3.36 1.2h17.28v21.6H3.36zM7.68 5.52h8.64v12.96H7.68z" fill="#b4b4b4" fill-rule="evenodd"/><rect x="7.68" y="9.84" width="8.64" height="8.64" fill="#474747"/></svg>`;
+  }
+
   function renderProviderIconSvg(icon, size = 14) {
     const numeric = Number(size);
     const px = Number.isFinite(numeric) && numeric > 0 ? Math.round(numeric * 10) / 10 : 14;
     const key = String(icon || "").trim().toLowerCase();
-    const common = `width="${px}" height="${px}" aria-hidden="true" focusable="false"`;
 
-    if (key === "gemini" || key === "antigravity") {
-      return `<svg ${common} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-gemini"><path d="M12 1.8c.55 5.55 4.65 9.65 10.2 10.2-5.55.55-9.65 4.65-10.2 10.2-.55-5.55-4.65-9.65-10.2-10.2C7.35 11.45 11.45 7.35 12 1.8Z" fill="#9b72cb"/></svg>`;
-    }
-    if (key === "opencode" || key === "open-code" || key === "open code") {
-      return `<svg ${common} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><rect x="3.4" y="2.4" width="17.2" height="19.2" rx="2.6" stroke="#e4e4e7" stroke-width="1.9"/><rect x="8.1" y="7" width="7.8" height="10" rx="1.1" fill="#71717a"/><rect x="10.15" y="9.35" width="3.7" height="5.3" rx="0.6" fill="#e4e4e7"/></svg>`;
-    }
+    if (key === "gemini" || key === "antigravity") return renderGeminiIconSvg(px);
+    if (key === "opencode" || key === "open-code" || key === "open code") return renderOpenCodeIconSvg(px);
     if (key === "gauge" || key === "usage" || key === "dial") {
-      return `<svg ${common} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="provider-icon-svg provider-icon-gauge"><path d="M4.2 18.2a8.9 8.9 0 1 1 15.6 0"/><path d="M12 13.6l3.6-3.6"/><circle cx="12" cy="14.2" r="1.3" fill="currentColor" stroke="none"/></svg>`;
+      return `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="provider-icon-svg provider-icon-gauge"><path d="M4.2 18.2a8.9 8.9 0 1 1 15.6 0"/><path d="M12 13.6l3.6-3.6"/><circle cx="12" cy="14.2" r="1.3" fill="currentColor" stroke="none"/></svg>`;
     }
 
     const base = iconForProvider(key);
-    return base.replace("<svg ", `<svg ${common} `);
+    return base.replace("<svg ", `<svg ${providerIconAttrs(px)} `);
   }
 
   function usageAccountIcon(account) {
