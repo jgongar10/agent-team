@@ -376,8 +376,8 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 provider: 'antigravity',
                 icon: 'gemini',
                 rings: [
-                  {id: 'weekly', label: 'Semanal', remaining: 74, level: 'ok'},
-                  {id: '5h', label: '5 horas', remaining: 18, level: 'warn'},
+                  {id: 'weekly', label: 'Semanal', remaining: 18, level: 'warn'},
+                  {id: '5h', label: '5 horas', remaining: 74, level: 'ok'},
                 ],
               }),
               gemini_provider_only: h.renderUsageRingSvg({
@@ -423,16 +423,18 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertNotIn('r="16"', gemini_two)
         self.assertNotIn('r="12.2"', gemini_two)
         self.assertIn('data-ring-id="5h"', gemini_two)
-        self.assertIn('usage-ring-arc level-warn', gemini_two)
+        self.assertIn('usage-ring-arc level-ok', gemini_two)
+        self.assertNotIn('usage-ring-arc level-warn', gemini_two)
+        self.assertIn('stroke-dashoffset="25.32"', gemini_two)
         self.assertEqual(gemini_two.count("usage-ring-track"), 1)
         self.assertEqual(gemini_two.count("usage-ring-arc"), 1)
         self.assertIn("provider-icon-gemini", gemini_two)
 
-        # Provider-only, icon-only and tied Gemini accounts take the same path;
-        # ties favor the five-hour window so the short-term reset stays visible.
+        # The five-hour window wins even when the weekly window has less
+        # remaining; without one, the first ring is used.
         for key, ring_id in (
             ("gemini_provider_only", "5h"),
-            ("gemini_icon_only", "b"),
+            ("gemini_icon_only", "a"),
             ("gemini_tie", "5h"),
         ):
             with self.subTest(key=key):
