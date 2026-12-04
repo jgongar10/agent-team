@@ -164,86 +164,6 @@ input[type="search"]::-webkit-search-cancel-button {
   white-space: nowrap;
 }
 
-.accounts-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  padding: 4px 9px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  border: 1px solid transparent;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 150ms var(--ease-ui), color 150ms var(--ease-ui);
-}
-.accounts-pill-btn:hover,
-.accounts-pill-btn[aria-expanded="true"] {
-  background: var(--bg-shell-hover);
-  color: var(--text-primary);
-}
-.accounts-pill-btn .dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  flex-shrink: 0;
-}
-.accounts-pill-btn.connected .dot { background: var(--green); }
-.accounts-pill-btn.warn { color: var(--amber); }
-.accounts-pill-btn.warn .dot { background: var(--amber); }
-.accounts-pill-btn.error .dot { background: var(--red); }
-.pill-caret { color: var(--text-muted); flex-shrink: 0; }
-
-.relay-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  font-family: var(--font-mono);
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: color 150ms var(--ease-ui), background 150ms var(--ease-ui);
-}
-.relay-pill:hover {
-  color: var(--text-primary);
-  background: var(--bg-shell-hover);
-}
-.relay-pill .dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--text-muted);
-}
-.relay-pill.online .dot { background: var(--green); }
-.relay-pill.warn .dot { background: var(--amber); }
-
-.conn-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-  padding: 4px 6px;
-  white-space: nowrap;
-}
-.conn-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--amber); }
-/* Connected is the happy path: keep the topbar clean instead of parking a lone green dot at the edge. */
-.conn-pill.connected { display: none; }
-.conn-pill.error .dot { background: var(--red); }
-.conn-pill.error { color: var(--red); }
-
 /* ==========================================================================
    Buttons
    ========================================================================== */
@@ -2559,10 +2479,6 @@ input[type="search"]::-webkit-search-cancel-button {
   .run-strip-tasks { padding: 4px 10px 8px; }
 }
 
-@media (max-width: 480px) {
-  .relay-pill { display: none; }
-}
-
 /* ==========================================================================
    Composer attachments, voice dictation & drag-and-drop
    ========================================================================== */
@@ -3256,7 +3172,6 @@ span.composer-att-thumb {
   animation: usagePopoverIn 150ms var(--ease-ui);
 }
 .usage-popover.hidden { display: none; }
-.usage-popover.is-open { animation: usagePopoverIn 150ms var(--ease-ui); }
 
 @keyframes usagePopoverIn {
   from { opacity: 0; transform: translateY(-4px); }
@@ -3390,17 +3305,15 @@ span.composer-att-thumb {
 }
 
 .usage-popover-live {
-  color: #8e8e93;
-  font-size: 11px;
-  line-height: 1.4;
-}
-.usage-popover-live {
   display: flex;
   align-items: center;
   gap: 6px;
   margin-top: 10px;
   padding-top: 8px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: #8e8e93;
+  font-size: 11px;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
 }
 .usage-popover-live::before {
