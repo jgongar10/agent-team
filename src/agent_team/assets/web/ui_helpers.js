@@ -430,7 +430,7 @@
   }
 
   const GEMINI_STAR_PATH =
-    "M12 22.8A12.874 12.874 0 0 0 1.2 12 12.874 12.874 0 0 0 12 1.2a12.874 12.874 0 0 0 10.8 10.8 12.874 12.874 0 0 0-10.8 10.8Z";
+    "M12 22.5A12.516 12.516 0 0 0 1.5 12 12.516 12.516 0 0 0 12 1.5a12.516 12.516 0 0 0 10.5 10.5 12.516 12.516 0 0 0-10.5 10.5Z";
 
   const GEMINI_WEDGE_PATHS = (() => {
     const stops = [
@@ -512,6 +512,39 @@
     return provider === "opencode" ? "opencode" : "gemini";
   }
 
+  function usageAccountIsGemini(account) {
+    const acc = account && typeof account === "object" ? account : {};
+    const provider = String(acc.provider || "").trim().toLowerCase();
+    return provider === "antigravity" || usageAccountIcon(acc) === "gemini";
+  }
+
+  function isFiveHourUsageRing(ring) {
+    const entry = ring && typeof ring === "object" ? ring : {};
+    const id = String(entry.id || "").trim().toLowerCase();
+    if (id === "5h" || id.startsWith("5h_")) return true;
+    const label = String(entry.label || entry.raw_window || "").trim().toLowerCase();
+    return /^(?:5|five)[\s-]*(?:h|hr|hrs|hour|hours|horas?)\b/.test(label);
+  }
+
+  function limitingUsageRing(rings) {
+    let selected = null;
+    let lowest = null;
+    for (const ring of Array.isArray(rings) ? rings : []) {
+      if (!ring || typeof ring !== "object") continue;
+      const pct = usagePercent(ring.remaining);
+      if (pct == null) continue;
+      if (
+        lowest == null ||
+        pct < lowest ||
+        (pct === lowest && isFiveHourUsageRing(ring) && !isFiveHourUsageRing(selected))
+      ) {
+        lowest = pct;
+        selected = ring;
+      }
+    }
+    return selected || (Array.isArray(rings) && rings.length ? rings[0] : null);
+  }
+
   function usageProviderLabel(provider) {
     const key = String(provider || "").trim().toLowerCase();
     const map = {
@@ -560,13 +593,23 @@
   function renderUsageRingSvg(account) {
     const acc = account && typeof account === "object" ? account : {};
     const rings = Array.isArray(acc.rings) ? acc.rings : [];
-    const dual = rings.length >= 2;
+    // Gemini always mirrors OpenCode's single-ring, large-icon geometry. Cached
+    // snapshots from older backends may still carry two rings; collapse them to
+    // the binding (lowest remaining) window instead of shrinking the icon.
+    const gemini = usageAccountIsGemini(acc);
+    const dual = !gemini && rings.length >= 2;
     const specs = dual
       ? [
           { ring: rings[0], radius: 16, strokeWidth: 2.4 },
           { ring: rings[1], radius: 12.2, strokeWidth: 2.4 },
         ]
-      : [{ ring: rings[0] || null, radius: 15.5, strokeWidth: 2.5 }];
+      : [
+          {
+            ring: gemini ? limitingUsageRing(rings) : rings[0] || null,
+            radius: 15.5,
+            strokeWidth: 2.5,
+          },
+        ];
     const iconSize = dual ? 16 : 18;
     const iconOffset = (36 - iconSize) / 2;
     const circles = specs
