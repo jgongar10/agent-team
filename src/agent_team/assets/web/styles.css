@@ -3211,6 +3211,11 @@ span.composer-att-thumb {
   pointer-events: none;
   shape-rendering: geometricPrecision;
 }
+.provider-icon-svg {
+  display: block;
+  overflow: visible;
+  shape-rendering: geometricPrecision;
+}
 .usage-ring-track {
   fill: none;
   stroke: rgba(255, 255, 255, 0.14);
