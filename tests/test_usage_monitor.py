@@ -90,7 +90,7 @@ def _opencode_account(*, account_label: str = "Principal") -> dict[str, object]:
 
 
 class UsageSnapshotTests(unittest.TestCase):
-    def test_gemini_dual_ring_order_and_spanish_labels(self) -> None:
+    def test_gemini_single_binding_ring_and_full_group_breakdown(self) -> None:
         snapshot = build_usage_snapshot(
             [_opencode_account(), _gemini_account()],
             relay_status={"installed": True, "active": True, "proxy_ok": True},
@@ -106,15 +106,18 @@ class UsageSnapshotTests(unittest.TestCase):
         self.assertEqual(gemini["icon"], "gemini")
         self.assertEqual(gemini["label"], "Gemini · Cuenta 1")
         self.assertEqual(gemini["account_name"], "Cuenta 1")
-        self.assertEqual([ring["label"] for ring in gemini["rings"]], ["Semanal", "5 horas"])
-        self.assertEqual([ring["remaining"] for ring in gemini["rings"]], [74, 18])
-        self.assertEqual([ring["level"] for ring in gemini["rings"]], ["ok", "warn"])
-        self.assertEqual([ring["id"] for ring in gemini["rings"]], ["weekly", "5h"])
-        self.assertEqual(
-            [ring["resets_at"] for ring in gemini["rings"]],
-            ["5 d 3 h", "2 h 16 min"],
-        )
 
+        # Exactly one ring, derived from the binding Gemini window (18% < 74%),
+        # never from the lower Claude/GPT quota (10%).
+        self.assertEqual(len(gemini["rings"]), 1)
+        ring = gemini["rings"][0]
+        self.assertEqual(ring["label"], "5 horas")
+        self.assertEqual(ring["id"], "5h")
+        self.assertEqual(ring["remaining"], 18)
+        self.assertEqual(ring["level"], "warn")
+        self.assertEqual(ring["resets_at"], "2 h 16 min")
+
+        # The hover popover still receives every group and both windows.
         self.assertEqual([group["name"] for group in gemini["groups"]], ["Gemini", "Claude"])
         self.assertEqual(
             [window["label"] for window in gemini["groups"][0]["windows"]],
@@ -125,11 +128,55 @@ class UsageSnapshotTests(unittest.TestCase):
             ["Five Hour Limit Remaining", "Weekly Limit Remaining"],
         )
         self.assertEqual(
+            [window["remaining"] for window in gemini["groups"][0]["windows"]],
+            [18, 74],
+        )
+        self.assertEqual(
             [window["resets_at"] for window in gemini["groups"][0]["windows"]],
             ["2 h 16 min", "5 d 3 h"],
         )
+        self.assertEqual(
+            [window["remaining"] for window in gemini["groups"][1]["windows"]],
+            [10],
+        )
         self.assertEqual(gemini["live"]["requests"], 0)
         self.assertFalse(gemini["live"]["active"])
+
+    def test_gemini_single_ring_tie_break_and_group_fallback(self) -> None:
+        tied = build_usage_snapshot(
+            [_gemini_account(remaining_weekly="25%", remaining_five="25%")],
+            now=_NOW,
+        )
+        tied_ring = tied["accounts"][0]["rings"]
+        self.assertEqual(len(tied_ring), 1)
+        self.assertEqual(tied_ring[0]["label"], "5 horas")
+        self.assertEqual(tied_ring[0]["id"], "5h")
+        self.assertEqual(tied_ring[0]["remaining"], 25)
+
+        claude_only = build_usage_snapshot(
+            [
+                {
+                    "id": "default:antigravity",
+                    "provider": "antigravity",
+                    "label": "Principal",
+                    "installed": True,
+                    "authenticated": True,
+                    "quota": [
+                        {
+                            "group": "Claude and GPT models",
+                            "window": "Weekly Limit Remaining",
+                            "remaining": "40%",
+                            "resets_at": "2026-12-08T18:00:00Z",
+                        }
+                    ],
+                }
+            ],
+            now=_NOW,
+        )
+        fallback = claude_only["accounts"][0]
+        self.assertEqual(len(fallback["rings"]), 1)
+        self.assertEqual(fallback["rings"][0]["remaining"], 40)
+        self.assertEqual([group["name"] for group in fallback["groups"]], ["Claude and GPT"])
 
     def test_localize_window_recognizes_agy_variants(self) -> None:
         cases = {
@@ -391,10 +438,10 @@ class UsageMonitorTests(unittest.TestCase):
         monitor.get_snapshot(refresh=True)
         self.assertEqual(len(_usage_events(bus)), 1)
 
-        holder["accounts"][0]["quota"][0]["remaining"] = "73%"
+        holder["accounts"][0]["quota"][1]["remaining"] = "9%"
         snapshot = monitor.get_snapshot(refresh=True)
         self.assertEqual(len(_usage_events(bus)), 2)
-        self.assertEqual(snapshot["accounts"][0]["rings"][0]["remaining"], 73)
+        self.assertEqual(snapshot["accounts"][0]["rings"][0]["remaining"], 9)
 
     def test_no_clients_means_no_probe_churn(self) -> None:
         bus = EventBus()
