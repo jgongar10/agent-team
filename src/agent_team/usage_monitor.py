@@ -765,7 +765,10 @@ def build_usage_snapshot(
         seen_by_provider[provider] += 1
         account_id = str(item.get("id") or f"{provider}:default").strip() or f"{provider}:default"
         account_number = _coerce_int(item.get("account_number"), seen_by_provider[provider])
-        account_name = _clean_account_name(
+        email = (
+            str(item.get("email") or "").strip() if provider == "antigravity" else ""
+        )
+        account_name = email or _clean_account_name(
             provider,
             item.get("label") or item.get("account_label"),
             max(0, account_number - 1),
@@ -848,6 +851,7 @@ def build_usage_snapshot(
                 "icon": _PROVIDER_ICONS[provider],
                 "label": label,
                 "account_name": account_name,
+                "email": email,
                 "authenticated": bool(item.get("authenticated", False)),
                 "installed": bool(item.get("installed", True)),
                 "status_label": status_label,
