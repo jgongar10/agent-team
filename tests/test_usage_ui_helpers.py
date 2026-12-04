@@ -802,7 +802,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertNotIn("Principal", html)
         self.assertIn('class="usage-popover-group-title">opencode-relay</div>', html)
         self.assertIn(
-            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens de workers</span>'
+            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens workers</span>'
             '<span class="usage-popover-metric-val">12.4k tokens</span></div>',
             html,
         )
@@ -828,7 +828,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         )
         self.assertIn('class="usage-popover-group-title">opencode-relay</div>', fallback)
         self.assertIn(
-            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens</span>'
+            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens workers</span>'
             '<span class="usage-popover-metric-val">9.1k tokens</span></div>',
             fallback,
         )
@@ -902,6 +902,155 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertNotIn(hostile_label, escaped)
         self.assertNotIn("<alice.long.address@gmail.com>", escaped)
 
+    def test_format_usage_total_tokens_matches_backend_compaction(self) -> None:
+        formatted = self._eval(
+            "data.map((v) => h.formatUsageTotalTokens(v))",
+            data=[0, -42, None, "", "nope", 999, 1000, 1500, 12400, 999949, 999950, 1000000, 1250000],
+        )
+        self.assertEqual(
+            formatted,
+            [
+                "0 tokens",
+                "0 tokens",
+                "0 tokens",
+                "0 tokens",
+                "0 tokens",
+                "999 tokens",
+                "1k tokens",
+                "1.5k tokens",
+                "12.4k tokens",
+                "999.9k tokens",
+                "1M tokens",
+                "1M tokens",
+                "1.25M tokens",
+            ],
+        )
+
+    def test_usage_popover_opencode_legacy_payload_renders_numeric_worker_tokens(self) -> None:
+        legacy = {
+            "id": "opencode:default",
+            "provider": "opencode",
+            "icon": "opencode",
+            "label": "OpenCode · Principal",
+            "authenticated": True,
+            "status_label": "Conectada",
+            "detail": "Sesión activa en OpenCode.",
+            "groups": [
+                {
+                    "name": "OpenCode Relay",
+                    "windows": [
+                        {
+                            "label": "Sesión",
+                            "raw_window": "sesión-legacy-123",
+                            "remaining": 74,
+                            "resets_at": "5 d 3 h",
+                            "level": "ok",
+                        },
+                        {
+                            "label": "Peticiones",
+                            "raw_window": "4/50 peticiones",
+                            "remaining": 74,
+                            "resets_at": "5 d 3 h",
+                            "level": "ok",
+                        },
+                        {
+                            "label": "Tokens",
+                            "raw_window": "Entrada 10.000 · Salida 2.400 · Pensamiento 0 (12.400 tokens)",
+                            "remaining": None,
+                            "resets_at": "",
+                            "level": "muted",
+                        },
+                    ],
+                }
+            ],
+            "live": {
+                "active": True,
+                "requests": 4,
+                "input_tokens": 10000,
+                "output_tokens": 2400,
+                "thinking_tokens": 0,
+            },
+        }
+        html = self._eval("h.renderUsagePopoverHtml(data)", data=legacy)
+
+        self.assertIn('class="usage-popover-account-title" title="OpenCode">OpenCode</span>', html)
+        self.assertIn('class="usage-popover-group-title">opencode-relay</div>', html)
+        self.assertEqual(html.count('class="usage-popover-group"'), 1)
+        self.assertEqual(html.count('class="usage-popover-metric-row"'), 1)
+        self.assertIn(
+            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens workers</span>'
+            '<span class="usage-popover-metric-val">12.4k tokens</span></div>',
+            html,
+        )
+        for forbidden in (
+            "Sesión",
+            "Peticiones",
+            "Conectada",
+            "sesión-legacy-123",
+            "usage-bar-track",
+            "usage-popover-live",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, html)
+
+        # A legacy payload without live telemetry still shows 0 tokens, never the
+        # connection status or the old session/request rows.
+        zero = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "opencode",
+                "icon": "opencode",
+                "status_label": "Conectada",
+                "groups": [
+                    {
+                        "name": "OpenCode Relay",
+                        "windows": [
+                            {"label": "Sesión", "raw_window": "abc", "remaining": 74, "level": "ok"},
+                            {"label": "Peticiones", "raw_window": "4/50 peticiones", "remaining": 74, "level": "ok"},
+                            {"label": "Tokens", "remaining": None, "level": "muted"},
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertIn(
+            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens workers</span>'
+            '<span class="usage-popover-metric-val">0 tokens</span></div>',
+            zero,
+        )
+        for forbidden in ("Sesión", "Peticiones", "Conectada", "usage-bar-track", "usage-popover-live"):
+            with self.subTest(forbidden=forbidden, case="zero"):
+                self.assertNotIn(forbidden, zero)
+
+        # Numeric total_tokens wins over live telemetry, and worker_tokens wins
+        # over the input/output/thinking breakdown.
+        numeric_total = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "opencode",
+                "icon": "opencode",
+                "groups": [
+                    {
+                        "name": "opencode-relay",
+                        "windows": [{"label": "Tokens workers", "total_tokens": 842, "remaining": None}],
+                    }
+                ],
+                "live": {"input_tokens": 1, "output_tokens": 2, "thinking_tokens": 3},
+            },
+        )
+        self.assertIn('<span class="usage-popover-metric-val">842 tokens</span>', numeric_total)
+
+        worker_total = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "opencode",
+                "icon": "opencode",
+                "groups": [{"name": "opencode-relay", "windows": []}],
+                "live": {"worker_tokens": 777, "input_tokens": 1, "output_tokens": 2, "thinking_tokens": 3},
+            },
+        )
+        self.assertIn('<span class="usage-popover-metric-val">777 tokens</span>', worker_total)
+
     def test_usage_popover_formats_iso_reset_timestamps(self) -> None:
         future = datetime.now(timezone.utc) + timedelta(days=5, hours=3, minutes=10)
         iso_future = future.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -942,16 +1091,16 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         empty = self._eval(
             "h.renderUsagePopoverHtml(data)",
             data={
-                "provider": "opencode",
-                "icon": "opencode",
-                "label": "OpenCode · Cuenta 2",
+                "provider": "antigravity",
+                "icon": "gemini",
+                "label": "Gemini · Cuenta 2",
                 "status_label": "Sin sesión",
-                "detail": "Conecta una cuenta en OpenCode",
+                "detail": "Conecta una cuenta en Gemini",
                 "groups": [],
             },
         )
-        self.assertIn('class="usage-popover-empty">Conecta una cuenta en OpenCode</div>', empty)
-        self.assertIn("OpenCode · Cuenta 2", empty)
+        self.assertIn('class="usage-popover-empty">Conecta una cuenta en Gemini</div>', empty)
+        self.assertIn("Gemini · Cuenta 2", empty)
         self.assertNotIn("usage-popover-live", empty)
         self.assertNotIn("Clic para gestionar cuentas", empty)
 
@@ -1026,6 +1175,7 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             "formatUsageWindowLabel",
             "formatUsageGroupLabel",
             "formatUsageResetLabel",
+            "formatUsageTotalTokens",
             "renderProviderIconSvg",
             "renderUsageRingSvg",
             "renderUsageRingsHtml",
@@ -1146,6 +1296,7 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             "formatUsageWindowLabel",
             "formatUsageGroupLabel",
             "formatUsageResetLabel",
+            "formatUsageTotalTokens",
             "renderProviderIconSvg",
             "renderUsageRingSvg",
             "renderUsageRingsHtml",
