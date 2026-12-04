@@ -507,6 +507,7 @@ class WebAndChatHubTests(unittest.TestCase):
             "mentionPopover",
             "toastContainer",
             "usageRingsBar",
+            "settingsBtn",
             "usageHoverPopover",
             "modelAccountPopover",
             "popoverTargetBar",
@@ -529,16 +530,34 @@ class WebAndChatHubTests(unittest.TestCase):
             with self.subTest(control=control):
                 self.assertIn(control, html_ids)
 
-        # The topbar right side is reserved for the live usage rings only: the loose
-        # connection dot/pill must not take up edge space next to them.
+        # The topbar right side holds the live usage rings followed by the global
+        # settings gear, which is the only trigger for the model/accounts popover.
         topbar_right = html[html.index('<div class="topbar-right">'):html.index("</header>")]
         self.assertNotIn('id="connPill"', topbar_right)
         self.assertNotIn('id="connText"', topbar_right)
         self.assertIn('id="usageRingsBar"', topbar_right)
+        self.assertIn('id="settingsBtn"', topbar_right)
+        self.assertLess(
+            topbar_right.index('id="usageRingsBar"'),
+            topbar_right.index('id="settingsBtn"'),
+            "settings gear must sit to the right of the usage rings",
+        )
+        settings_start = topbar_right.index('<button id="settingsBtn"')
+        settings_markup = topbar_right[settings_start:topbar_right.index("</button>", settings_start)]
+        self.assertIn('class="settings-gear-btn"', settings_markup)
+        self.assertIn('type="button"', settings_markup)
+        self.assertIn('title="Configuración de modelos y cuentas"', settings_markup)
+        self.assertIn('aria-label="Configuración de modelos y cuentas"', settings_markup)
+        self.assertIn('aria-haspopup="dialog"', settings_markup)
+        self.assertIn('aria-expanded="false"', settings_markup)
+        self.assertIn('width="16" height="16"', settings_markup)
+        self.assertIn('stroke-width="1.7"', settings_markup)
+        self.assertIn("<svg", settings_markup)
         self.assertIn('id="usageHoverPopover"', html)
         self.assertNotIn("connPill", js)
         self.assertNotIn("connText", js)
         self.assertIn("USAGE_VIEWPORT_RIGHT_MARGIN = 24", js)
+        self.assertIn('settingsBtn: document.getElementById("settingsBtn")', js)
 
         # GitHub modal copy is simplified and branch input is removed.
         self.assertIn("<span>Añadir desde Github</span>", html)
@@ -575,6 +594,7 @@ class WebAndChatHubTests(unittest.TestCase):
             ".template-pane",
             ".usage-rings-bar",
             ".usage-ring-btn",
+            ".settings-gear-btn",
             ".usage-ring-arc",
             ".usage-popover",
             ".ob-popover",
@@ -594,6 +614,21 @@ class WebAndChatHubTests(unittest.TestCase):
             with self.subTest(css_token=token):
                 self.assertIn(token, css)
         self.assertIn("@media", css, "responsive drawer/collapse rules require a media query")
+
+        # The gear keeps the topbar visual language and comfortable edge spacing.
+        self.assertIn(".topbar-right {\n  gap: 8px;\n  margin-right: 12px;\n}", css)
+
+        gear_css_start = css.index("\n.settings-gear-btn {")
+        gear_css = css[gear_css_start:css.index(".usage-popover {", gear_css_start)]
+        self.assertIn("width: 32px;", gear_css)
+        self.assertIn("height: 32px;", gear_css)
+        self.assertIn("border-radius: 999px;", gear_css)
+        self.assertIn("background: transparent;", gear_css)
+        self.assertIn("color: #a1a1aa;", gear_css)
+        self.assertIn("color: #f4f4f5;", gear_css)
+        self.assertIn("rgba(255, 255, 255, 0.08)", gear_css)
+        self.assertIn(".settings-gear-btn.is-open", css)
+        self.assertIn(".settings-gear-btn:focus-visible", css)
 
         # 5. JavaScript wires auto_execute, OpenBot accounts/models picker, worker template & diff modal.
         self.assertIn("auto_execute", js, "#equipo should trigger automatic worktree orchestration")
@@ -626,7 +661,23 @@ class WebAndChatHubTests(unittest.TestCase):
         self.assertNotIn('id="relayPill"', html)
         self.assertNotIn('id="accountsBtn"', html)
 
-        # 7. The UI stays fully offline: no external CDN references in the JS bundle.
+        # 7. The settings gear owns the model/accounts popover; rings only preview usage.
+        self.assertIn("openModelPopover(els.settingsBtn", js)
+        self.assertIn('els.settingsBtn.classList.toggle("is-open"', js)
+        self.assertIn('els.settingsBtn.setAttribute("aria-expanded"', js)
+        settings_click_start = js.index('on(els.settingsBtn, "click"')
+        settings_click = js[settings_click_start:js.index("});", settings_click_start)]
+        self.assertIn("hideUsageHoverPopover()", settings_click)
+        self.assertIn("openModelPopover(els.settingsBtn", settings_click)
+        ring_click_start = js.index('on(els.usageRingsBar, "click"')
+        ring_click = js[ring_click_start:js.index("});", ring_click_start)]
+        self.assertNotIn("openModelPopover", ring_click)
+        self.assertIn("showUsageHoverPopover", ring_click)
+        mousedown_start = js.index('on(document, "mousedown"')
+        mousedown_block = js[mousedown_start:js.index('on(window, "resize"', mousedown_start)]
+        self.assertIn("els.settingsBtn && els.settingsBtn.contains(target)", mousedown_block)
+
+        # 8. The UI stays fully offline: no external CDN references in the JS bundle.
         self.assertNotIn("https://cdn", js)
         self.assertNotIn("http://cdn", js)
 

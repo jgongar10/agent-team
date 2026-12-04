@@ -377,7 +377,8 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('class="usage-popover-reset">2 h 16 min</span>', html)
 
         self.assertIn('class="usage-popover-live">En vivo: 4 req · 12.4k tok</div>', html)
-        self.assertIn('class="usage-popover-hint">Clic para gestionar cuentas</div>', html)
+        self.assertNotIn("usage-popover-hint", html)
+        self.assertNotIn("Clic para gestionar cuentas", html)
         self.assertNotIn("usage-popover-empty", html)
 
     def test_usage_popover_formats_iso_reset_timestamps(self) -> None:
@@ -527,11 +528,11 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             "usage-popover-pct level-",
             "usage-popover-reset",
             "usage-popover-live",
-            "usage-popover-hint",
-            "Clic para gestionar cuentas",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, source)
+        self.assertNotIn("usage-popover-hint", source)
+        self.assertNotIn("Clic para gestionar cuentas", source)
 
     def test_existing_ui_helper_exports_are_preserved(self) -> None:
         if not NODE:

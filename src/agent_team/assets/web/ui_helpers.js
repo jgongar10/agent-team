@@ -639,9 +639,7 @@
 
     let live = "";
     if (hasUsageLiveInfo(acc.live)) {
-      live =
-        `<div class="usage-popover-live">${esc(usageLiveSummary(acc.live))}</div>` +
-        '<div class="usage-popover-hint">Clic para gestionar cuentas</div>';
+      live = `<div class="usage-popover-live">${esc(usageLiveSummary(acc.live))}</div>`;
     }
 
     return (
