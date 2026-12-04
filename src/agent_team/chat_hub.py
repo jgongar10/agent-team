@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agent_team import chat_storage, git_ops, team_config_ops
 from agent_team.accounts import AccountStore, default_account_id_for
@@ -37,7 +35,6 @@ from agent_team.progress import (
     collect_worktree_file_stats,
     estimate_dag_remaining_seconds,
     estimate_worker_eta,
-    extract_plan_steps,
     format_file_stats_brief,
     format_tool_action,
     load_duration_stats,
@@ -498,10 +495,6 @@ class ChatHub:
         with self._lock:
             self._active_cancel_events.discard(ev)
 
-    def has_active_work(self) -> bool:
-        with self._lock:
-            return bool(self._run_in_progress or self._active_cancel_events)
-
     def is_team_busy(self) -> bool:
         """Return True while a #equipo run or team chat dispatch is active."""
         return bool(self._run_in_progress or self._team_dispatch_active)
@@ -526,41 +519,64 @@ class ChatHub:
         self._emit_queue_update()
         return len(removed)
 
-    def _maybe_drain_team_queue(self) -> None:
-        """Start the next queued #equipo task when no run/dispatch is active."""
-        with self._queue_lock:
-            if self._run_in_progress or self._team_dispatch_active:
-                return
-            item = self._task_queue.pop_next("team")
-            if item is None:
-                return
-            self._team_dispatch_active = True
-        self._emit_queue_update()
-        self._pool.submit(
-            self._dispatch_team_task,
-            item.content,
-            item.attachments,
-            item.allow_delegation,
-            item.auto_execute,
-        )
+    def _drain_queued_task(self, *, agent_id: str | None = None) -> None:
+        """Claim a free queue lane under ``_queue_lock`` and submit its next task.
 
-    def _maybe_drain_direct_queue(self, agent_id: str) -> None:
-        """Start the next queued 1-on-1 message for an idle agent."""
-        channel = f"agent:{agent_id}"
+        ``agent_id=None`` drains the shared #equipo lane; otherwise it drains the
+        per-agent 1-on-1 lane. The busy check and slot claim stay atomic so a lane
+        never runs two tasks concurrently.
+        """
+        channel = "team" if agent_id is None else f"agent:{agent_id}"
         with self._queue_lock:
-            if agent_id in self._active_direct_agents:
+            if agent_id is None:
+                busy = self._run_in_progress or self._team_dispatch_active
+            else:
+                busy = agent_id in self._active_direct_agents
+            if busy:
                 return
             item = self._task_queue.pop_next(channel)
             if item is None:
                 return
-            self._active_direct_agents.add(agent_id)
+            if agent_id is None:
+                self._team_dispatch_active = True
+            else:
+                self._active_direct_agents.add(agent_id)
         self._emit_queue_update()
-        self._pool.submit(
-            self._dispatch_direct_task,
-            agent_id,
-            item.content,
-            item.attachments,
-        )
+        if agent_id is None:
+            self._pool.submit(
+                self._dispatch_team_task,
+                item.content,
+                item.attachments,
+                item.allow_delegation,
+                item.auto_execute,
+            )
+        else:
+            self._pool.submit(
+                self._dispatch_direct_task,
+                agent_id,
+                item.content,
+                item.attachments,
+            )
+
+    def _release_dispatch_lane(self, *, agent_id: str | None = None) -> None:
+        """Clear a lane's busy flag under ``_queue_lock``, then drain its queue."""
+        with self._queue_lock:
+            if agent_id is None:
+                self._team_dispatch_active = False
+            else:
+                self._active_direct_agents.discard(agent_id)
+        if agent_id is None:
+            self._maybe_drain_team_queue()
+        else:
+            self._maybe_drain_direct_queue(agent_id)
+
+    def _maybe_drain_team_queue(self) -> None:
+        """Start the next queued #equipo task when no run/dispatch is active."""
+        self._drain_queued_task()
+
+    def _maybe_drain_direct_queue(self, agent_id: str) -> None:
+        """Start the next queued 1-on-1 message for an idle agent."""
+        self._drain_queued_task(agent_id=agent_id)
 
     def cancel_active(
         self, run_id: str | None = None, clear_queue: bool = False
@@ -1003,6 +1019,39 @@ class ChatHub:
         self._save_persisted_chat()
         return msg
 
+    def _prepare_user_message(
+        self,
+        content: str,
+        attachments: list[dict[str, Any]] | None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Strip user text, resolve uploads, and reject wholly empty messages."""
+        resolved_attachments = resolve_attachments(self.repo_root, attachments)
+        text = content.strip()
+        if not text and not resolved_attachments:
+            raise ValueError("El mensaje no puede estar vacío.")
+        return text, resolved_attachments
+
+    def _append_user_message(
+        self,
+        *,
+        channel: str,
+        content: str,
+        attachments: list[dict[str, Any]],
+        mentions: list[str] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append one user-authored chat message to its channel."""
+        return self._append_message(
+            channel=channel,
+            sender_id="user",
+            sender_label="Tú",
+            sender_role="user",
+            content=content,
+            mentions=mentions,
+            attachments=attachments,
+            meta=meta,
+        )
+
     def _append_attachment_section(
         self,
         prompt: str,
@@ -1205,6 +1254,75 @@ class ChatHub:
         )
         prompt = "\n\n".join(parts) + "\n"
         return self._append_attachment_section(prompt, attachments)
+
+    def _make_stream_forwarder(
+        self,
+        agent_id: str,
+        turn_id: str,
+        stream_reasoning: list[str],
+        stream_tools: list[dict[str, Any]],
+        *,
+        agent: LiveAgent | None = None,
+        capture_session: bool = False,
+        log_activity: bool = False,
+    ) -> Callable[[dict[str, Any]], None]:
+        """Build an adapter callback that forwards streamed reasoning/tools/usage."""
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            etype = ev.get("type")
+            if capture_session and etype == "session" and ev.get("session_id"):
+                current = agent or self.agents.get(agent_id)
+                if current is not None:
+                    with self._lock:
+                        current.session_id = str(ev["session_id"])
+            elif etype == "reasoning_delta" and ev.get("delta"):
+                delta = str(ev["delta"])
+                stream_reasoning.append(delta)
+                self.bus.emit(
+                    "agent_reasoning",
+                    {"agent_id": agent_id, "turn_id": turn_id, "delta": delta},
+                )
+            elif etype == "tool" and isinstance(ev.get("tool"), dict):
+                action = format_tool_action(ev["tool"])
+                entry = {
+                    **ev["tool"],
+                    "timestamp": utc_now_iso(),
+                    "summary": action["past"],
+                    "active_summary": action["active"],
+                    "kind": action["kind"],
+                    "target": action["target"],
+                    "ok": action["ok"],
+                }
+                stream_tools.append(entry)
+                current = agent or self.agents.get(agent_id)
+                if current is not None:
+                    with self._lock:
+                        current.tool_log.append(entry)
+                        current.tool_log = current.tool_log[-100:]
+                        if log_activity:
+                            current.activity_log.append(
+                                {
+                                    "id": uuid.uuid4().hex[:8],
+                                    "timestamp": entry["timestamp"],
+                                    "kind": action["kind"],
+                                    "summary": action["past"],
+                                    "target": action["target"],
+                                    "ok": action["ok"],
+                                    "output": str(entry.get("output") or "")[:600],
+                                    "error": entry.get("error"),
+                                }
+                            )
+                            current.activity_log = current.activity_log[-60:]
+                self.set_agent_status(agent_id, "running_tool", action["active"])
+                self.bus.emit("agent_tool", {"agent_id": agent_id, "turn_id": turn_id, **entry})
+            elif etype == "usage" and isinstance(ev.get("usage"), dict):
+                current = agent or self.agents.get(agent_id)
+                if current is not None:
+                    with self._lock:
+                        current.usage = dict(ev["usage"])
+                    self.set_agent_status(agent_id, current.status, current.status_detail)
+
+        return _on_event
 
     def _invoke_agent_turn(
         self,
@@ -1434,9 +1552,7 @@ class ChatHub:
         try:
             self._perform_direct_turn(agent_id, content, attachments)
         finally:
-            with self._queue_lock:
-                self._active_direct_agents.discard(agent_id)
-            self._maybe_drain_direct_queue(agent_id)
+            self._release_dispatch_lane(agent_id=agent_id)
 
     def send_direct_message(
         self,
@@ -1447,28 +1563,18 @@ class ChatHub:
         async_exec: bool = True,
     ) -> dict[str, Any]:
         """Post a user message to an agent's 1-on-1 chat and trigger its reply."""
-        resolved_attachments = resolve_attachments(self.repo_root, attachments)
-        content = content.strip()
-        if not content and not resolved_attachments:
-            raise ValueError("El mensaje no puede estar vacío.")
+        content, resolved_attachments = self._prepare_user_message(content, attachments)
         if agent_id not in self.agents:
             raise KeyError(f"Agente desconocido: {agent_id}")
 
         channel = f"agent:{agent_id}"
 
-        def _append_user_message(meta: dict[str, Any] | None = None) -> dict[str, Any]:
-            return self._append_message(
+        if not async_exec:
+            user_msg = self._append_user_message(
                 channel=channel,
-                sender_id="user",
-                sender_label="Tú",
-                sender_role="user",
                 content=content,
                 attachments=resolved_attachments,
-                meta=meta,
             )
-
-        if not async_exec:
-            user_msg = _append_user_message()
             self._perform_direct_turn(agent_id, content, resolved_attachments)
             return user_msg
 
@@ -1484,14 +1590,21 @@ class ChatHub:
                     attachments=resolved_attachments,
                     agent_id=agent_id,
                 )
-                user_msg = _append_user_message(
-                    {"queued": True, "queue_id": queued.id}
+                user_msg = self._append_user_message(
+                    channel=channel,
+                    content=content,
+                    attachments=resolved_attachments,
+                    meta={"queued": True, "queue_id": queued.id},
                 )
                 queued.message_id = user_msg["id"]
             else:
                 self._active_direct_agents.add(agent_id)
                 try:
-                    user_msg = _append_user_message()
+                    user_msg = self._append_user_message(
+                        channel=channel,
+                        content=content,
+                        attachments=resolved_attachments,
+                    )
                 except Exception:
                     self._active_direct_agents.discard(agent_id)
                     raise
@@ -1559,51 +1672,13 @@ class ChatHub:
 
         stream_tools: list[dict[str, Any]] = []
         stream_reasoning: list[str] = []
-
-        def _on_event(ev: dict[str, Any]) -> None:
-            etype = ev.get("type")
-            if etype == "reasoning_delta" and ev.get("delta"):
-                delta = str(ev["delta"])
-                stream_reasoning.append(delta)
-                self.bus.emit("agent_reasoning", {"agent_id": scout_aid, "turn_id": turn_id, "delta": delta})
-            elif etype == "tool" and isinstance(ev.get("tool"), dict):
-                action = format_tool_action(ev["tool"])
-                entry = {
-                    **ev["tool"],
-                    "timestamp": utc_now_iso(),
-                    "summary": action["past"],
-                    "active_summary": action["active"],
-                    "kind": action["kind"],
-                    "target": action["target"],
-                    "ok": action["ok"],
-                }
-                stream_tools.append(entry)
-                ag = self.agents.get(scout_aid)
-                if ag is not None:
-                    with self._lock:
-                        ag.tool_log.append(entry)
-                        ag.tool_log = ag.tool_log[-100:]
-                        ag.activity_log.append(
-                            {
-                                "id": uuid.uuid4().hex[:8],
-                                "timestamp": entry["timestamp"],
-                                "kind": action["kind"],
-                                "summary": action["past"],
-                                "target": action["target"],
-                                "ok": action["ok"],
-                                "output": str(entry.get("output") or "")[:600],
-                                "error": entry.get("error"),
-                            }
-                        )
-                        ag.activity_log = ag.activity_log[-60:]
-                self.set_agent_status(scout_aid, "running_tool", action["active"])
-                self.bus.emit("agent_tool", {"agent_id": scout_aid, "turn_id": turn_id, **entry})
-            elif etype == "usage" and isinstance(ev.get("usage"), dict):
-                ag = self.agents.get(scout_aid)
-                if ag:
-                    with self._lock:
-                        ag.usage = dict(ev["usage"])
-                    self.set_agent_status(scout_aid, ag.status, ag.status_detail)
+        _on_event = self._make_stream_forwarder(
+            scout_aid,
+            turn_id,
+            stream_reasoning,
+            stream_tools,
+            log_activity=True,
+        )
 
         cancel_ev = self._begin_cancellable()
         try:
@@ -1691,37 +1766,14 @@ class ChatHub:
 
             stream_reasoning: list[str] = []
             stream_tools: list[dict[str, Any]] = []
-
-            def _on_event(ev: dict[str, Any]) -> None:
-                etype = ev.get("type")
-                if etype == "session" and ev.get("session_id"):
-                    with self._lock:
-                        agent.session_id = str(ev["session_id"])
-                elif etype == "reasoning_delta" and ev.get("delta"):
-                    delta = str(ev["delta"])
-                    stream_reasoning.append(delta)
-                    self.bus.emit("agent_reasoning", {"agent_id": lead_id, "turn_id": turn_id, "delta": delta})
-                elif etype == "tool" and isinstance(ev.get("tool"), dict):
-                    action = format_tool_action(ev["tool"])
-                    entry = {
-                        **ev["tool"],
-                        "timestamp": utc_now_iso(),
-                        "summary": action["past"],
-                        "active_summary": action["active"],
-                        "kind": action["kind"],
-                        "target": action["target"],
-                        "ok": action["ok"],
-                    }
-                    stream_tools.append(entry)
-                    with self._lock:
-                        agent.tool_log.append(entry)
-                        agent.tool_log = agent.tool_log[-100:]
-                    self.set_agent_status(lead_id, "running_tool", action["active"])
-                    self.bus.emit("agent_tool", {"agent_id": lead_id, "turn_id": turn_id, **entry})
-                elif etype == "usage" and isinstance(ev.get("usage"), dict):
-                    with self._lock:
-                        agent.usage = dict(ev["usage"])
-                    self.set_agent_status(lead_id, agent.status, agent.status_detail)
+            _on_event = self._make_stream_forwarder(
+                lead_id,
+                turn_id,
+                stream_reasoning,
+                stream_tools,
+                agent=agent,
+                capture_session=True,
+            )
 
             image_attachments = (
                 build_image_data_uris(self.repo_root, attachments)
@@ -2061,9 +2113,7 @@ class ChatHub:
                 auto_execute=auto_execute,
             )
         finally:
-            with self._queue_lock:
-                self._team_dispatch_active = False
-            self._maybe_drain_team_queue()
+            self._release_dispatch_lane()
 
     def send_team_message(
         self,
@@ -2075,27 +2125,17 @@ class ChatHub:
         async_exec: bool = True,
     ) -> dict[str, Any]:
         """Post a message to `#equipo`; queue it when another task is still active."""
-        resolved_attachments = resolve_attachments(self.repo_root, attachments)
-        content = content.strip()
-        if not content and not resolved_attachments:
-            raise ValueError("El mensaje no puede estar vacío.")
+        content, resolved_attachments = self._prepare_user_message(content, attachments)
 
         _lead_id, _mode, targets = self._prepare_team_routing(content)
 
-        def _append_user_message(meta: dict[str, Any] | None = None) -> dict[str, Any]:
-            return self._append_message(
-                channel="team",
-                sender_id="user",
-                sender_label="Tú",
-                sender_role="user",
-                content=content,
-                mentions=targets,
-                attachments=resolved_attachments,
-                meta=meta,
-            )
-
         if not async_exec:
-            user_msg = _append_user_message()
+            user_msg = self._append_user_message(
+                channel="team",
+                content=content,
+                attachments=resolved_attachments,
+                mentions=targets,
+            )
             self._perform_team_dispatch(
                 content,
                 resolved_attachments,
@@ -2116,14 +2156,23 @@ class ChatHub:
                     allow_delegation=allow_delegation,
                     auto_execute=auto_execute,
                 )
-                user_msg = _append_user_message(
-                    {"queued": True, "queue_id": queued.id}
+                user_msg = self._append_user_message(
+                    channel="team",
+                    content=content,
+                    attachments=resolved_attachments,
+                    mentions=targets,
+                    meta={"queued": True, "queue_id": queued.id},
                 )
                 queued.message_id = user_msg["id"]
             else:
                 self._team_dispatch_active = True
                 try:
-                    user_msg = _append_user_message()
+                    user_msg = self._append_user_message(
+                        channel="team",
+                        content=content,
+                        attachments=resolved_attachments,
+                        mentions=targets,
+                    )
                 except Exception:
                     self._team_dispatch_active = False
                     raise
