@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HELPERS_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "ui_helpers.js"
 STYLES_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "styles.css"
+INDEX_PATH = ROOT / "src" / "agent_team" / "assets" / "web" / "index.html"
 NODE = shutil.which("node")
 
 
@@ -143,34 +144,34 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('height="14"', gemini)
         self.assertIn('viewBox="0 0 24 24"', gemini)
         self.assertIn('class="provider-icon-svg provider-icon-gemini"', gemini)
-        self.assertIn("<radialGradient ", gemini)
-        self.assertIn("<clipPath ", gemini)
-        self.assertIn('stop-color="#2275e7"', gemini)
-        self.assertIn('fill="#d13f43"', gemini)
-        self.assertIn('fill="#c19500"', gemini)
-        self.assertIn('fill="#02a05b"', gemini)
-        self.assertIn('fill="#cc6659"', gemini)
-        self.assertIn('fill="#6baf53"', gemini)
-        self.assertIn('fill="#377de3"', gemini)
-        self.assertGreaterEqual(gemini.count("<path "), 24)
-        self.assertNotIn('fill="#9b72cb"', gemini.lower())
-        self.assertNotIn('fill="#1f232a"', gemini.lower())
+        self.assertIn('shape-rendering="geometricPrecision"', gemini)
+        self.assertIn("<linearGradient ", gemini)
+        self.assertNotIn("<radialGradient", gemini)
+        self.assertNotIn("<clipPath", gemini)
+        self.assertNotIn("<rect", gemini)
+        self.assertIn('stop-color="#4d9bff"', gemini)
+        self.assertIn('stop-color="#2375e7"', gemini)
+        self.assertIn('stop-color="#1a5fd0"', gemini)
+        self.assertIn('fill="url(#gemini-gradient-', gemini)
+        self.assertIn(
+            'd="M12 1.5C12.35 7.45 16.55 11.65 22.5 12C16.55 12.35 12.35 16.55 12 22.5'
+            'C11.65 16.55 7.45 12.35 1.5 12C7.45 11.65 11.65 7.45 12 1.5Z"',
+            gemini,
+        )
 
         self.assertIn('width="14"', opencode)
         self.assertIn('height="14"', opencode)
         self.assertIn('viewBox="0 0 24 24"', opencode)
         self.assertIn('class="provider-icon-svg provider-icon-opencode"', opencode)
-        self.assertIn('fill="#b4b4b4"', opencode)
-        self.assertIn('fill="#474747"', opencode)
+        self.assertIn('shape-rendering="geometricPrecision"', opencode)
+        self.assertIn('fill="#c8c8cc"', opencode)
+        self.assertIn('fill="#525258"', opencode)
         self.assertIn('fill-rule="evenodd"', opencode)
-        self.assertIn(
-            'd="M2 1.2h20v21.6H2zM7 5.52h10v12.96H7z"',
-            opencode,
-        )
-        self.assertIn('<rect x="7" y="9.84" width="10" height="8.64"', opencode)
-        self.assertNotIn('fill="#71717a"', opencode.lower())
-        self.assertNotIn('stroke="#e4e4e7"', opencode.lower())
-        self.assertNotIn('fill="#e4e4e7"', opencode.lower())
+        self.assertIn('d="M22 23H2V1H22V23ZM17 6H7V18H17V6Z"', opencode)
+        self.assertIn('d="M7 10H17V18H7Z"', opencode)
+        self.assertNotIn("<rect", opencode)
+        self.assertNotIn("stroke=", opencode)
+        self.assertEqual(opencode.count("<path "), 2)
 
         self.assertIn('stroke="currentColor"', gauge)
         self.assertIn('class="provider-icon-svg provider-icon-gauge"', gauge)
@@ -184,40 +185,48 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('width="13"', fallback)
         self.assertIn("<svg ", fallback)
 
-    def test_gemini_and_opencode_icons_share_visual_footprint(self) -> None:
+    def test_gemini_and_opencode_icons_keep_clean_optical_geometry(self) -> None:
         gemini, opencode = self._eval(
             "[h.renderProviderIconSvg('gemini', 18), h.renderProviderIconSvg('opencode', 18)]"
         )
 
-        star = re.search(r'<clipPath[^>]*><path d="([^"]+)"', gemini)
+        star = re.search(r'<path d="([^"]+)" fill="url\(#', gemini)
         self.assertIsNotNone(star, gemini)
-        # Tips sit at (12, 22.5), (1.5, 12), (12, 1.5) and (22.5, 12), i.e. a
-        # 21x21 footprint centered in the 24x24 viewBox.
-        self.assertIn(
-            'M12 22.5A12.516 12.516 0 0 0 1.5 12 12.516 12.516 0 0 0 12 1.5'
-            "a12.516 12.516 0 0 0 10.5 10.5 12.516 12.516 0 0 0-10.5 10.5Z",
-            star.group(1),
-        )
+        self.assertIn("M12 1.5C12.35 7.45", star.group(1))
+        self.assertTrue(star.group(1).endswith("12 1.5Z"))
+        self.assertEqual(star.group(1).count("C"), 4)
+        self.assertNotIn("A", star.group(1))
 
-        # OpenCode's outer frame is x 2..22 and y 1.2..22.8, so both logos fill
-        # the same generous footprint inside the 24x24 viewBox.
-        self.assertIn('M2 1.2h20v21.6H2z', opencode)
+        # Official OpenCode frame: 20x22 footprint, 5-unit border and a lower
+        # inner block filling the bottom two thirds of the inner window.
+        self.assertIn("M22 23H2V1H22V23Z", opencode)
+        self.assertIn("M7 10H17V18H7Z", opencode)
+        self.assertIn('fill-rule="evenodd"', opencode)
+        frame = re.search(r'<path d="([^"]+)" fill="#c8c8cc"', opencode)
+        self.assertIsNotNone(frame, opencode)
+        self.assertNotIn(".", frame.group(1), "OpenCode frame must use integer coordinates")
+
         self.assertIn('width="18"', gemini)
         self.assertIn('height="18"', gemini)
         self.assertIn('width="18"', opencode)
         self.assertIn('height="18"', opencode)
 
     def test_gemini_gradient_ids_stay_local_to_each_render(self) -> None:
-        first, second = self._eval(
-            "[h.renderProviderIconSvg('gemini', 14), h.renderProviderIconSvg('gemini', 12)]"
+        first, second, third = self._eval(
+            """[
+              h.renderProviderIconSvg('gemini', 14),
+              h.renderProviderIconSvg('gemini', 12),
+              h.renderProviderIconSvg('gemini', 18),
+            ]"""
         )
-        first_ids = set(re.findall(r'id="([^"]+)"', first))
-        second_ids = set(re.findall(r'id="([^"]+)"', second))
-        self.assertTrue(first_ids)
-        self.assertTrue(second_ids)
-        self.assertFalse(first_ids & second_ids)
+        renders = (first, second, third)
+        id_sets = [set(re.findall(r'id="([^"]+)"', svg)) for svg in renders]
+        for ids in id_sets:
+            self.assertTrue(ids)
+            self.assertTrue(all(value.startswith("gemini-gradient-") for value in ids))
+        self.assertEqual(len(set().union(*id_sets)), 3, "gradient ids must never collide")
 
-        for svg in (first, second):
+        for svg in renders:
             ids = set(re.findall(r'id="([^"]+)"', svg))
             refs = set(re.findall(r"url\(#([^)]+)\)", svg))
             self.assertTrue(refs)
@@ -297,17 +306,18 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('height="34"', single)
         self.assertIn('viewBox="0 0 36 36"', single)
         self.assertIn('r="15.5"', single)
-        self.assertIn('stroke-width="2.5"', single)
+        self.assertIn('stroke-width="2.4"', single)
         self.assertIn('usage-ring-track', single)
         self.assertIn('usage-ring-arc level-ok', single)
         self.assertIn('stroke-linecap="round"', single)
+        self.assertIn('shape-rendering="geometricPrecision"', single)
         self.assertIn('transform="rotate(-90 18 18)"', single)
         self.assertIn('stroke-dasharray="97.39"', single)
         self.assertIn('stroke-dashoffset="25.32"', single)
         self.assertIn('width="18"', single)
         self.assertIn('transform="translate(9 9)"', single)
         self.assertIn("provider-icon-gemini", single)
-        self.assertIn("radialGradient", single)
+        self.assertIn("linearGradient", single)
         single_arcs = re.findall(r'<circle class="usage-ring-arc[^>]*>', single)
         self.assertTrue(single_arcs)
         for arc in single_arcs:
@@ -331,7 +341,10 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
 
         empty = outputs["empty"]
         self.assertIn('r="15.5"', empty)
-        self.assertIn('width="18"', empty)
+        self.assertIn('stroke-width="2.4"', empty)
+        self.assertIn('width="14"', empty)
+        self.assertIn('height="14"', empty)
+        self.assertIn('transform="translate(11 11)"', empty)
         self.assertIn('provider-icon-opencode', empty)
         self.assertEqual(empty.count("usage-ring-arc"), 1)
 
@@ -394,7 +407,7 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
 
         gemini_two = outputs["gemini_two"]
         self.assertIn('r="15.5"', gemini_two)
-        self.assertIn('stroke-width="2.5"', gemini_two)
+        self.assertIn('stroke-width="2.4"', gemini_two)
         self.assertNotIn('r="16"', gemini_two)
         self.assertNotIn('r="12.2"', gemini_two)
         self.assertIn('data-ring-id="5h"', gemini_two)
@@ -424,22 +437,30 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn('width="16"', opencode_two)
         self.assertIn('transform="translate(10 10)"', opencode_two)
 
-        # Gemini's single ring uses exactly the same geometry and icon box as
-        # OpenCode's single ring, so both topbar icons are equally large.
+        # Gemini and OpenCode single rings share r=15.5 and stroke-width=2.4;
+        # Gemini keeps the 18px sparkle while the square OpenCode mark shrinks
+        # to 14px so both carry the same optical weight inside the ring.
         for key in (
             "gemini_two",
             "gemini_provider_only",
             "gemini_icon_only",
             "gemini_tie",
-            "opencode_single",
         ):
             with self.subTest(key=key):
                 html = outputs[key]
                 self.assertIn('r="15.5"', html)
-                self.assertIn('stroke-width="2.5"', html)
+                self.assertIn('stroke-width="2.4"', html)
                 self.assertIn('width="18"', html)
                 self.assertIn('height="18"', html)
                 self.assertIn('transform="translate(9 9)"', html)
+
+        opencode_single = outputs["opencode_single"]
+        self.assertIn('r="15.5"', opencode_single)
+        self.assertIn('stroke-width="2.4"', opencode_single)
+        self.assertIn('width="14"', opencode_single)
+        self.assertIn('height="14"', opencode_single)
+        self.assertIn('transform="translate(11 11)"', opencode_single)
+        self.assertIn("provider-icon-opencode", opencode_single)
 
         # Collapsing the ring never removes the detailed groups from the popover.
         popover = self._eval(
@@ -475,8 +496,8 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertIn("Claude and GPT models", popover)
         self.assertEqual(popover.count('class="usage-popover-row"'), 4)
 
-    def test_usage_ring_icons_are_enlarged_and_centered(self) -> None:
-        single, gemini_multi, dual = self._eval(
+    def test_usage_ring_icons_are_optically_sized_and_centered(self) -> None:
+        gemini_single, gemini_multi, opencode_single, dual = self._eval(
             """[
               h.renderUsageRingSvg({icon: 'gemini', rings: [{remaining: 74, level: 'ok'}]}),
               h.renderUsageRingSvg({
@@ -488,6 +509,10 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
               }),
               h.renderUsageRingSvg({
                 icon: 'opencode',
+                rings: [{remaining: 74, level: 'ok'}],
+              }),
+              h.renderUsageRingSvg({
+                icon: 'opencode',
                 rings: [
                   {remaining: 74, level: 'ok'},
                   {remaining: 18, level: 'warn'},
@@ -496,7 +521,13 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
             ]"""
         )
 
-        for html, expected in ((single, 18), (gemini_multi, 18), (dual, 16)):
+        cases = (
+            (gemini_single, 18),
+            (gemini_multi, 18),
+            (opencode_single, 14),
+            (dual, 16),
+        )
+        for html, expected in cases:
             with self.subTest(expected=expected):
                 match = re.search(
                     r'<g transform="translate\(([0-9.]+) ([0-9.]+)\)"><svg width="([0-9.]+)" height="([0-9.]+)"',
@@ -509,12 +540,21 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 self.assertAlmostEqual(offset_x, (36 - icon_w) / 2)
                 self.assertAlmostEqual(offset_y, (36 - icon_h) / 2)
 
+        self.assertIn('r="15.5"', opencode_single)
+        self.assertIn('stroke-width="2.4"', opencode_single)
+        self.assertIn("translate(11 11)", opencode_single)
+        self.assertIn('width="18"', gemini_single)
+        self.assertIn("translate(9 9)", gemini_single)
+
         button_rule = self._css_rule(".usage-ring-btn")
         svg_rule = self._css_rule(".usage-ring-svg")
+        gear_svg_rule = self._css_rule(".settings-gear-btn svg")
         self.assertRegex(button_rule, r"width:\s*34px")
         self.assertRegex(button_rule, r"height:\s*34px")
         self.assertRegex(svg_rule, r"width:\s*34px")
         self.assertRegex(svg_rule, r"height:\s*34px")
+        self.assertRegex(svg_rule, r"shape-rendering:\s*geometricPrecision")
+        self.assertRegex(gear_svg_rule, r"shape-rendering:\s*geometricPrecision")
 
     def test_ring_dash_offsets_track_remaining_percentage(self) -> None:
         html = self._eval(
@@ -796,17 +836,14 @@ class UsageUiHelperStaticTests(unittest.TestCase):
                 self.assertIn(f"    {name},", source)
 
         for token in (
-            "#2275e7",
-            "[209, 63, 67]",
-            "[193, 149, 0]",
-            "[2, 160, 91]",
-            "[204, 102, 89]",
-            "[107, 175, 83]",
-            "[55, 125, 227]",
-            "#b4b4b4",
-            "#474747",
-            "radialGradient",
-            "clipPath",
+            "#4d9bff",
+            "#2375e7",
+            "#1a5fd0",
+            "#c8c8cc",
+            "#525258",
+            "linearGradient",
+            'fill-rule="evenodd"',
+            'shape-rendering="geometricPrecision"',
             'stroke="currentColor"',
             "rotate(-90 18 18)",
             "usage-ring-arc level-",
@@ -821,6 +858,9 @@ class UsageUiHelperStaticTests(unittest.TestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, source)
+        self.assertNotIn("radialGradient", source)
+        self.assertNotIn("clipPath", source)
+        self.assertNotIn("GEMINI_WEDGE_PATHS", source)
         self.assertNotIn("usage-popover-hint", source)
         self.assertNotIn("Clic para gestionar cuentas", source)
 
@@ -868,6 +908,63 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+
+class TopbarIconStaticTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.html = INDEX_PATH.read_text(encoding="utf-8")
+
+    def test_settings_gear_is_symmetric_precision_svg(self) -> None:
+        start = self.html.index('<button id="settingsBtn"')
+        markup = self.html[start:self.html.index("</button>", start)]
+
+        self.assertIn('class="settings-gear-btn"', markup)
+        self.assertIn('width="20" height="20"', markup)
+        self.assertIn('viewBox="0 0 24 24"', markup)
+        self.assertIn('fill="none"', markup)
+        self.assertIn('stroke="currentColor"', markup)
+        self.assertIn('stroke-width="1.5"', markup)
+        self.assertIn('stroke-linecap="round"', markup)
+        self.assertIn('stroke-linejoin="round"', markup)
+        self.assertIn('shape-rendering="geometricPrecision"', markup)
+        self.assertIn('aria-hidden="true"', markup)
+        self.assertIn("<path ", markup)
+        self.assertIn("<circle ", markup)
+        self.assertNotIn("<rect", markup, "the gear must not use an opaque badge")
+        self.assertNotIn('fill="#', markup, "the gear must stay a transparent outline")
+
+        circle = re.search(r'<circle cx="12" cy="12" r="([0-9.]+)"/>', markup)
+        self.assertIsNotNone(circle, markup)
+        self.assertGreater(float(circle.group(1)), 2.8)
+        self.assertLess(float(circle.group(1)), 3.6)
+
+        path = re.search(r'<path d="([^"]+)"/>', markup)
+        self.assertIsNotNone(path, markup)
+        gear = path.group(1)
+        self.assertTrue(gear.startswith("M"))
+        self.assertTrue(gear.endswith("Z"))
+        # Six identical rounded teeth: each tooth contributes a tip arc, a
+        # valley arc and two tangent-matched cubic flanks (rotated by 60°).
+        self.assertEqual(gear.count("A"), 12)
+        self.assertEqual(gear.count("C"), 12)
+        self.assertEqual(len(re.findall(r"A8\.8 8\.8", gear)), 6)
+        self.assertEqual(len(re.findall(r"A6\.9 6\.9", gear)), 6)
+        self.assertNotIn("-", gear, "gear coordinates live in the positive 24x24 box")
+        # Rounding is symmetric around the 12,12 center.
+        for tip in ("9.722 3.5", "14.278 3.5", "3.5 14.278", "20.5 14.278"):
+            self.assertIn(tip, gear)
+
+    def test_inline_icon_svgs_have_no_opaque_background_rects(self) -> None:
+        helpers = HELPERS_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("<rect", helpers)
+        self.assertNotIn("<image", helpers)
+
+        styles = STYLES_PATH.read_text(encoding="utf-8")
+        self.assertRegex(styles, r"\.usage-ring-svg\s*\{[^}]*shape-rendering:\s*geometricPrecision")
+        self.assertRegex(
+            styles,
+            r"\.settings-gear-btn svg\s*\{[^}]*shape-rendering:\s*geometricPrecision",
+        )
 
 
 if __name__ == "__main__":

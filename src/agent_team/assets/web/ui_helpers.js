@@ -430,64 +430,28 @@
   }
 
   const GEMINI_STAR_PATH =
-    "M12 22.5A12.516 12.516 0 0 0 1.5 12 12.516 12.516 0 0 0 12 1.5a12.516 12.516 0 0 0 10.5 10.5 12.516 12.516 0 0 0-10.5 10.5Z";
+    "M12 1.5C12.35 7.45 16.55 11.65 22.5 12C16.55 12.35 12.35 16.55 12 22.5C11.65 16.55 7.45 12.35 1.5 12C7.45 11.65 11.65 7.45 12 1.5Z";
 
-  const GEMINI_WEDGE_PATHS = (() => {
-    const stops = [
-      [0, [34, 117, 231]],
-      [45, [34, 117, 231]],
-      [90, [2, 160, 91]],
-      [135, [107, 175, 83]],
-      [180, [193, 149, 0]],
-      [225, [204, 102, 89]],
-      [270, [209, 63, 67]],
-      [315, [55, 125, 227]],
-      [360, [34, 117, 231]],
-    ];
-    const toHex = (rgb) => `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
-    const colorAt = (degrees) => {
-      for (let i = 0; i < stops.length - 1; i += 1) {
-        const [start, from] = stops[i];
-        const [end, to] = stops[i + 1];
-        if (degrees >= start && degrees <= end) {
-          const t = (degrees - start) / (end - start);
-          return toHex(from.map((v, index) => Math.round(v + (to[index] - v) * t)));
-        }
-      }
-      return toHex(stops[0][1]);
-    };
-    const point = (degrees) => {
-      const radians = (degrees * Math.PI) / 180;
-      return `${(12 + 30 * Math.cos(radians)).toFixed(3)} ${(12 + 30 * Math.sin(radians)).toFixed(3)}`;
-    };
-    const wedges = [];
-    for (let i = 0; i < 24; i += 1) {
-      const start = (360 * i) / 24 - 180 / 24;
-      const end = start + 360 / 24;
-      const mid = (start + end) / 2;
-      wedges.push(`<path d="M12 12L${point(start)}L${point(end)}Z" fill="${colorAt(mid)}"/>`);
-    }
-    return wedges;
-  })();
+  // Official OpenCode mark scaled onto a 24x24 grid: a 20x22 hollow frame with
+  // a 5-unit border and the recessed lower block filling the bottom two thirds
+  // of the inner window. Integer coordinates keep every filled edge crisp.
+  const OPENCODE_FRAME_PATH = "M22 23H2V1H22V23ZM17 6H7V18H17V6Z";
+  const OPENCODE_INNER_PATH = "M7 10H17V18H7Z";
 
   function renderGeminiIconSvg(px) {
-    const uid = ++providerIconUid;
-    const clipId = `gemini-clip-${uid}`;
-    const coreId = `gemini-core-${uid}`;
+    const gradientId = `gemini-gradient-${++providerIconUid}`;
     return (
-      `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-gemini">` +
-      `<defs><clipPath id="${clipId}"><path d="${GEMINI_STAR_PATH}"/></clipPath>` +
-      `<radialGradient id="${coreId}" gradientUnits="userSpaceOnUse" cx="12" cy="12" r="7">` +
-      `<stop offset="0" stop-color="#2275e7"/><stop offset=".3" stop-color="#2275e7" stop-opacity=".7"/><stop offset=".6" stop-color="#2275e7" stop-opacity=".4"/><stop offset=".8" stop-color="#2275e7" stop-opacity=".15"/><stop offset="1" stop-color="#2275e7" stop-opacity="0"/>` +
-      `</radialGradient></defs>` +
-      `<g clip-path="url(#${clipId})"><rect width="24" height="24" fill="#2275e7"/>` +
-      GEMINI_WEDGE_PATHS.join("") +
-      `<rect width="24" height="24" fill="url(#${coreId})"/></g></svg>`
+      `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-gemini" shape-rendering="geometricPrecision">` +
+      `<defs><linearGradient id="${gradientId}" gradientUnits="userSpaceOnUse" x1="4" y1="2" x2="20" y2="22">` +
+      `<stop offset="0" stop-color="#4d9bff"/><stop offset=".55" stop-color="#2375e7"/><stop offset="1" stop-color="#1a5fd0"/>` +
+      `</linearGradient></defs>` +
+      `<path d="${GEMINI_STAR_PATH}" fill="url(#${gradientId})"/>` +
+      `</svg>`
     );
   }
 
   function renderOpenCodeIconSvg(px) {
-    return `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="M2 1.2h20v21.6H2zM7 5.52h10v12.96H7z" fill="#b4b4b4" fill-rule="evenodd"/><rect x="7" y="9.84" width="10" height="8.64" fill="#474747"/></svg>`;
+    return `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="${OPENCODE_FRAME_PATH}" fill="#c8c8cc" fill-rule="evenodd"/><path d="${OPENCODE_INNER_PATH}" fill="#525258"/></svg>`;
   }
 
   function renderProviderIconSvg(icon, size = 14) {
@@ -597,6 +561,8 @@
     // snapshots from older backends may still carry two rings; collapse them to
     // the binding (lowest remaining) window instead of shrinking the icon.
     const gemini = usageAccountIsGemini(acc);
+    const icon = usageAccountIcon(acc);
+    const opencode = !gemini && icon === "opencode";
     const dual = !gemini && rings.length >= 2;
     const specs = dual
       ? [
@@ -607,15 +573,17 @@
           {
             ring: gemini ? limitingUsageRing(rings) : rings[0] || null,
             radius: 15.5,
-            strokeWidth: 2.5,
+            strokeWidth: 2.4,
           },
         ];
-    const iconSize = dual ? 16 : 18;
+    // A filled square frame reads heavier than the concave Gemini sparkle in
+    // the same box, so OpenCode gets a smaller box inside the identical ring.
+    const iconSize = dual ? 16 : opencode ? 14 : 18;
     const iconOffset = (36 - iconSize) / 2;
     const circles = specs
       .map((spec) => usageRingCircle(spec.ring, spec.radius, spec.strokeWidth))
       .join("");
-    return `<svg class="usage-ring-svg" width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true" focusable="false">${circles}<g transform="translate(${iconOffset} ${iconOffset})">${renderProviderIconSvg(usageAccountIcon(acc), iconSize)}</g></svg>`;
+    return `<svg class="usage-ring-svg" width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true" focusable="false" shape-rendering="geometricPrecision">${circles}<g transform="translate(${iconOffset} ${iconOffset})">${renderProviderIconSvg(icon, iconSize)}</g></svg>`;
   }
 
   function usageRingAriaLabel(account) {
