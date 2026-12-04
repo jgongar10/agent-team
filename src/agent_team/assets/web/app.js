@@ -83,6 +83,7 @@
     toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
     repoName: document.getElementById("repoName"),
     usageRingsBar: document.getElementById("usageRingsBar"),
+    settingsBtn: document.getElementById("settingsBtn"),
     usageHoverPopover: document.getElementById("usageHoverPopover"),
     teamChannelBtn: document.getElementById("teamChannelBtn"),
     teamUnread: document.getElementById("teamUnread"),
@@ -3779,15 +3780,22 @@
 
   function positionPopover(anchorEl) {
     if (!anchorEl || !els.modelAccountPopover) return;
+    const margin = 12;
+    const gap = 8;
     const rect = anchorEl.getBoundingClientRect();
-    const popW = Math.min(392, window.innerWidth - 24);
+    const popW = Math.min(392, window.innerWidth - margin * 2);
     let left = rect.left;
-    if (left + popW > window.innerWidth - 12) {
-      left = Math.max(12, rect.right - popW);
+    if (left + popW > window.innerWidth - margin) {
+      left = Math.max(margin, rect.right - popW);
     }
-    const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 480));
+    const popH = els.modelAccountPopover.offsetHeight || 480;
+    let top = rect.bottom + gap;
+    if (top + popH > window.innerHeight - margin) {
+      const above = rect.top - popH - gap;
+      top = above >= margin ? above : Math.max(margin, window.innerHeight - popH - margin);
+    }
     els.modelAccountPopover.style.left = `${Math.round(left)}px`;
-    els.modelAccountPopover.style.top = `${Math.round(Math.max(12, top))}px`;
+    els.modelAccountPopover.style.top = `${Math.round(Math.max(margin, top))}px`;
   }
 
   function syncPopoverTargetTabs() {
@@ -3807,10 +3815,10 @@
         anchorEl === els.memberModelPickerBtn ? "true" : "false"
       );
     }
-    if (els.usageRingsBar) {
-      els.usageRingsBar.querySelectorAll(".usage-ring-btn").forEach((button) => {
-        button.setAttribute("aria-expanded", anchorEl === button ? "true" : "false");
-      });
+    if (els.settingsBtn) {
+      const isSettingsAnchor = anchorEl === els.settingsBtn;
+      els.settingsBtn.setAttribute("aria-expanded", isSettingsAnchor ? "true" : "false");
+      els.settingsBtn.classList.toggle("is-open", isSettingsAnchor);
     }
   }
 
@@ -4046,8 +4054,13 @@
   on(els.usageRingsBar, "click", (ev) => {
     const button = usageRingFromEventTarget(ev.target);
     if (!button) return;
+    cancelUsageHoverHide();
+    showUsageHoverPopover(button);
+  });
+
+  on(els.settingsBtn, "click", () => {
     hideUsageHoverPopover();
-    openModelPopover(button, defaultModelTargetId(), true);
+    openModelPopover(els.settingsBtn, defaultModelTargetId(), true);
   });
 
   on(els.usageHoverPopover, "mouseenter", cancelUsageHoverHide);
@@ -4079,7 +4092,7 @@
     if (!popoverState.open) return;
     if (
       els.modelAccountPopover.contains(target) ||
-      (els.usageRingsBar && els.usageRingsBar.contains(target)) ||
+      (els.settingsBtn && els.settingsBtn.contains(target)) ||
       els.memberModelPickerBtn.contains(target)
     ) {
       return;
