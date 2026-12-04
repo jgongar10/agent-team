@@ -124,6 +124,8 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 "Claude",
                 "GPT",
                 "OpenCode Relay",
+                "opencode relay",
+                "OPENCODE-RELAY",
                 "",
                 None,
             ],
@@ -140,7 +142,9 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
                 "Gemini Models",
                 "Claude",
                 "GPT",
-                "OpenCode Relay",
+                "opencode-relay",
+                "opencode-relay",
+                "opencode-relay",
                 "",
                 "",
             ],
@@ -760,6 +764,77 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertNotIn("Clic para gestionar cuentas", html)
         self.assertNotIn("usage-popover-empty", html)
 
+    def test_usage_popover_opencode_relay_renders_metric_only_worker_tokens(self) -> None:
+        account = {
+            "id": "opencode:default",
+            "provider": "opencode",
+            "icon": "opencode",
+            "label": "OpenCode · Principal",
+            "authenticated": True,
+            "status_label": "Conectado",
+            "groups": [
+                {
+                    "name": "OpenCode Relay",
+                    "windows": [
+                        {
+                            "label": "Tokens de workers",
+                            "value_text": "12.4k tokens",
+                            "metric_only": True,
+                            "remaining": None,
+                        }
+                    ],
+                }
+            ],
+            "live": {
+                "active": True,
+                "requests": 4,
+                "input_tokens": 10000,
+                "output_tokens": 2400,
+                "thinking_tokens": 0,
+            },
+        }
+        html = self._eval("h.renderUsagePopoverHtml(data)", data=account)
+
+        self.assertIn(
+            'class="usage-popover-account-title" title="OpenCode">OpenCode</span>',
+            html,
+        )
+        self.assertNotIn("Principal", html)
+        self.assertIn('class="usage-popover-group-title">opencode-relay</div>', html)
+        self.assertIn(
+            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens de workers</span>'
+            '<span class="usage-popover-metric-val">12.4k tokens</span></div>',
+            html,
+        )
+        self.assertNotIn("usage-bar-track", html)
+        self.assertNotIn("usage-popover-live", html)
+        self.assertNotIn("En vivo:", html)
+        self.assertNotIn("% restante", html)
+
+        # A window without quota and with a text value is metric-only too.
+        fallback = self._eval(
+            "h.renderUsagePopoverHtml(data)",
+            data={
+                "provider": "opencode",
+                "icon": "opencode",
+                "label": "OpenCode",
+                "groups": [
+                    {
+                        "name": "opencode relay",
+                        "windows": [{"label": "Tokens", "value_text": "9.1k tokens"}],
+                    }
+                ],
+            },
+        )
+        self.assertIn('class="usage-popover-group-title">opencode-relay</div>', fallback)
+        self.assertIn(
+            '<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens</span>'
+            '<span class="usage-popover-metric-val">9.1k tokens</span></div>',
+            fallback,
+        )
+        self.assertNotIn("usage-bar-track", fallback)
+        self.assertNotIn("usage-popover-live", fallback)
+
     def test_usage_popover_collapses_every_claude_and_gpt_group_variant(self) -> None:
         variants = (
             "Claude and GPT",
@@ -983,6 +1058,8 @@ class UsageUiHelperStaticTests(unittest.TestCase):
             "usage-popover-pct level-",
             "usage-popover-reset",
             "usage-popover-live",
+            "usage-popover-metric-row",
+            "usage-popover-metric-val",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, source)
@@ -1011,6 +1088,36 @@ class UsageUiHelperStaticTests(unittest.TestCase):
         ):
             with self.subTest(declaration=declaration):
                 self.assertIn(declaration, title)
+
+    def test_usage_popover_metric_row_has_clean_two_column_styles(self) -> None:
+        styles = STYLES_PATH.read_text(encoding="utf-8")
+
+        def rule(selector: str) -> str:
+            match = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", styles)
+            self.assertIsNotNone(match, f"missing CSS rule {selector}")
+            return match.group(1)
+
+        row = rule(".usage-popover-metric-row")
+        for declaration in (
+            "display: flex",
+            "align-items: center",
+            "justify-content: space-between",
+            "gap: 12px",
+            "padding: 4px 0",
+        ):
+            with self.subTest(declaration=declaration):
+                self.assertIn(declaration, row)
+
+        val = rule(".usage-popover-metric-val")
+        for declaration in (
+            "font-size: 12.5px",
+            "font-weight: 600",
+            "font-variant-numeric: tabular-nums",
+            "color: #f4f4f5",
+            "white-space: nowrap",
+        ):
+            with self.subTest(declaration=declaration):
+                self.assertIn(declaration, val)
 
     def test_existing_ui_helper_exports_are_preserved(self) -> None:
         if not NODE:

@@ -652,6 +652,7 @@
     const raw = String(rawGroup ?? "").trim().replace(/\s+/g, " ");
     if (!raw) return "";
     const key = raw.toLowerCase();
+    if (key.replace(/[-_\s]+/g, " ") === "opencode relay") return "opencode-relay";
     const mentionsClaude = /\bclaude\b/.test(key) || /\banthropic\b/.test(key);
     const mentionsGpt = key.includes("gpt") || /\bopenai\b/.test(key) || /\bcodex\b/.test(key);
     if (mentionsClaude && mentionsGpt) return "Claude";
@@ -704,7 +705,14 @@
   function renderUsagePopoverHtml(account) {
     const acc = account && typeof account === "object" ? account : {};
     const icon = usageAccountIcon(acc);
-    const title = usageAccountTitle(acc);
+    const isOpenCode = String(acc.provider || "").trim().toLowerCase() === "opencode" || icon === "opencode";
+    let title = usageAccountTitle(acc);
+    if (isOpenCode) {
+      // Cached account labels may still carry the legacy "Principal" role
+      // suffix; OpenCode is presented with a single clean heading.
+      title = title.replace(/\s*·\s*Principal\s*$/i, "").trim();
+      if (!title || /^principal$/i.test(title)) title = "OpenCode";
+    }
     const groups = Array.isArray(acc.groups) ? acc.groups : [];
     const rows = [];
 
@@ -714,6 +722,16 @@
       for (const rawWindow of windows) {
         const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
         const label = formatUsageWindowLabel(win.label || win.raw_window || win.window || "");
+        // Metric-only windows (for example the total worker tokens of the
+        // opencode-relay) carry a text value and no quota, so they must not
+        // render an empty progress bar.
+        if (win.metric_only === true || (win.remaining == null && win.value_text)) {
+          const valueText = String(win.value_text ?? "").trim() || usageWindowStatus(acc, win);
+          items.push(
+            `<div class="usage-popover-metric-row"><span class="usage-popover-window">${esc(label)}</span><span class="usage-popover-metric-val">${esc(valueText)}</span></div>`
+          );
+          continue;
+        }
         const pct = usagePercent(win.remaining);
         const level = normalizeUsageLevel(win.level, pct);
         const pctText = pct == null ? usageWindowStatus(acc, win) : `${formatUsagePercent(pct)} % restante`;
@@ -733,7 +751,9 @@
       : `<div class="usage-popover-empty">${esc(acc.detail || acc.status_label || "Sin datos de uso disponibles.")}</div>`;
 
     let live = "";
-    if (hasUsageLiveInfo(acc.live)) {
+    // OpenCode shows the relay panel with the aggregated worker tokens only;
+    // the request/breakdown footer would duplicate that information.
+    if (!isOpenCode && hasUsageLiveInfo(acc.live)) {
       live = `<div class="usage-popover-live">${esc(usageLiveSummary(acc.live))}</div>`;
     }
 
