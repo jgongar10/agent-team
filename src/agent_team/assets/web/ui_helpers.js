@@ -487,7 +487,7 @@
   }
 
   function renderOpenCodeIconSvg(px) {
-    return `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="M3.36 1.2h17.28v21.6H3.36zM7.68 5.52h8.64v12.96H7.68z" fill="#b4b4b4" fill-rule="evenodd"/><rect x="7.68" y="9.84" width="8.64" height="8.64" fill="#474747"/></svg>`;
+    return `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="M2 1.2h20v21.6H2zM7 5.52h10v12.96H7z" fill="#b4b4b4" fill-rule="evenodd"/><rect x="7" y="9.84" width="10" height="8.64" fill="#474747"/></svg>`;
   }
 
   function renderProviderIconSvg(icon, size = 14) {
@@ -563,16 +563,16 @@
     const dual = rings.length >= 2;
     const specs = dual
       ? [
-          { ring: rings[0], radius: 15.5, strokeWidth: 2.6 },
-          { ring: rings[1], radius: 11.5, strokeWidth: 2.6 },
+          { ring: rings[0], radius: 16, strokeWidth: 2.4 },
+          { ring: rings[1], radius: 12.2, strokeWidth: 2.4 },
         ]
-      : [{ ring: rings[0] || null, radius: 14.5, strokeWidth: 2.8 }];
-    const iconSize = dual ? 12 : 14;
+      : [{ ring: rings[0] || null, radius: 15.5, strokeWidth: 2.5 }];
+    const iconSize = dual ? 16 : 18;
     const iconOffset = (36 - iconSize) / 2;
     const circles = specs
       .map((spec) => usageRingCircle(spec.ring, spec.radius, spec.strokeWidth))
       .join("");
-    return `<svg class="usage-ring-svg" width="32" height="32" viewBox="0 0 36 36" fill="none" aria-hidden="true" focusable="false">${circles}<g transform="translate(${iconOffset} ${iconOffset})">${renderProviderIconSvg(usageAccountIcon(acc), iconSize)}</g></svg>`;
+    return `<svg class="usage-ring-svg" width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true" focusable="false">${circles}<g transform="translate(${iconOffset} ${iconOffset})">${renderProviderIconSvg(usageAccountIcon(acc), iconSize)}</g></svg>`;
   }
 
   function usageRingAriaLabel(account) {
@@ -703,7 +703,7 @@
 
     return (
       `<div class="usage-popover-head">${renderProviderIconSvg("gauge", 14)}<span>Uso</span></div>` +
-      `<div class="usage-popover-account">${renderProviderIconSvg(icon, 16)}<span class="usage-popover-account-title">${esc(title)}</span></div>` +
+      `<div class="usage-popover-account">${renderProviderIconSvg(icon, 18)}<span class="usage-popover-account-title">${esc(title)}</span></div>` +
       body +
       live
     );

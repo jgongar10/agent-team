@@ -3106,7 +3106,7 @@ span.composer-att-thumb {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  height: 32px;
+  height: 34px;
 }
 
 .usage-ring-btn {
@@ -3114,8 +3114,8 @@ span.composer-att-thumb {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   flex-shrink: 0;
   margin: 0;
   padding: 0;
@@ -3204,8 +3204,8 @@ span.composer-att-thumb {
 
 .usage-ring-svg {
   display: block;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   overflow: visible;
   pointer-events: none;
 }
