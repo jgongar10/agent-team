@@ -1118,6 +1118,31 @@
     }
   }
 
+  function svgAttrNumber(el, name) {
+    if (!el || typeof el.getAttribute !== "function") return null;
+    const raw = el.getAttribute(name);
+    if (raw == null || raw === "") return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  // Recompute the depletion offset from the freshly rendered circle instead of
+  // assuming a fixed radius. Single rings use r=15.5 while dual OpenCode rings
+  // use r=16 / r=12.2, so reusing a stale cached radius would leave the arc
+  // visually out of sync with its percentage after an SSE usage_update. The
+  // ratio comes from the fresh dasharray/dashoffset pair.
+  function usageArcDashOffset(freshArc) {
+    const radius = svgAttrNumber(freshArc, "r");
+    const freshOffset = svgAttrNumber(freshArc, "stroke-dashoffset");
+    const freshDash = svgAttrNumber(freshArc, "stroke-dasharray");
+    if (radius == null || radius <= 0 || freshOffset == null) return freshOffset;
+    const circumference = 2 * Math.PI * radius;
+    if (freshDash == null || freshDash <= 0) return freshOffset;
+    const remainingRatio = Math.min(1, Math.max(0, 1 - freshOffset / freshDash));
+    const offset = circumference * (1 - remainingRatio);
+    return Math.round(offset * 100) / 100;
+  }
+
   function patchUsageRingButton(button, freshButton) {
     if (!button || !freshButton) return false;
     const oldTracks = button.querySelectorAll(".usage-ring-track");
@@ -1138,10 +1163,14 @@
     oldTracks.forEach((track, index) => copySvgAttributes(track, newTracks[index]));
     oldArcs.forEach((arc, index) => {
       const freshArc = newArcs[index];
+      const offset = usageArcDashOffset(freshArc);
+      // Copy class/opacity/r/dasharray first so level-* updates and the live
+      // circle radius are already in place before the offset transitions.
       copySvgAttributes(arc, freshArc, new Set(["stroke-dashoffset"]));
       // Set the offset last so the browser keeps the previous computed value and
       // animates the CSS transition instead of snapping to the new depletion.
-      arc.setAttribute("stroke-dashoffset", freshArc.getAttribute("stroke-dashoffset") || "0");
+      const nextOffset = offset == null ? freshArc.getAttribute("stroke-dashoffset") : String(offset);
+      arc.setAttribute("stroke-dashoffset", nextOffset || "0");
     });
     return true;
   }

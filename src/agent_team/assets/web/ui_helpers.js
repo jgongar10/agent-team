@@ -644,6 +644,20 @@
     return String(grp.name || grp.title || grp.label || grp.group || "").trim() || "Uso";
   }
 
+  // Antigravity reports the combined quota group as "Claude and GPT models"
+  // (older cached snapshots may still say "Claude and GPT" or "Claude & GPT").
+  // The UI now presents that account only as Claude, so collapse every such
+  // combined label here rather than relying on the backend snapshot format.
+  function formatUsageGroupLabel(rawGroup) {
+    const raw = String(rawGroup ?? "").trim().replace(/\s+/g, " ");
+    if (!raw) return "";
+    const key = raw.toLowerCase();
+    const mentionsClaude = /\bclaude\b/.test(key) || /\banthropic\b/.test(key);
+    const mentionsGpt = key.includes("gpt") || /\bopenai\b/.test(key) || /\bcodex\b/.test(key);
+    if (mentionsClaude && mentionsGpt) return "Claude";
+    return raw;
+  }
+
   function usageWindowStatus(account, win) {
     const w = win && typeof win === "object" ? win : {};
     const acc = account && typeof account === "object" ? account : {};
@@ -710,7 +724,7 @@
         );
       }
       rows.push(
-        `<div class="usage-popover-group"><div class="usage-popover-group-title">${esc(usageGroupTitle(group))}</div>${items.join("")}</div>`
+        `<div class="usage-popover-group"><div class="usage-popover-group-title">${esc(formatUsageGroupLabel(usageGroupTitle(group)))}</div>${items.join("")}</div>`
       );
     }
 
@@ -868,6 +882,7 @@
     iconForProvider,
     usageLevelFromRemaining,
     formatUsageWindowLabel,
+    formatUsageGroupLabel,
     formatUsageResetLabel,
     renderProviderIconSvg,
     renderUsageRingSvg,
