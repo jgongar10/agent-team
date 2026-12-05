@@ -58,6 +58,13 @@
   const MAX_ATTACHMENTS = 10;
   const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
   const DEFAULT_VOICE_LANG = "es-ES";
+  const AGENT_ACTIVITY_REMOVE_MS = 1200;
+  const AGENT_ACTIVITY_TEXT = {
+    thinking: (name) => `${name} está pensando…`,
+    working: (name) => `${name} está trabajando…`,
+    done: (name) => `${name} terminó`,
+    error: (name) => `${name} tuvo un error`,
+  };
 
   const state = {
     repoName: "",
@@ -156,6 +163,7 @@
     scrollToBottomBtn: document.getElementById("scrollToBottomBtn"),
     composerWrap: document.getElementById("composerWrap"),
     chatPane: document.querySelector(".chat-pane"),
+    agentActivity: document.getElementById("agent-activity"),
     mentionPopover: document.getElementById("mentionPopover"),
     composerForm: document.getElementById("composerForm"),
     composerInput: document.getElementById("composerInput"),
@@ -1173,6 +1181,7 @@
     els.composerWrap.classList.toggle("hidden", isTemplate || isNames);
     els.memberConfigBar.classList.toggle("hidden", isTeam || isNames);
     renderRunStrip();
+    syncAgentActivityVisibility();
 
     if (isTemplate) {
       els.chatTitle.textContent = "Plantilla workers";
@@ -1253,6 +1262,96 @@
     streamEl.scrollTop = stick ? streamEl.scrollHeight : prevTop;
     updateScrollButton();
     updateComposerControls();
+  }
+
+  // ---------------------------------------------------------------- Live agent activity
+  const agentActivityTimers = {}; // agentId -> removal timeout id
+
+  function agentActivityRow(agentId) {
+    if (!els.agentActivity) return null;
+    return (
+      Array.from(els.agentActivity.querySelectorAll(".agent-activity-item")).find(
+        (row) => row.dataset.agent === agentId
+      ) || null
+    );
+  }
+
+  function syncAgentActivityVisibility() {
+    const container = els.agentActivity;
+    if (!container) return;
+    const paneHidden = state.activeChannel === "worker_template" || state.activeChannel === "team_names";
+    const hasRows = Boolean(container.querySelector(".agent-activity-item"));
+    container.classList.toggle("hidden", paneHidden || !hasRows);
+  }
+
+  function clearAgentActivity() {
+    Object.keys(agentActivityTimers).forEach((agentId) => {
+      window.clearTimeout(agentActivityTimers[agentId]);
+      delete agentActivityTimers[agentId];
+    });
+    if (els.agentActivity) els.agentActivity.innerHTML = "";
+    syncAgentActivityVisibility();
+  }
+
+  function agentActivityLabel(agentId, role) {
+    const ag = state.agents[agentId];
+    if (ag) {
+      const title = cleanAgentTitle(ag);
+      if (title) return title;
+    }
+    return displayNameFor(agentId, state.teamNames) || agentId || String(role || "Agente");
+  }
+
+  function applyAgentActivity(payload) {
+    const container = els.agentActivity;
+    if (!container) return;
+    const p = payload && typeof payload === "object" ? payload : {};
+    const agentId = String(p.agent || p.agent_id || "").trim();
+    const activityState = String(p.state || "").trim().toLowerCase();
+    if (
+      !agentId ||
+      !Object.prototype.hasOwnProperty.call(AGENT_ACTIVITY_TEXT, activityState)
+    ) {
+      return;
+    }
+
+    let row = agentActivityRow(agentId);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "agent-activity-item";
+      row.dataset.agent = agentId;
+      const dot = document.createElement("span");
+      dot.className = "agent-activity-dot";
+      row.appendChild(dot);
+      const label = document.createElement("span");
+      label.className = "agent-activity-label";
+      row.appendChild(label);
+      container.appendChild(row);
+    }
+
+    row.dataset.state = activityState;
+    row.classList.toggle("is-error", activityState === "error");
+    row.classList.toggle("is-done", activityState === "done");
+    const detail = String(p.detail || "").trim();
+    row.title = detail;
+    const label = row.querySelector(".agent-activity-label");
+    if (label) label.textContent = AGENT_ACTIVITY_TEXT[activityState](agentActivityLabel(agentId, p.role));
+
+    if (agentActivityTimers[agentId]) {
+      window.clearTimeout(agentActivityTimers[agentId]);
+      delete agentActivityTimers[agentId];
+    }
+
+    syncAgentActivityVisibility();
+
+    if (activityState === "done" || activityState === "error") {
+      agentActivityTimers[agentId] = window.setTimeout(() => {
+        delete agentActivityTimers[agentId];
+        const current = agentActivityRow(agentId);
+        if (current) current.remove();
+        syncAgentActivityVisibility();
+      }, AGENT_ACTIVITY_REMOVE_MS);
+    }
   }
 
   // ---------------------------------------------------------------- On-demand Diff modal & Worktree actions
@@ -2614,6 +2713,10 @@
     });
 
     handle("agent_activity", (p) => {
+      // Two payload shapes share this event name: the per-agent bubble
+      // (`agent`/`role`/`state`/`detail`/`ts`) and the activity-log entry
+      // (`agent_id`/`entry`) consumed by the worker progress block.
+      if (p && p.state) applyAgentActivity(p);
       const ag = state.agents[p.agent_id];
       if (!ag || !p.entry) return;
       ag.activity_log = ag.activity_log || [];
@@ -2722,7 +2825,10 @@
     handle("run_status", (p) => {
       const status = String(p.status || "").toLowerCase();
       if (status === "cancelling") state.cancelling = true;
-      else if (["done", "completed", "cancelled", "failed", "error", "idle"].includes(status)) state.cancelling = false;
+      else if (["done", "completed", "cancelled", "failed", "error", "idle"].includes(status)) {
+        state.cancelling = false;
+        clearAgentActivity();
+      }
       updateComposerControls();
       if (!p.action) {
         if (status === "completed") toast("Cambios listos en worktrees", "success");
@@ -2760,6 +2866,7 @@
       state.runStripExpanded = false;
       state.activeChannel = "team";
       state.unreadByChannel = { team: 0 };
+      clearAgentActivity();
       fetchState().catch(() => {}).then(() => connectSSE());
     });
   }
@@ -2772,6 +2879,7 @@
     state.runStripExpanded = false;
     state.activeChannel = "team";
     state.unreadByChannel = { team: 0 };
+    clearAgentActivity();
     if (nextState) {
       applyState(nextState);
     } else {
