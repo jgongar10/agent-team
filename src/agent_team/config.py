@@ -247,6 +247,24 @@ def find_config_path(repo_root: Path, explicit: str | Path | None = None) -> Pat
     )
 
 
+MAX_DISPLAY_NAME_LENGTH = 40
+
+
+def normalize_display_name(value: Any, default: str) -> str:
+    """Normalize a user-facing display name, falling back to `default` when empty.
+
+    Strips surrounding whitespace and leading '#'/'@' mention markers, collapses
+    any inner whitespace (including newlines) to single spaces, and truncates to
+    40 characters.
+    """
+    text = "" if value is None else str(value)
+    text = text.strip().lstrip("#@").strip()
+    text = " ".join(text.split())
+    if len(text) > MAX_DISPLAY_NAME_LENGTH:
+        text = text[:MAX_DISPLAY_NAME_LENGTH]
+    return text or default
+
+
 def load_config(config_path: Path) -> TeamConfig:
     """Parse and validate a team.toml file."""
     try:
@@ -260,6 +278,9 @@ def load_config(config_path: Path) -> TeamConfig:
     roles_sec = data.get("roles", {})
     tournament_sec = data.get("tournament", {})
     agents_sec = data.get("agents", {})
+    names_sec = data.get("names", {})
+    if names_sec and not isinstance(names_sec, dict):
+        raise ConfigError(f"[names] in {config_path} must be a TOML table.")
     raw_relay_sec = data.get("opencode_relay", {})
     if raw_relay_sec and not isinstance(raw_relay_sec, dict):
         raise ConfigError(f"[opencode_relay] in {config_path} must be a TOML table.")
@@ -326,6 +347,9 @@ def load_config(config_path: Path) -> TeamConfig:
 
     return TeamConfig(
         preset=preset,
+        team_name=normalize_display_name(names_sec.get("team"), TeamConfig.team_name),
+        lead_name=normalize_display_name(names_sec.get("lead"), TeamConfig.lead_name),
+        escalator_name=normalize_display_name(names_sec.get("escalator"), TeamConfig.escalator_name),
         base_ref=str(team_sec.get("base_ref", "HEAD")),
         max_parallel=max_parallel,
         max_attempts=max_attempts,
@@ -394,13 +418,37 @@ def render_config_toml(config: TeamConfig) -> str:
         f"enforce_scope = {_toml_bool(config.enforce_scope)}",
         f"cleanup_worktrees = {_toml_bool(config.cleanup_worktrees)}",
         f"fail_fast = {_toml_bool(config.fail_fast)}",
-        "",
-        "[verify]",
-        f"commands = {_toml_list(config.verify_cmds)}",
-        f"timeout_seconds = {config.verify_timeout_seconds}",
-        "",
-        "[roles]",
     ]
+
+    name_defaults = {
+        "team": TeamConfig.team_name,
+        "lead": TeamConfig.lead_name,
+        "escalator": TeamConfig.escalator_name,
+    }
+    name_values = {
+        "team": normalize_display_name(config.team_name, name_defaults["team"]),
+        "lead": normalize_display_name(config.lead_name, name_defaults["lead"]),
+        "escalator": normalize_display_name(config.escalator_name, name_defaults["escalator"]),
+    }
+    changed_names = {
+        key: value for key, value in name_values.items() if value != name_defaults[key]
+    }
+    if changed_names:
+        lines.extend(["", "[names]"])
+        for key in ("team", "lead", "escalator"):
+            if key in changed_names:
+                lines.append(f"{key} = {_toml_str(changed_names[key])}")
+
+    lines.extend(
+        [
+            "",
+            "[verify]",
+            f"commands = {_toml_list(config.verify_cmds)}",
+            f"timeout_seconds = {config.verify_timeout_seconds}",
+            "",
+            "[roles]",
+        ]
+    )
     ordered_roles = ("lead", "spec", "worker", "escalator", "reviewer", "judge")
     for role in ordered_roles:
         if role in config.roles:
