@@ -200,6 +200,13 @@ def _cmd_presets(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tui(args: argparse.Namespace) -> int:
+    from agent_team.terminal_ui import run_terminal
+
+    repo = str(git_ops.resolve_repo_root(Path(args.repo).expanduser().resolve())) if args.repo else None
+    return run_terminal(args.port, repo, check=args.check)
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     repo_root = git_ops.resolve_repo_root(Path(args.repo).expanduser().resolve())
     cfg_path: Path | None = None
@@ -357,6 +364,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--dry-run", action="store_true", help="Run UI with built-in mock agents (zero tokens)")
     p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open the browser")
     p_ui.set_defaults(func=_cmd_ui)
+
+    p_tui = sub.add_parser("tui", help="Conecta una interfaz de terminal al chat local de Agent Team")
+    p_tui.add_argument("--port", type=int, default=8765, help="Puerto de Agent Team en 127.0.0.1")
+    p_tui.add_argument("--repo", help="Fija el proyecto que debe tener abierto el servidor")
+    p_tui.add_argument("--check", action="store_true", help="Comprueba la conexión sin abrir la interfaz")
+    p_tui.set_defaults(func=_cmd_tui)
 
     return parser
 

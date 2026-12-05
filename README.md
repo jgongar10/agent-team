@@ -152,6 +152,7 @@ Tu repo (rama actual intacta)
 | `agent-team init [ruta]` | Inicializa `.agent-team/team.toml`, roles, `AGENTS.md` y GitHub Action (`-i` abre el menú) |
 | `agent-team doctor` | Verifica `git`, `gh`, configuración, binarios CLI y variables de entorno |
 | `agent-team ui` / `web` | Abre el chat Web local con `#equipo` (worktrees automáticos), chats 1-a-1, estados en vivo y diff/merge |
+| `agent-team tui` | Abre la versión de terminal conectada al mismo servidor, historial y cola. |
 | `agent-team run "<objetivo>"` | Lanza una ejecución (`--preset`, `--dry-run`, `--max-parallel`, `--no-review`, `--open-pr`, `--cleanup`) |
 | `agent-team resume <run-id>` | Reanuda una ejecución interrumpida o parcialmente completada |
 | `agent-team status [run-id]` | Muestra resumen, estado por tarea, intentos, escalados y rama |
@@ -177,3 +178,28 @@ Configura en los *Secrets* del repositorio destino las claves que uses (`OPENAI_
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+
+### Chat en terminal
+
+Con el servidor local de Agent Team iniciado, ejecuta:
+
+```bash
+agent-team tui
+```
+
+Si aún no hay servidor, inicia `agent-team ui --repo . --no-open` en otra terminal.
+Para usar otro puerto, indica el mismo `--port` en ambos comandos. Con
+`agent-team tui --check` puedes confirmar la conexión sin abrir la interfaz.
+
+- **Tab / Mayús+Tab:** cambia entre el equipo y los chats de agentes.
+- **Enter:** envía al canal actual. Si un chat directo está ocupado, el mensaje entra en cola.
+- **Ctrl+D / F2:** detiene el canal actual sin vaciar la cola.
+- **RePág / AvPág:** recorre el historial. **Esc / F10:** cierra solo la interfaz.
+- **`/run descripción`:** lanza explícitamente una tarea del equipo en worktrees,
+  sin fusionar ni publicar cambios automáticamente. El chat normal del equipo no lanza tareas.
+- Si se corta la conexión, el borrador se mantiene mientras la terminal siga abierta
+  y el cliente no reenvía mensajes por su cuenta. Si quedó un envío sin confirmar,
+  revisa el historial antes de pulsar **Ctrl+U** para desbloquearlo.
+
+El cliente usa el servidor local y su configuración existente. No instala ni sustituye Magna.
