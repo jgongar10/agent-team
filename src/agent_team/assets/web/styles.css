@@ -1610,6 +1610,28 @@ input[type="search"]::-webkit-search-cancel-button {
 .send-btn.is-stop:hover:not(:disabled) { background: #2b2b30; color: #e4e4e7; }
 .send-btn.is-stop:active:not(:disabled) { transform: scale(0.96); }
 .send-btn.is-stop.is-cancelling { opacity: 0.65; cursor: wait; }
+.execution-recovery {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 23px;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  padding-inline: 5px;
+}
+.execution-recovery-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.execution-recovery[data-status="connecting"],
+.execution-recovery[data-status="warning"],
+.execution-recovery[data-status="cancelling"] { color: var(--amber, #a87024); }
+.execution-recovery[data-status="failed"] { color: var(--red); }
+.execution-recovery .btn-compact { margin-inline-start: auto; flex: none; }
+
 
 /* Pending follow-up queue (docked above the composer card) */
 .queue-tray {

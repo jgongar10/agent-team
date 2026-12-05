@@ -19,6 +19,7 @@ from unittest import mock
 from agent_team.adapters.base import AgentResponse
 from agent_team.chat_hub import ChatHub
 from agent_team.config import build_mock_config
+from agent_team.models import RunState
 from agent_team.presets import Orchestrator
 from agent_team.web_server import create_web_server
 
@@ -467,6 +468,84 @@ class ChatQueueIntegrationTests(unittest.TestCase):
         finally:
             for event in released.values():
                 event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_chat_correlation_id_survives_queue_and_snapshot_reconciliation(self) -> None:
+        self.hub._team_dispatch_active = True
+        self.hub._active_direct_agents.add("lead")
+        server = create_web_server(self.hub, host="127.0.0.1", port=0,
+                                   recent_projects_file=Path(self._tmp.name) / "recent.json")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            for path, token in (("/api/chat/team", "client-team"), ("/api/chat/agent/lead", "client-direct")):
+                status, result = _request_json("POST", base, path, {
+                    "content": "Existing draft", "client_message_id": token,
+                })
+                self.assertEqual(status, 202)
+                self.assertEqual(result["message"]["meta"]["client_message_id"], token)
+                self.assertTrue(result["queued"])
+            status, _ = _request_json("POST", base, "/api/chat/team", {
+                "content": "Not accepted", "client_message_id": {"invalid": True},
+            })
+            self.assertEqual(status, 400)
+            snapshot = _get_json(base, "/api/state")
+            for msg, token in ((snapshot["team_messages"][-1], "client-team"),
+                               (snapshot["agents"]["lead"]["direct_messages"][-1], "client-direct")):
+                self.assertEqual(msg["meta"]["client_message_id"], token)
+            restarted = _make_hub(self.repo)
+            self.assertEqual(restarted.team_messages[-1]["meta"]["client_message_id"], "client-team")
+            self.assertEqual(restarted.agents["lead"].direct_messages[-1]["meta"]["client_message_id"], "client-direct")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_ui_retry_requires_persisted_failure_and_reports_actual_running_id(self) -> None:
+        run_id = "20261203-120000-abcdef"
+        saved = RunState(
+            run_id=run_id, preset="lead-workers", goal="Existing run", repo_root=str(self.repo),
+            base_ref="main", base_sha="", integration_branch="temp", integration_worktree="", status="cancelled",
+        )
+        self.hub.store.save_state(saved)
+        entered, release = threading.Event(), threading.Event()
+
+        def run_saved(_orch, received_id, **_kwargs):
+            self.assertEqual(received_id, run_id)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            saved.status = "completed"
+            self.hub.store.save_state(saved)
+            return saved
+
+        server = create_web_server(self.hub, host="127.0.0.1", port=0,
+                                   recent_projects_file=Path(self._tmp.name) / "recent.json")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        path = f"/api/runs/{run_id}/resume"
+        try:
+            with mock.patch.object(Orchestrator, "resume", autospec=True, side_effect=run_saved) as resume:
+                self.assertEqual(_request_json("POST", base, path, {"require_failed": True})[0], 400)
+                resume.assert_not_called()
+                saved.status = "failed"
+                self.hub.store.save_state(saved)
+                status, result = _request_json("POST", base, path, {"require_failed": True})
+                self.assertEqual(status, 202)
+                self.assertEqual(result["run_id"], run_id)
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(_get_json(base, "/api/state")["running_run_id"], run_id)
+                self.assertGreaterEqual(_request_json("POST", base, path, {"require_failed": True})[0], 400)
+                release.set()
+                self.assertTrue(_wait_for(lambda: not self.hub.has_active_work(), timeout=3))
+                self.assertEqual(_get_json(base, "/api/state")["running_run_id"], "")
+                self.assertEqual(_request_json("POST", base, path, {"require_failed": True})[0], 400)
+                self.assertEqual(resume.call_count, 1)
+        finally:
+            release.set()
             server.shutdown()
             server.server_close()
             thread.join()

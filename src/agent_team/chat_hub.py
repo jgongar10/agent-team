@@ -528,6 +528,7 @@ class ChatHub:
                 for channel, group in by_channel.items()
             },
             "execution_version": self._execution_version,
+            "running_run_id": self._running_cancel_id or "",
         }
 
     def _emit_execution_state_locked(self) -> None:
@@ -1765,9 +1766,11 @@ class ChatHub:
         *,
         attachments: list[dict[str, Any]] | None = None,
         async_exec: bool = True,
+        client_message_id: str = "",
     ) -> dict[str, Any]:
         """Post a user message to an agent's 1-on-1 chat and trigger its reply."""
         self._require_team_config()
+        message_meta = {"client_message_id": client_message_id} if client_message_id else {}
         content, resolved_attachments = self._prepare_user_message(content, attachments)
         if agent_id not in self.agents:
             raise KeyError(f"Agente desconocido: {agent_id}")
@@ -1779,6 +1782,7 @@ class ChatHub:
                 channel=channel,
                 content=content,
                 attachments=resolved_attachments,
+                meta=message_meta or None,
             )
             self._perform_direct_turn(agent_id, content, resolved_attachments)
             return user_msg
@@ -1799,7 +1803,7 @@ class ChatHub:
                     channel=channel,
                     content=content,
                     attachments=resolved_attachments,
-                    meta={"queued": True, "queue_id": queued.id, "queue_status": "queued"},
+                    meta={**message_meta, "queued": True, "queue_id": queued.id, "queue_status": "queued"},
                 )
                 queued.message_id = user_msg["id"]
             else:
@@ -1809,6 +1813,7 @@ class ChatHub:
                         channel=channel,
                         content=content,
                         attachments=resolved_attachments,
+                        meta=message_meta or None,
                     )
                 except Exception:
                     self._active_direct_agents.discard(agent_id)
@@ -2429,9 +2434,11 @@ class ChatHub:
         allow_delegation: bool = True,
         auto_execute: bool = True,
         async_exec: bool = True,
+        client_message_id: str = "",
     ) -> dict[str, Any]:
         """Post a message to `#equipo`; queue it when another task is still active."""
         self._require_team_config()
+        message_meta = {"client_message_id": client_message_id} if client_message_id else {}
         content, resolved_attachments = self._prepare_user_message(content, attachments)
 
         _lead_id, _mode, targets = self._prepare_team_routing(content)
@@ -2442,6 +2449,7 @@ class ChatHub:
                 content=content,
                 attachments=resolved_attachments,
                 mentions=targets,
+                meta=message_meta or None,
             )
             self._perform_team_dispatch(
                 content,
@@ -2468,7 +2476,7 @@ class ChatHub:
                     content=content,
                     attachments=resolved_attachments,
                     mentions=targets,
-                    meta={"queued": True, "queue_id": queued.id, "queue_status": "queued"},
+                    meta={**message_meta, "queued": True, "queue_id": queued.id, "queue_status": "queued"},
                 )
                 queued.message_id = user_msg["id"]
             else:
@@ -2479,6 +2487,7 @@ class ChatHub:
                         content=content,
                         attachments=resolved_attachments,
                         mentions=targets,
+                        meta=message_meta or None,
                     )
                 except Exception:
                     self._team_dispatch_active = False
@@ -3400,14 +3409,17 @@ class ChatHub:
         run_id: str,
         *,
         async_exec: bool = True,
+        require_failed: bool = False,
         auto_merge: bool | None = None,
         auto_push: bool | None = None,
     ) -> dict[str, Any]:
         """Resume a previously failed, interrupted, or cancelled run from its last checkpoint."""
         self._require_team_config()
         target_id = self._validate_run_id(run_id)
-        existing = self.store.load_state(target_id)
         with self._lock:
+            existing = self.store.load_state(target_id)
+            if require_failed and existing.status != "failed":
+                raise ValueError("Solo se puede reintentar una ejecución que haya fallado.")
             if self._run_in_progress:
                 raise RuntimeError("Ya hay trabajo en curso en worktrees. Espera a que termine.")
             self._run_in_progress = True

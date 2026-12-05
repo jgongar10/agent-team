@@ -1019,6 +1019,23 @@
     );
   }
 
+  function executionRecoveryView(input) {
+    const { connection, cancelling, busy, runStatus, uncertainSend, pendingResume } = input;
+    if (connection === "starting") return { kind: "connecting", label: "Conectando…" };
+    if (connection === "reconnecting") return { kind: "connecting", label: "Reconectando… El borrador se conserva." };
+    if (connection === "syncing") return { kind: "connecting", label: "Sincronizando el estado del servidor…" };
+    if (cancelling) return { kind: "cancelling", label: "Deteniendo la ejecución…" };
+    if (uncertainSend) return { kind: "warning", label: "No se confirmó el envío. Revisa la conversación antes de volver a enviarlo." };
+    if (pendingResume) return { kind: "running", label: "Solicitando el reintento…" };
+    if (busy) return { kind: "running", label: "Ejecución en curso" };
+    if (runStatus === "failed") return { kind: "failed", label: "La ejecución falló" };
+    if (runStatus === "cancelled") return { kind: "idle", label: "Ejecución cancelada" };
+    if (["running", "planning", "final_review", "cancelling", "interrupted"].includes(runStatus)) {
+      return { kind: "warning", label: "La ejecución guardada ya no está activa" };
+    }
+    return { kind: "idle", label: "Listo" };
+  }
+
   function effortFromSpec(modelId, effortVal) {
     const eff = String(effortVal || "").trim().toLowerCase();
     if (eff) return eff;
@@ -1175,6 +1192,7 @@
     renderUsageRingsHtml,
     renderUsagePopoverHtml,
     effortFromSpec,
+    executionRecoveryView,
     formatFileSize,
     formatBytes: formatFileSize,
     isSafeAttachmentUrl,

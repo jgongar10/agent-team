@@ -1170,7 +1170,7 @@ class WebUIAttachmentContractTests(unittest.TestCase):
             "voiceStatus",
             "getVoiceLang",
             "navigator.language",
-            "attachments: readyAttachments.map((a) => a.meta.id)",
+            "attachments: attachmentIds",
             "renderAttachmentsHtml",
             "isSafeAttachmentUrl",
         ]

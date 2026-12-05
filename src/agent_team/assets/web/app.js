@@ -36,6 +36,7 @@
     ARROW_LEFT_SVG,
     iconForProvider,
     effortFromSpec,
+    executionRecoveryView,
     displayNameFor: helperDisplayNameFor,
     DEFAULT_TEAM_NAMES: helperDefaultTeamNames,
   } = window.AgentTeamUI;
@@ -79,6 +80,8 @@
     cancellable: false,
     runs: [],
     activeRunId: "",
+    runningRunId: "",
+    pendingResume: false,
     activeRun: null,
     runProgress: null,
     runStripExpanded: false,
@@ -102,6 +105,13 @@
     forceScroll: false,
     suppressScrollButtonUntil: 0,
     eventSource: null,
+    connection: "starting",
+    connectionEpoch: 0,
+    stateReadSeq: 0,
+    stateAppliedSeq: 0,
+    liveRevision: 0,
+    connectionTimer: null,
+    uncertainSend: null,
     autoReloadTimer: null,
     autoReloadNoticeEl: null,
     pendingAttachments: [], // { localId, status, fileName, size, kind, previewUrl, meta, error }
@@ -151,6 +161,9 @@
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
     resumeRunBtn: document.getElementById("resumeRunBtn"),
+    executionRecovery: document.getElementById("executionRecovery"),
+    executionRecoveryText: document.getElementById("executionRecoveryText"),
+    acknowledgeSendBtn: document.getElementById("acknowledgeSendBtn"),
     agentDiffBtn: document.getElementById("agentDiffBtn"),
     memberConfigBar: document.getElementById("memberConfigBar"),
     memberModelPickerBtn: document.getElementById("memberModelPickerBtn"),
@@ -737,7 +750,7 @@
 
     const mount = (list, container, emptyText) => {
       if (!list.length) {
-        container.innerHTML = `<div class="empty-inline">${esc(query ? "Sin resultados." : emptyText)}</div>`;
+        container.innerHTML = `<div class="empty-inline">${esc(emptyText)}</div>`;
         return;
       }
       container.innerHTML = list.map(renderAgentRow).join("");
@@ -1618,17 +1631,41 @@
     hydrateActiveConfigSurface(false);
   }
 
-  function updateRunActionControls() {
-    const activeRunSummary = state.runs.find((r) => r.run_id === state.activeRunId) || null;
+  function selectedPersistedRunStatus() {
+    const id = state.activeRunId;
+    if (!id) return "";
+    const summary = state.runs.find((r) => r.run_id === id);
+    const persisted = state.activeRun?.run_id === id ? state.activeRun : null;
+    // The run list is read directly from disk. An in-memory selected run may lag it.
+    return String(summary?.status || persisted?.status || "").toLowerCase();
+  }
 
-    const activeStatus = String((state.activeRun && state.activeRun.status) || (activeRunSummary && activeRunSummary.status) || "").toLowerCase();
-    const canResume = Boolean(
-      !state.configRequired && state.activeRunId && !state.runInProgress && ["failed", "cancelled", "interrupted"].includes(activeStatus)
-    );
-    if (els.resumeRunBtn) {
-      els.resumeRunBtn.classList.toggle("hidden", !canResume);
-      els.resumeRunBtn.disabled = false;
-    }
+  function retryableRunId() {
+    return state.connection === "ready" && state.activeChannel === "team" &&
+      !state.configRequired && !state.runInProgress && !composerExecution("team").cancellable &&
+      !state.pendingResume && !state.sending && !state.uncertainSend &&
+      selectedPersistedRunStatus() === "failed" ? state.activeRunId : "";
+  }
+
+  function updateRunActionControls() {
+    if (!els.executionRecovery) return;
+    const channel = state.activeChannel;
+    const execution = composerExecution(channel);
+    const uncertainSend = !state.sending && Boolean(state.uncertainSend);
+    const view = executionRecoveryView({
+      connection: state.connection,
+      cancelling: execution.cancelling || state.pendingCancels.has(channel),
+      busy: execution.cancellable || (channel === "team" && state.runInProgress),
+      runStatus: channel === "team" ? selectedPersistedRunStatus() : "",
+      uncertainSend,
+      pendingResume: channel === "team" && state.pendingResume,
+    });
+    els.executionRecovery.dataset.status = view.kind;
+    if (els.executionRecoveryText.textContent !== view.label) els.executionRecoveryText.textContent = view.label;
+    const canRetry = Boolean(retryableRunId()) && view.kind === "failed";
+    els.resumeRunBtn.classList.toggle("hidden", !canRetry);
+    els.resumeRunBtn.disabled = !canRetry;
+    els.acknowledgeSendBtn.classList.toggle("hidden", state.connection !== "ready" || !uncertainSend);
   }
 
   // ---------------------------------------------------------------- Live usage rings
@@ -1865,12 +1902,18 @@
     state.executionVersion = version;
     state.cancellable = Boolean(data.cancellable);
     state.executionChannels = data.execution_channels || {};
+    state.runningRunId = data.running_run_id || "";
   }
 
   function applyState(data) {
     const nowMs = Date.now();
     state.repoName = data.repo_name || "";
     const nextRoot = data.repo_root || "";
+    const projectChanged = Boolean(nextRoot && nextRoot !== state.repoRoot);
+    if (projectChanged) {
+      persistComposerDraft();
+      restoreComposerDraft(nextRoot);
+    }
     if (state.repoRoot && nextRoot !== state.repoRoot) {
       state.executionVersion = -1;
       state.queueMessageStatuses.clear();
@@ -1897,6 +1940,8 @@
     state.teamMessages = data.team_messages || [];
     state.pendingQueue = Array.isArray(data.pending_queue) ? data.pending_queue : [];
     if (!state.unreadByChannel.team) state.unreadByChannel.team = 0;
+    reconcileComposerSnapshot();
+    if (projectChanged) renderComposerAttachments();
 
     if (els.repoName) {
       els.repoName.textContent = state.repoName || "…";
@@ -1918,9 +1963,97 @@
     if (data.usage && typeof data.usage === "object") applyUsageSnapshot(data.usage);
   }
 
-  async function fetchState() {
-    const res = await fetch("/api/state");
-    applyState(await res.json());
+  async function fetchState(options = {}) {
+    const seq = ++state.stateReadSeq;
+    const revision = state.liveRevision;
+    const epoch = options.epoch ?? state.connectionEpoch;
+    const res = await fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(8000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data || typeof data.repo_root !== "string" || !data.repo_root || typeof data.run_in_progress !== "boolean") {
+      throw new Error("Respuesta de estado inválida");
+    }
+    if (epoch !== state.connectionEpoch) return false;
+    if (seq < state.stateAppliedSeq || revision !== state.liveRevision) return false;
+    state.stateAppliedSeq = seq;
+    if (options.epoch !== undefined) state.executionVersion = -1;
+    applyState(data);
+    return true;
+  }
+
+  function composerDraftKey(root) {
+    return `agent-team:composer:v1:${root}`;
+  }
+
+  function persistComposerDraft() {
+    if (!state.repoRoot || !els.composerInput) return;
+    const text = els.composerInput.value;
+    const attachments = state.pendingAttachments.map(({ localId, status, fileName, size, kind, meta }) => ({
+      localId, status, fileName, size, kind, meta: status === "ready" ? meta : null,
+    }));
+    try {
+      const key = composerDraftKey(state.repoRoot);
+      if (text || attachments.length || state.uncertainSend) {
+        window.sessionStorage.setItem(key, JSON.stringify({ text, attachments, send: state.uncertainSend }));
+      } else {
+        window.sessionStorage.removeItem(key);
+      }
+    } catch (_err) {
+      // Storage may be disabled; the in-page draft survives an SSE reconnect regardless.
+    }
+  }
+
+  function restoreComposerDraft(root) {
+    let saved = null;
+    try {
+      saved = JSON.parse(window.sessionStorage.getItem(composerDraftKey(root)) || "null");
+    } catch (_err) {}
+    if (state.repoRoot || saved) {
+      state.pendingAttachments.forEach(revokeAttachmentPreview);
+      const items = Array.isArray(saved?.attachments) ? saved.attachments : [];
+      state.pendingAttachments = items.filter((item) => item && typeof item.localId === "string").map((item) => {
+        const ready = item.status === "ready" && Boolean(item.meta?.id);
+        return {
+          ...item,
+          status: ready ? "ready" : "error",
+          error: ready ? "" : "Vuelve a adjuntarlo para enviarlo.",
+          previewUrl: ready && item.kind === "image" && isSafeAttachmentUrl(item.meta.url) ? item.meta.url : "",
+        };
+      });
+      const send = saved?.send;
+      state.uncertainSend = send && typeof send.id === "string" && typeof send.text === "string" &&
+        typeof send.channel === "string" && Array.isArray(send.attachmentIds) ? send : null;
+      if (state.repoRoot || !els.composerInput.value) els.composerInput.value = String(saved?.text || "");
+      autoGrowComposer();
+    }
+  }
+
+  function reconcileComposerMessage(message) {
+    const attempted = state.uncertainSend;
+    const meta = message?.meta;
+    if (!attempted || message?.sender_role !== "user" || message.channel !== attempted.channel ||
+        meta?.client_message_id !== attempted.id) return;
+    state.uncertainSend = null;
+    if (els.composerInput.value === attempted.text) {
+      els.composerInput.value = "";
+      autoGrowComposer();
+    }
+    const ids = new Set(attempted.attachmentIds);
+    state.pendingAttachments = state.pendingAttachments.filter((item) => {
+      if (!ids.has(item.meta?.id)) return true;
+      revokeAttachmentPreview(item);
+      return false;
+    });
+    renderComposerAttachments();
+  }
+
+  function reconcileComposerSnapshot() {
+    const attempted = state.uncertainSend;
+    if (!attempted) return;
+    const messages = attempted.channel === "team" ? state.teamMessages
+      : state.agents[attempted.channel.slice(6)]?.direct_messages || [];
+    const acknowledged = messages.find((message) => message.meta?.client_message_id === attempted.id);
+    if (acknowledged) reconcileComposerMessage(acknowledged);
   }
 
   // ---------------------------------------------------------------- Mention autocomplete
@@ -1994,6 +2127,7 @@
     try { input.setSelectionRange(caret, caret); } catch (_e) {}
     hideMentionPopover();
     autoGrowComposer();
+    persistComposerDraft();
     input.focus();
   }
 
@@ -2147,25 +2281,28 @@
   async function cancelActiveExecution() {
     const channel = state.activeChannel;
     const { cancellable, cancelling } = composerExecution(channel);
-    if (!cancellable || cancelling || state.pendingCancels.has(channel)) return;
+    if (state.connection !== "ready" || !cancellable || cancelling || state.pendingCancels.has(channel)) return;
+    const runId = channel === "team" ? state.runningRunId : "";
+    const path = runId ? `/api/runs/${encodeURIComponent(runId)}/cancel` : "/api/cancel";
     state.pendingCancels.add(channel);
     updateComposerControls();
     try {
-      const res = await fetch("/api/cancel", {
+      const res = await fetch(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ channel, clear_queue: false }),
         signal: AbortSignal.timeout(8000),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      if (!data.cancelled) toast("No había agentes activos", "warning");
-    } catch (err) {
-      toast(`No se pudo detener: ${err && err.message ? err.message : err}`, "error");
+      if (!data.cancelled) toast("Ya no había una ejecución activa en ese destino.", "info");
+    } catch (_err) {
+      toast("No se pudo confirmar la cancelación. Consultando el estado del servidor…", "warning");
     } finally {
+      // Keep the local pending marker until a fresh GET (or disconnect) takes over.
+      await refreshConnectionState({ quiet: true });
       state.pendingCancels.delete(channel);
       updateComposerControls();
-      fetchState().catch(() => {});
     }
   }
 
@@ -2175,7 +2312,8 @@
     const blocked = Boolean(state.configRequired);
     els.teamConfigNotice?.classList.toggle("hidden", !blocked);
     if (els.composerForm) els.composerForm.inert = blocked;
-    const busy = Boolean(state.sending) || uploading || blocked;
+    const disconnected = Boolean(state.connection && state.connection !== "ready");
+    const busy = Boolean(state.sending || state.uncertainSend) || uploading || blocked || disconnected;
     const execution = composerExecution();
     const executionActive = Boolean(execution.cancellable);
     const hasDraft =
@@ -2184,12 +2322,12 @@
 
     if (executionActive) {
       const cancelling = execution.cancelling || state.pendingCancels.has(state.activeChannel);
-      const stopLabel = cancelling ? "Deteniendo…" : "Detener ejecución";
+      const stopLabel = disconnected ? "Esperando conexión" : cancelling ? "Deteniendo…" : "Detener ejecución";
       els.sendBtn.classList.add("is-stop");
       els.sendBtn.classList.toggle("is-cancelling", cancelling);
       els.sendBtn.type = "button";
       els.sendBtn.dataset.mode = "stop";
-      els.sendBtn.disabled = cancelling;
+      els.sendBtn.disabled = cancelling || disconnected;
       els.sendBtn.title = stopLabel;
       els.sendBtn.setAttribute("aria-label", stopLabel);
     } else {
@@ -2197,11 +2335,13 @@
       els.sendBtn.type = "submit";
       els.sendBtn.dataset.mode = "send";
       els.sendBtn.disabled = busy;
-      const sendLabel = state.sending
-        ? "Enviando…"
-        : uploading
-          ? "Esperando a que suban los adjuntos"
-          : "Enviar";
+      const sendLabel = disconnected
+        ? "Esperando conexión"
+        : state.uncertainSend && !state.sending
+          ? "Revisa primero el envío anterior"
+          : state.sending
+            ? "Enviando…"
+            : uploading ? "Esperando a que suban los adjuntos" : "Enviar";
       els.sendBtn.title = sendLabel;
       els.sendBtn.setAttribute("aria-label", sendLabel);
     }
@@ -2217,6 +2357,7 @@
     }
 
     updateComposerPlaceholder();
+    updateRunActionControls();
   }
 
   function renderComposerAttachments() {
@@ -2255,6 +2396,7 @@
           </div>`;
       })
       .join("");
+    persistComposerDraft();
     updateComposerControls();
   }
 
@@ -2263,12 +2405,6 @@
     if (index < 0) return;
     revokeAttachmentPreview(state.pendingAttachments[index]);
     state.pendingAttachments.splice(index, 1);
-    renderComposerAttachments();
-  }
-
-  function clearPendingAttachments() {
-    state.pendingAttachments.forEach(revokeAttachmentPreview);
-    state.pendingAttachments = [];
     renderComposerAttachments();
   }
 
@@ -2299,6 +2435,10 @@
   async function uploadFiles(fileList) {
     const files = Array.from(fileList || []).filter(Boolean);
     if (!files.length) return [];
+    if (state.connection !== "ready") {
+      toast("Espera a que vuelva la conexión para añadir archivos.", "warning");
+      return [];
+    }
 
     const available = MAX_ATTACHMENTS - state.pendingAttachments.length;
     if (available <= 0) {
@@ -2724,7 +2864,8 @@
 
   // ---------------------------------------------------------------- Auto-apply & live reload
   function composerHasUnsentDraft() {
-    return Boolean(els.composerInput && String(els.composerInput.value || "").trim());
+    return Boolean(els.composerInput && String(els.composerInput.value || "").trim()) ||
+      state.pendingAttachments.length > 0 || state.sending || Boolean(state.uncertainSend);
   }
 
   function shortCommitSha(value) {
@@ -2769,7 +2910,7 @@
     const suffix = sha ? ` (${sha})` : "";
     const detail =
       reason === "draft"
-        ? "Tienes texto sin enviar; recarga cuando quieras para ver la interfaz actualizada."
+        ? "Tienes un borrador o un envío pendiente. Recarga cuando termines."
         : "Recarga cuando quieras para ver la interfaz actualizada.";
     cancelAutoReload();
     clearAutoReloadNotice();
@@ -2856,24 +2997,75 @@
   }
 
   // ---------------------------------------------------------------- SSE
+  function setConnection(status) {
+    if (state.connection === status) return;
+    state.connection = status;
+    updateComposerControls();
+  }
+
+  function cancelConnectionTimer() {
+    window.clearTimeout(state.connectionTimer);
+    state.connectionTimer = null;
+  }
+
+  async function refreshConnectionState({ quiet = false } = {}) {
+    const es = state.eventSource;
+    if (!es || es.readyState !== 1) {
+      setConnection("reconnecting");
+      return false;
+    }
+    cancelConnectionTimer();
+    const epoch = ++state.connectionEpoch;
+    if (!quiet || state.connection !== "ready") setConnection("syncing");
+    try {
+      const updated = await fetchState({ epoch });
+      if (epoch !== state.connectionEpoch || es !== state.eventSource) return false;
+      if (!updated) {
+        setConnection("syncing");
+        state.connectionTimer = window.setTimeout(refreshConnectionState, 150);
+        return false;
+      }
+      setConnection("ready");
+      return true;
+    } catch (_err) {
+      if (epoch === state.connectionEpoch && es === state.eventSource) {
+        setConnection("reconnecting");
+        state.connectionTimer = window.setTimeout(refreshConnectionState, 1200);
+      }
+      return false;
+    }
+  }
+
   function connectSSE() {
+    cancelConnectionTimer();
+    state.connectionEpoch += 1;
     if (state.eventSource) {
       state.eventSource.close();
-      state.eventSource = null;
+      setConnection("reconnecting");
     }
     const es = new EventSource("/api/events");
     state.eventSource = es;
     es.onopen = () => {
-      // Reconcile messages, execution status and usage after a stream reconnect.
-      fetchState().catch(() => {});
+      if (es !== state.eventSource) return;
+      if (state.connection === "reconnecting") {
+        // The authoritative snapshot replaces completed turns; don't concatenate old partial text.
+        state.liveStreams = {};
+      }
+      refreshConnectionState();
       fetchUsage(false);
     };
     es.onerror = () => {
-      // EventSource reconnects on its own; nothing to update visually here.
+      if (es !== state.eventSource) return;
+      cancelConnectionTimer();
+      state.connectionEpoch += 1;
+      setConnection("reconnecting");
+      // EventSource normally reconnects itself. CLOSED is terminal, e.g. after a failed HTTP handshake.
+      if (es.readyState === 2) state.connectionTimer = window.setTimeout(connectSSE, 1500);
     };
 
     const handle = (type, fn) => {
       es.addEventListener(type, (ev) => {
+        if (es !== state.eventSource) return;
         try { fn(JSON.parse(ev.data).payload || {}); } catch (_e) {}
       });
     };
@@ -3007,10 +3199,12 @@
     });
 
     handle("execution_state", (payload) => {
-      const wasCancelling = composerExecution().cancelling || state.pendingCancels.has(state.activeChannel);
+      state.liveRevision += 1;
       applyExecutionState(payload);
-      if (wasCancelling && !composerExecution().cancellable) toast("Ejecución detenida", "info");
-      updateComposerControls();
+      if (state.connection === "ready") updateComposerControls();
+      // The final run_status event can precede release of the cancellation lane.
+      // Refresh after release so a completed or failed run does not stay "in progress".
+      if (!payload.execution_channels?.team?.cancellable && state.runInProgress) fetchState().catch(() => {});
     });
 
     handle("queue_update", (payload) => {
@@ -3040,6 +3234,8 @@
     });
 
     handle("chat_message", (msg) => {
+      state.liveRevision += 1;
+      reconcileComposerMessage(msg);
       const channel = msg.channel || "team";
       delete state.liveStreams[`${channel}::${msg.sender_id}`];
       let isNew = false;
@@ -3071,12 +3267,13 @@
     });
 
     handle("run_status", (p) => {
+      state.liveRevision += 1;
       const status = String(p.status || "").toLowerCase();
       if (["done", "completed", "cancelled", "failed", "error", "idle"].includes(status)) {
         clearAgentActivity();
       }
       updateComposerControls();
-      if (!p.action) {
+      if (state.connection === "ready" && !p.action) {
         if (status === "completed") toast("Cambios listos en worktrees", "success");
         else if (status === "cancelled") toast("Ejecución cancelada", "warning");
         else if (status === "failed" || status === "error") toast("Algunas tareas en worktrees fallaron", "error");
@@ -3343,6 +3540,7 @@
 
   on(els.composerInput, "input", () => {
     autoGrowComposer();
+    persistComposerDraft();
     updateMentionPopover();
     updateComposerControls();
   });
@@ -3388,34 +3586,36 @@
     }
   });
 
-  on(els.composerForm, "submit", async (ev) => {
+  async function submitComposer(ev) {
     ev.preventDefault();
-    if (state.sending || state.configRequired) return;
+    if (state.connection !== "ready" || state.sending || state.uncertainSend || state.configRequired) return;
 
-    const content = els.composerInput.value.trim();
+    const text = els.composerInput.value;
+    const content = text.trim();
     const pending = state.pendingAttachments;
     if (pending.some((item) => item.status === "uploading")) {
       toast("Espera a que terminen de subirse los adjuntos antes de enviar.", "warning");
       return;
     }
-
-    const readyAttachments = pending.filter((item) => item.status === "ready" && item.meta && item.meta.id);
-    if (!content && !readyAttachments.length) {
-      if (pending.some((item) => item.status === "error")) {
-        toast("Quita los adjuntos con error o vuelve a intentarlo.", "warning");
-      }
+    if (pending.some((item) => item.status === "error")) {
+      toast("Quita los adjuntos con error o vuelve a adjuntarlos.", "warning");
       return;
     }
-
+    const attachmentIds = pending.filter((item) => item.status === "ready" && item.meta?.id).map((a) => a.meta.id);
+    if (!content && !attachmentIds.length) return;
     const channel = state.activeChannel;
     if (channel === "worker_template") return;
 
     stopDictation();
-    els.composerInput.value = "";
     hideMentionPopover();
-    autoGrowComposer();
     state.forceScroll = true;
     state.sending = true;
+    const attempt = {
+      id: globalThis.crypto?.randomUUID?.() || `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      channel, text, attachmentIds,
+    };
+    state.uncertainSend = attempt;
+    persistComposerDraft();
     updateComposerControls();
     let refreshAfterSend = false;
 
@@ -3423,26 +3623,30 @@
       const url = channel === "team"
         ? "/api/chat/team"
         : `/api/chat/agent/${encodeURIComponent(channel.slice("agent:".length))}`;
-      const body = channel === "team"
-        ? {
-            content,
-            attachments: readyAttachments.map((a) => a.meta.id),
-            allow_delegation: true,
-            auto_execute: true,
-          }
-        : { content, attachments: readyAttachments.map((a) => a.meta.id) };
+      const body = {
+        content,
+        attachments: attachmentIds,
+        client_message_id: attempt.id,
+        ...(channel === "team" ? { allow_delegation: true, auto_execute: true } : {}),
+      };
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        els.composerInput.value = content;
-        autoGrowComposer();
-        toast(`Error al enviar: ${data.error || `HTTP ${res.status}`}`, "error");
-        return;
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && state.uncertainSend === attempt) {
+          state.uncertainSend = null;
+          toast(`El servidor rechazó el envío: ${data.error || `HTTP ${res.status}`}`, "error");
+          return;
+        }
+        throw new Error(data.error || `HTTP ${res.status}`);
       }
+      // A stream event may already have confirmed this POST before its response arrives.
+      reconcileComposerMessage(data.message);
+      if (state.uncertainSend === attempt) throw new Error("Falta confirmación del mensaje");
       if (Array.isArray(data.queue)) {
         state.pendingQueue = data.queue;
         renderQueueTray();
@@ -3452,17 +3656,27 @@
       } else {
         refreshAfterSend = true;
       }
-      updateComposerControls();
-      clearPendingAttachments();
-    } catch (err) {
-      els.composerInput.value = content;
-      autoGrowComposer();
-      toast(`No se pudo enviar: ${err && err.message ? err.message : err}`, "error");
+    } catch (_err) {
+      // The server might have accepted the send before the connection dropped. Don't replay it.
+      if (state.uncertainSend === attempt) {
+        toast("El borrador se conserva. Buscando confirmación del envío…", "warning");
+        refreshConnectionState();
+      }
     } finally {
       state.sending = false;
+      persistComposerDraft();
       updateComposerControls();
       if (refreshAfterSend) fetchState().catch(() => {});
     }
+  }
+
+  on(els.composerForm, "submit", submitComposer);
+  on(els.acknowledgeSendBtn, "click", () => {
+    if (state.connection !== "ready" || state.sending || !state.uncertainSend) return;
+    state.uncertainSend = null;
+    persistComposerDraft();
+    updateComposerControls();
+    els.composerInput.focus();
   });
 
   on(els.closeGithubRepoModalBtn, "click", closeGithubRepoModal);
@@ -4886,37 +5100,49 @@
   });
 
   on(els.resumeRunBtn, "click", async () => {
-    if (!state.activeRunId) return;
-    els.resumeRunBtn.disabled = true;
+    const runId = retryableRunId();
+    if (!runId) return;
+    state.pendingResume = true;
+    updateRunActionControls();
     try {
-      const res = await fetch(`/api/runs/${encodeURIComponent(state.activeRunId)}/resume`, {
+      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/resume`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ require_failed: true }),
+        signal: AbortSignal.timeout(8000),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      toast(`Reanudando run ${state.activeRunId}…`, "success");
-      await fetchState();
-    } catch (err) {
-      toast(`No se pudo reanudar: ${err.message || err}`, "error");
-      els.resumeRunBtn.disabled = false;
+      if (data.run_id !== runId || !data.resumed) throw new Error("Falta confirmación del servidor");
+      toast("Reintento solicitado para la ejecución guardada.", "info");
+    } catch (_err) {
+      toast("No se pudo confirmar el reintento. Consultando el estado del servidor…", "warning");
+    } finally {
+      await refreshConnectionState({ quiet: true });
+      state.pendingResume = false;
+      updateRunActionControls();
     }
   });
 
   on(document, "visibilitychange", () => {
     if (document.visibilityState === "visible") fetchUsage(false);
   });
+  on(window, "pagehide", persistComposerDraft);
+  on(window, "offline", () => {
+    cancelConnectionTimer();
+    state.connectionEpoch += 1;
+    setConnection("reconnecting");
+  });
+  on(window, "online", () => {
+    if (state.eventSource?.readyState === 1) refreshConnectionState();
+    else if (!state.eventSource || state.eventSource.readyState === 2) connectSSE();
+  });
 
   initMultimodalComposer();
 
   loadTeamNames();
 
-  fetchState()
-    .catch((err) => { console.error(err); toast("No se pudo cargar el estado inicial", "error"); })
-    .finally(() => {
-      connectSSE();
-      ensureAccounts(false).catch(() => {});
-      fetchUsage(false);
-    });
+  connectSSE();
+  ensureAccounts(false).catch(() => {});
+  fetchUsage(false);
 })();

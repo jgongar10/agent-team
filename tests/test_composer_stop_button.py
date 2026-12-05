@@ -73,7 +73,7 @@ class ComposerStopButtonContractTests(unittest.TestCase):
         required_tokens = [
             "executionChannels: {},",
             "async function cancelActiveExecution()",
-            'fetch("/api/cancel"',
+            'const path = runId ? `/api/runs/${encodeURIComponent(runId)}/cancel` : "/api/cancel";',
             'body: JSON.stringify({ channel, clear_queue: false }),',
             "state.pendingCancels.add(channel);",
             "state.pendingCancels.delete(channel);",
@@ -82,7 +82,7 @@ class ComposerStopButtonContractTests(unittest.TestCase):
             '"Detener ejecución"',
             'els.sendBtn.dataset.mode = "stop";',
             'els.sendBtn.type = "button";',
-            "els.sendBtn.disabled = cancelling;",
+            "els.sendBtn.disabled = cancelling || disconnected;",
             'els.sendBtn.dataset.mode = "send";',
             'els.sendBtn.type = "submit";',
             "els.sendBtn.disabled = busy;",
@@ -134,13 +134,13 @@ const els = { sendBtn };
 const isExecutionActive = () => true;
 const updateComposerPlaceholder = () => {};
 const makeControls = new Function(
-  "state", "els", "isExecutionActive", "updateComposerPlaceholder",
+  "state", "els", "isExecutionActive", "updateComposerPlaceholder", "updateRunActionControls",
   fn("applyExecutionState", "applyState") +
   code.slice(code.indexOf("  function composerExecution("), code.indexOf("  async function cancelActiveExecution(")) +
   fn("updateComposerControls", "renderComposerAttachments") +
   "return {applyExecutionState, updateComposerControls};"
 );
-const controls = makeControls(state, els, isExecutionActive, updateComposerPlaceholder);
+const controls = makeControls(state, els, isExecutionActive, updateComposerPlaceholder, () => {});
 const update = (cancellable, cancelling, execution_version) => {
   const execution_channels = {"agent:reviewer": {cancellable: true, cancelling: false}};
   if (cancellable) execution_channels.team = {cancellable, cancelling};

@@ -88,7 +88,6 @@
           </div>
 
           <div class="chat-header-tools">
-            <button id="resumeRunBtn" class="btn-ghost btn-compact hidden" type="button" title="Reanudar run fallido o cancelado">Reanudar</button>
             <button id="agentDiffBtn" class="btn-ghost btn-compact hidden" type="button">Diff</button>
           </div>
         </header>
@@ -163,6 +162,12 @@
             <div id="teamConfigNotice" class="team-config-notice hidden">
               <span>El proyecto está abierto. Elige un modelo para empezar a usar los agentes.</span>
               <button id="configureTeamBtn" class="btn-ghost btn-compact" type="button">Configurar modelo del Líder</button>
+            </div>
+            <div class="execution-recovery" id="executionRecovery" data-status="connecting">
+              <span class="execution-recovery-dot" aria-hidden="true"></span>
+              <span id="executionRecoveryText" role="status" aria-atomic="true">Conectando…</span>
+              <button id="resumeRunBtn" class="btn-ghost btn-compact hidden" type="button" title="Reintentar la ejecución desde el último punto guardado">Reintentar</button>
+              <button id="acknowledgeSendBtn" class="btn-ghost btn-compact hidden" type="button">Ya lo he revisado</button>
             </div>
             <form id="composerForm" class="composer-form">
               <input type="file" id="attachmentInput" multiple hidden>

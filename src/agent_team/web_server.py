@@ -1413,6 +1413,13 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         return attachments
 
     def _post_chat(self, path: str, body: dict[str, Any]) -> bool:
+        if path != "/api/chat/team" and not path.startswith("/api/chat/agent/"):
+            return False
+        client_message_id = body.get("client_message_id", "")
+        if not isinstance(client_message_id, str) or (
+            client_message_id and not re.fullmatch(r"[a-zA-Z0-9._:-]{1,80}", client_message_id)
+        ):
+            raise ValueError("Identificador de envío no válido.")
         if path == "/api/chat/team":
             attachments = self._attachments_field(body)
             if attachments is None:
@@ -1423,6 +1430,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 allow_delegation=bool(body.get("allow_delegation", True)),
                 auto_execute=bool(body.get("auto_execute", True)),
                 async_exec=True,
+                **({"client_message_id": client_message_id} if client_message_id else {}),
             )
         elif path.startswith("/api/chat/agent/"):
             agent_id = urllib.parse.unquote(path[len("/api/chat/agent/") :])
@@ -1434,6 +1442,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 str(body.get("content", "")),
                 attachments=attachments,
                 async_exec=True,
+                **({"client_message_id": client_message_id} if client_message_id else {}),
             )
         else:
             return False
@@ -1493,6 +1502,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             result = self.server.hub.resume_run(
                 run_id,
                 async_exec=True,
+                require_failed=bool(_optional_bool(body.get("require_failed"), field="require_failed")),
                 auto_merge=_optional_bool(body.get("auto_merge"), field="auto_merge"),
                 auto_push=_optional_bool(body.get("auto_push"), field="auto_push"),
             )
