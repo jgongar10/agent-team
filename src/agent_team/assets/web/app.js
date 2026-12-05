@@ -16,7 +16,6 @@
     agentInitials,
     isTaskAgent,
     splitTaskLabel,
-    agentMatches,
     renderMarkdown,
     renderInline,
     renderDiffLines,
@@ -93,7 +92,6 @@
     liveReasoningByAgent: {}, // agentId -> string
     expandedActivityByAgent: {}, // agentId -> bool
     clockTimer: null,
-    agentQuery: "",
     diffTarget: null, // { type: "agent", agentId }
     rawDiff: "",
     forceScroll: false,
@@ -135,7 +133,6 @@
     teamChannelBtn: document.getElementById("teamChannelBtn"),
     teamChannelName: document.getElementById("teamChannelName"),
     teamUnread: document.getElementById("teamUnread"),
-    agentSearchInput: document.getElementById("agentSearchInput"),
     baseAgentsList: document.getElementById("baseAgentsList"),
     taskGroup: document.getElementById("taskGroup"),
     taskAgentsCount: document.getElementById("taskAgentsCount"),
@@ -709,7 +706,6 @@
       }
     }
 
-    const query = state.agentQuery.trim().toLowerCase();
     const base = [];
     const tasks = [];
     let totalTasks = 0;
@@ -720,7 +716,6 @@
         totalTasks += 1;
         if (activeStatuses.has(ag.status)) activeTasks += 1;
       }
-      if (!agentMatches(ag, query)) return;
       if (isTaskAgent(ag)) tasks.push(ag);
       else base.push(ag);
     });
@@ -3277,7 +3272,6 @@
   on(els.drawerBackdrop, "click", closeDrawers);
   on(els.teamChannelBtn, "click", () => selectChannel("team"));
 
-  on(els.agentSearchInput, "input", () => { state.agentQuery = els.agentSearchInput.value || ""; renderSidebar(); });
   on(els.messageStream, "scroll", updateScrollButton, { passive: true });
   on(els.scrollToBottomBtn, "click", () => { state.suppressScrollButtonUntil = Date.now() + 700; scrollToBottom(true); });
 

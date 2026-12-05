@@ -527,7 +527,6 @@ class WebAndChatHubTests(unittest.TestCase):
         required_controls = [
             "toggleSidebarBtn",
             "repoName",
-            "agentSearchInput",
             "agentDiffBtn",
             "diffModal",
             "diffViewer",
