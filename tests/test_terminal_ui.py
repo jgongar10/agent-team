@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import curses
+from io import BytesIO
 import queue
 import unittest
 
+from agent_team.terminal_interaction import Draft, PASTE_END, Paste, events, fit
 from agent_team.terminal_ui import Terminal, cancel_action, channels, plain, send_action
 
 
@@ -86,3 +89,75 @@ class TerminalTests(unittest.TestCase):
         self.tui.key("\n")
         self.assertTrue(self.transport.actions.empty())
         self.assertEqual(self.tui.draft, "borrador del equipo")
+
+    def test_multiline_edit_and_wide_chars(self):
+        d = Draft("línea\n好x", 8)
+        d.line_edge(False)
+        d.insert("🙂")
+        d.vertical(-1)
+        d.line_edge(True)
+        d.insert("\ntexto")
+        self.assertEqual(d.text, "línea\ntexto\n🙂好x")
+        d.vertical(1)
+        d.line_edge(False)
+        d.delete()
+        self.assertEqual(d.text.splitlines()[-1], "好x")
+        self.assertEqual(fit("a好b",3), "a好")
+        d = Draft("é e\u0301",4)
+        d.backspace()
+        self.assertEqual(d.text,"é ")
+
+    def test_paste_is_text_not_actions_and_strips_control_codes(self):
+        pasted = Paste()
+        for key in "hola\r\nsegunda\tlinea\x07":
+            self.assertIsNone(pasted.feed(key))
+        for key in PASTE_END[:-1]:
+            self.assertIsNone(pasted.feed(key))
+        d = Draft()
+        d.insert(pasted.feed(PASTE_END[-1]))
+        self.assertEqual(d.text, "hola\nsegunda    linea")
+
+    def test_stream_delta_replaced_by_final_message_and_not_duplicated(self):
+        self.event("stream", "/other", "agent_text", {"channel":"team","agent_id":"lead","delta":"Otro"})
+        self.assertFalse(self.tui.live)
+        self.event("stream", "/project", "agent_text", {"channel":"team","agent_id":"lead","delta":"Parte "})
+        self.event("stream", "/project", "agent_text", {"channel":"team","agent_id":"lead","delta":"uno"})
+        self.assertEqual(self.tui.live[("team","lead")],"Parte uno")
+        self.event("stream", "/project", "agent_activity", {"agent_id":"lead","state":"working","detail":"Escribiendo"})
+        self.assertEqual(self.tui.activity["lead"],"Escribiendo")
+        final = {"id":"m1","channel":"team","sender_id":"lead","content":"Parte uno"}
+        self.event("stream", "/project", "chat_message", final)
+        self.assertFalse(self.tui.live)
+        self.assertEqual(self.tui.chat(),[final])
+        self.state["team_messages"].append(final)
+        self.event("state",self.state)
+        self.assertEqual(self.tui.chat(),[final])
+
+    def test_sse_frames_only_include_supported_types(self):
+        response = BytesIO(b': hi\n\nevent: agent_reasoning\ndata: {"payload":{"delta":"hidden"}}\n\n'
+                           b'event: agent_text\ndata: {"payload":\ndata: {"delta":"hola"}}\n\n')
+        self.assertEqual(list(events(response)),[("agent_text",{"delta":"hola"})])
+
+    def test_queue_and_retry_are_explicit_and_never_clear_draft(self):
+        self.tui.draft = "pendiente"
+        self.state["pending_queue"] = [{"id":"q1","channel":"team","preview":"texto"}]
+        self.state["runs"] = [{"run_id":"run-1","status":"failed","goal":"demo"}]
+        self.event("state",self.state)
+        self.tui.key(curses.KEY_F4)
+        self.assertIn("texto",self.tui.panels()[0])
+        self.tui.key(curses.KEY_DC)
+        self.assertTrue(self.transport.actions.empty())
+        self.tui.key("n")
+        self.assertTrue(self.transport.actions.empty())
+        self.tui.key(curses.KEY_DC)
+        self.tui.key("s")
+        action,_ = self.transport.actions.get_nowait()
+        self.assertEqual((action.path,action.method),("/api/queue/q1","DELETE"))
+        self.event("accepted",action,{"removed":True})
+        self.assertEqual(self.tui.draft,"pendiente")
+        self.tui.key(curses.KEY_F3)
+        self.tui.key(curses.KEY_F6)
+        self.tui.key("s")
+        action,_ = self.transport.actions.get_nowait()
+        self.assertEqual(action.path,"/api/runs/run-1/resume")
+        self.assertEqual(action.body,{"require_failed":True,"auto_merge":False,"auto_push":False})

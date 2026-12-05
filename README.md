@@ -192,14 +192,23 @@ Si aún no hay servidor, inicia `agent-team ui --repo . --no-open` en otra termi
 Para usar otro puerto, indica el mismo `--port` en ambos comandos. Con
 `agent-team tui --check` puedes confirmar la conexión sin abrir la interfaz.
 
-- **Tab / Mayús+Tab:** cambia entre el equipo y los chats de agentes.
-- **Enter:** envía al canal actual. Si un chat directo está ocupado, el mensaje entra en cola.
-- **Ctrl+D / F2:** detiene el canal actual sin vaciar la cola.
-- **RePág / AvPág:** recorre el historial. **Esc / F10:** cierra solo la interfaz.
-- **`/run descripción`:** lanza explícitamente una tarea del equipo en worktrees,
+- **Tab / Mayús+Tab** o clic en un canal: cambia entre el equipo y los chats de agentes.
+- **Enter** envía. **Ctrl+O** añade una línea sin enviar. Las flechas, Inicio, Fin y Supr editan el borrador.
+  El texto pegado de varias líneas no se envía hasta que pulses Enter.
+- **F2 / Ctrl+D** detiene el canal actual sin vaciar la cola. **F4** abre la cola; selecciona
+  un mensaje y pulsa Supr para retirarlo con confirmación.
+- **F3** muestra las ejecuciones, **F5** abre el diff y **F6** permite reintentar un fallo
+  desde la lista de ejecuciones, con confirmación y sin fusionar ni publicar.
+- **/find texto** busca en el historial disponible del canal; **/find** limpia el filtro.
+  **RePág / AvPág** recorre el historial.
+- **/run descripción** lanza explícitamente una tarea del equipo en worktrees,
   sin fusionar ni publicar cambios automáticamente. El chat normal del equipo no lanza tareas.
+- **F1** muestra la ayuda, **Esc** vuelve al chat desde un panel y **F10** cierra solo la interfaz.
 - Si se corta la conexión, el borrador se mantiene mientras la terminal siga abierta
   y el cliente no reenvía mensajes por su cuenta. Si quedó un envío sin confirmar,
   revisa el historial antes de pulsar **Ctrl+U** para desbloquearlo.
+
+Las respuestas aparecen en directo cuando el adaptador emite texto incremental;
+cuando no lo hace, se muestra su estado y la respuesta completa al terminar.
 
 El cliente usa el servidor local y su configuración existente. No instala ni sustituye Magna.
