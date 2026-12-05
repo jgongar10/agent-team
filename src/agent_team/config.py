@@ -317,6 +317,13 @@ def load_config(config_path: Path) -> TeamConfig:
         if cand not in agents:
             raise ConfigError(f"[tournament].candidates references unknown agent '{cand}'.")
 
+    # auto_apply is the canonical name; auto_merge_target is its legacy alias.
+    # New key wins when both are present, otherwise fall back to the old one.
+    if "auto_apply" in team_sec:
+        auto_apply = bool(team_sec["auto_apply"])
+    else:
+        auto_apply = bool(team_sec.get("auto_merge_target", True))
+
     return TeamConfig(
         preset=preset,
         base_ref=str(team_sec.get("base_ref", "HEAD")),
@@ -327,7 +334,8 @@ def load_config(config_path: Path) -> TeamConfig:
         review_mode=review_mode,
         scout_enabled=bool(team_sec.get("scout_enabled", True)),
         auto_merge_integration=bool(team_sec.get("auto_merge_integration", True)),
-        auto_merge_target=bool(team_sec.get("auto_merge_target", True)),
+        auto_merge_target=auto_apply,
+        auto_apply=auto_apply,
         auto_push=bool(team_sec.get("auto_push", False)),
         push_remote=str(team_sec.get("push_remote", "origin")).strip() or "origin",
         auto_merge_squash=bool(team_sec.get("auto_merge_squash", False)),
@@ -378,6 +386,7 @@ def render_config_toml(config: TeamConfig) -> str:
         f"review_mode = {_toml_str(config.review_mode)}",
         f"scout_enabled = {_toml_bool(config.scout_enabled)}",
         f"auto_merge_integration = {_toml_bool(config.auto_merge_integration)}",
+        f"auto_apply = {_toml_bool(config.auto_apply)}",
         f"auto_merge_target = {_toml_bool(config.auto_merge_target)}",
         f"auto_push = {_toml_bool(config.auto_push)}",
         f"push_remote = {_toml_str(config.push_remote)}",

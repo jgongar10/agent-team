@@ -6,6 +6,8 @@ auto-merge/auto-push/failure paths, and ChatHub/WebServer event forwarding.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import subprocess
 import tempfile
@@ -22,7 +24,7 @@ from agent_team.chat_hub import ChatHub
 from agent_team.config import build_mock_config, load_config, render_config_toml
 from agent_team.models import RunState, TeamConfig
 from agent_team.presets import Orchestrator
-from agent_team.web_server import create_web_server
+from agent_team.web_server import AgentTeamHTTPServer, create_web_server
 
 _AUTO_EVENTS = {
     "run_auto_merged",
@@ -100,6 +102,173 @@ def _run_orchestrator(
         auto_push=auto_push,
     )
     return state, events
+
+
+class ApplyIntegrationBranchTests(unittest.TestCase):
+    def test_fast_forwards_clean_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "checkout", "-b", "integration")
+            integration_sha = _commit_file(
+                repo, "feature.txt", "feature work\n", "add feature"
+            )
+            _run_git(repo, "checkout", "main")
+
+            result = git_ops.apply_integration_branch(repo, "integration")
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.method, "fast-forward")
+            self.assertEqual(result.target_branch, "main")
+            self.assertIn("feature.txt", result.files)
+            self.assertTrue((repo / "feature.txt").is_file())
+            self.assertEqual(_run_git(repo, "rev-parse", "HEAD"), integration_sha)
+
+    def test_diverged_branches_merge_without_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "checkout", "-b", "integration")
+            _commit_file(repo, "integration-only.txt", "integration\n", "add integration file")
+            _run_git(repo, "checkout", "main")
+            _commit_file(repo, "main-only.txt", "main\n", "add main file")
+
+            result = git_ops.apply_integration_branch(repo, "integration")
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.method, "merge")
+            self.assertEqual(result.target_branch, "main")
+            self.assertIn("integration-only.txt", result.files)
+            self.assertTrue((repo / "integration-only.txt").is_file())
+            self.assertTrue((repo / "main-only.txt").is_file())
+            self.assertFalse(git_ops.git_status(repo)["dirty"])
+
+    def test_dirty_tracked_overlap_is_blocked_and_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "checkout", "-b", "integration")
+            _commit_file(repo, "README.md", "# Integration change\n", "edit readme")
+            _run_git(repo, "checkout", "main")
+            local_content = "# Local uncommitted change\n"
+            (repo / "README.md").write_text(local_content, encoding="utf-8")
+
+            result = git_ops.apply_integration_branch(repo, "integration")
+
+            self.assertFalse(result.ok)
+            self.assertEqual(result.method, "blocked")
+            self.assertIn("README.md", result.files)
+            self.assertEqual(
+                (repo / "README.md").read_text(encoding="utf-8"), local_content
+            )
+            self.assertEqual(_run_git(repo, "rev-parse", "HEAD"), _run_git(repo, "rev-parse", "main"))
+
+    def test_untracked_file_outside_diff_does_not_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "checkout", "-b", "integration")
+            _commit_file(repo, "feature.txt", "feature work\n", "add feature")
+            _run_git(repo, "checkout", "main")
+            (repo / "ui-server.log").write_text("runtime log\n", encoding="utf-8")
+
+            result = git_ops.apply_integration_branch(repo, "integration")
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.method, "fast-forward")
+            self.assertTrue((repo / "feature.txt").is_file())
+            self.assertTrue((repo / "ui-server.log").is_file())
+
+    def test_conflicting_edits_abort_merge_and_leave_clean_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "checkout", "-b", "integration")
+            _commit_file(repo, "README.md", "# Integration version\n", "integration readme")
+            _run_git(repo, "checkout", "main")
+            main_sha = _commit_file(
+                repo, "README.md", "# Main version\n", "main readme"
+            )
+
+            result = git_ops.apply_integration_branch(repo, "integration")
+
+            self.assertFalse(result.ok)
+            self.assertEqual(result.method, "conflict")
+            self.assertIn("README.md", result.files)
+            self.assertEqual(_run_git(repo, "rev-parse", "HEAD"), main_sha)
+            self.assertEqual(
+                (repo / "README.md").read_text(encoding="utf-8"), "# Main version\n"
+            )
+            merge_head = subprocess.run(
+                ["git", "rev-parse", "--verify", "MERGE_HEAD"],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(merge_head.returncode, 0)
+            self.assertEqual(_run_git(repo, "status", "--porcelain"), "")
+
+    def test_base_branch_mismatch_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "branch", "integration")
+
+            result = git_ops.apply_integration_branch(
+                repo, "integration", base_branch="release"
+            )
+
+            self.assertFalse(result.ok)
+            self.assertEqual(result.method, "skipped")
+            self.assertEqual(result.target_branch, "main")
+            self.assertIn("release", result.message)
+
+    def test_no_diff_is_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            _run_git(repo, "branch", "integration")
+
+            result = git_ops.apply_integration_branch(repo, "integration")
+
+            self.assertTrue(result.ok)
+            self.assertEqual(result.method, "noop")
+            self.assertEqual(result.files, [])
+            self.assertEqual(result.target_branch, "main")
+
+
+class AutoApplyConfigLoadTests(unittest.TestCase):
+    def _write_team_config(self, root: Path, team_extra: str = "") -> Path:
+        config_path = root / "team.toml"
+        lines = ["[team]", 'preset = "lead-workers"']
+        if team_extra:
+            lines.append(team_extra)
+        lines.extend(["", "[agents.mock]", 'adapter = "mock"', ""])
+        config_path.write_text("\n".join(lines), encoding="utf-8")
+        return config_path
+
+    def test_missing_auto_apply_defaults_to_true(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = load_config(self._write_team_config(Path(tmp)))
+
+            self.assertTrue(config.auto_apply)
+            self.assertTrue(config.auto_merge_target)
+
+    def test_auto_apply_false_is_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = load_config(
+                self._write_team_config(Path(tmp), "auto_apply = false")
+            )
+
+            self.assertFalse(config.auto_apply)
+            self.assertFalse(config.auto_merge_target)
+
+
+class WebServerBrokenPipeTests(unittest.TestCase):
+    def test_handle_error_ignores_broken_pipe(self) -> None:
+        server = object.__new__(AgentTeamHTTPServer)
+        stderr = io.StringIO()
+
+        try:
+            raise BrokenPipeError(32, "Broken pipe")
+        except BrokenPipeError:
+            with contextlib.redirect_stderr(stderr):
+                server.handle_error(None, ("127.0.0.1", 12345))
+
+        self.assertEqual(stderr.getvalue(), "")
 
 
 class ConfigAndModelAutoApplyTests(unittest.TestCase):
@@ -396,6 +565,64 @@ class ChatHubAutoApplyTests(unittest.TestCase):
             kwargs = run_mock.call_args.kwargs
             self.assertIs(kwargs["auto_merge"], False)
             self.assertIs(kwargs["auto_push"], True)
+
+    def test_run_finished_auto_applies_and_reports_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo")
+            hub = ChatHub(repo_root=repo, config=build_mock_config())
+            run_id = "run-auto-apply"
+            integration_branch = "agent-team/run-auto-apply/integration"
+            hub.active_run_id = run_id
+            hub.active_run = RunState(
+                run_id=run_id,
+                preset="lead-workers",
+                goal="Auto-apply the integration branch",
+                repo_root=str(repo),
+                base_ref="HEAD",
+                base_sha="a" * 40,
+                integration_branch=integration_branch,
+                integration_worktree=str(
+                    repo / ".agent-team" / "worktrees" / run_id / "_integration"
+                ),
+                status="completed",
+            )
+            message = "Cambios aplicados en `main` (fast-forward, 1 archivo)."
+            apply_result = git_ops.ApplyResult(
+                ok=True,
+                method="fast-forward",
+                message=message,
+                files=["agent_output.txt"],
+                target_branch="main",
+            )
+
+            with mock.patch(
+                "agent_team.git_ops.apply_integration_branch",
+                return_value=apply_result,
+            ) as apply_mock:
+                hub.handle_orchestrator_event(
+                    "run_finished",
+                    {
+                        "run_id": run_id,
+                        "status": "completed",
+                        "integration_branch": integration_branch,
+                        "base_branch": "main",
+                    },
+                )
+
+            apply_mock.assert_called_once_with(
+                repo, integration_branch, base_branch="main"
+            )
+            summaries = [
+                msg
+                for msg in hub.team_messages
+                if msg.get("meta", {}).get("kind") == "run_summary"
+            ]
+            self.assertEqual(len(summaries), 1)
+            summary = summaries[0]
+            self.assertIn(f"✅ {message}", summary["content"])
+            self.assertTrue(summary["meta"]["apply"]["ok"])
+            self.assertEqual(summary["meta"]["apply"]["method"], "fast-forward")
+            self.assertEqual(summary["meta"]["apply"]["files"], ["agent_output.txt"])
 
     def test_handle_orchestrator_event_publishes_events_and_team_messages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
