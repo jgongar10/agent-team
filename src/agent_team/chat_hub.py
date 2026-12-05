@@ -323,6 +323,10 @@ class ChatHub:
         self._last_file_stats_mono: dict[str, float] = {}
         self._last_heartbeat_mono: dict[str, float] = {}
         self._last_run_progress_mono: float = 0.0
+        self._pending_plan: dict[str, Any] | None = None
+        self._plans_by_run: dict[str, dict[str, Any]] = {}
+        self._task_updates_by_run: dict[str, dict[str, dict[str, Any]]] = {}
+        self._delivery_notes_by_run: dict[str, list[str]] = {}
 
         self._init_base_roster()
         self._load_persisted_chat()
@@ -1019,6 +1023,25 @@ class ChatHub:
         self._save_persisted_chat()
         return msg
 
+    def _cache_task_update(self, *, run_id: str, task_id: str, **fields: Any) -> None:
+        """Remember per-task status details so the final run summary can list every task."""
+        if not run_id or not task_id:
+            return
+        with self._lock:
+            entry = self._task_updates_by_run.setdefault(run_id, {}).setdefault(task_id, {})
+            entry["id"] = task_id
+            for key, value in fields.items():
+                if key == "files_changed":
+                    paths = [str(p).strip() for p in (value or []) if str(p).strip()]
+                    if paths:
+                        current = list(entry.get("files_changed") or [])
+                        for path in paths:
+                            if path not in current:
+                                current.append(path)
+                        entry["files_changed"] = current
+                elif value is not None and value != "":
+                    entry[key] = value
+
     def _prepare_user_message(
         self,
         content: str,
@@ -1202,6 +1225,10 @@ class ChatHub:
             f"# Historial reciente\n{transcript}\n\n"
             f"# Mensaje actual del usuario\n{_attachment_user_text(user_content, attachments)}\n\n"
             f"{compact_tree}{scout_block}\n\n"
+            "# Guía de respuesta\n"
+            "`reply` must be 1-3 plain Spanish sentences that say what will be done and what the user "
+            "will get, with no internal jargon.\n"
+            "`plan_summary` must be one sentence understandable by a non-technical user.\n\n"
             "# Salida (SOLO JSON válido)\n"
             'Chat:\n```json\n{"mode": "chat", "reply": "Respuesta breve en español"}\n```\n'
             f"{scout_schema}"
@@ -1884,20 +1911,62 @@ class ChatHub:
                     review_mode_choice = plan_meta.get("review_mode")
                     validate_dag(tasks)
                     plan_to_execute = (plan_summary, tasks)
-                    intro = str(parsed.get("reply") or plan_summary or "Lanzando workers en worktrees paralelos.").strip()
-                    task_lines = "\n".join(
-                        f"- `{t.id}`" + (f" ({t.worker_role})" if t.worker_role else "") + f": {t.title}"
-                        for t in tasks
+                    plan_summary_text = str(plan_summary or "").strip()
+                    reply_text = str(parsed.get("reply") or "").strip()
+                    plan_headline = plan_summary_text or reply_text or "Plan de trabajo"
+                    detail_text = reply_text or plan_summary_text or "Reparto el trabajo en tareas paralelas."
+                    review_mode_label = str(
+                        review_mode_choice or getattr(self.config, "review_mode", "") or "final"
+                    ).strip() or "final"
+
+                    def _md_cell(value: Any) -> str:
+                        text = " ".join(str(value or "").split())
+                        return text.replace("|", "\\|")
+
+                    table_rows: list[str] = []
+                    for idx, task in enumerate(tasks, start=1):
+                        verify_cmds = [str(cmd).strip() for cmd in task.verify_cmds if str(cmd).strip()]
+                        verify_cell = f"`{verify_cmds[0]}`" if verify_cmds else "revisión"
+                        table_rows.append(
+                            f"| {idx} | {_md_cell(task.title)} (`{task.id}`) | "
+                            f"{_md_cell(task.worker_role or 'worker')} | {_md_cell(verify_cell)} |"
+                        )
+                    plan_content = (
+                        f"**📋 Plan:** {plan_headline}\n\n"
+                        f"{detail_text}\n\n"
+                        "| # | Tarea | Quién | Se verifica con |\n"
+                        "|---|---|---|---|\n"
+                        + "\n".join(table_rows)
+                        + f"\n\n_Revisión: {review_mode_label}. Te aviso aquí cuando termine._"
                     )
+                    plan_meta = {
+                        "kind": "plan",
+                        "run_id": str(self.active_run_id or ""),
+                        "plan_summary": plan_summary_text or plan_headline,
+                        "review_mode": review_mode_label,
+                        "tasks": [
+                            {
+                                "id": task.id,
+                                "title": task.title,
+                                "worker_role": task.worker_role,
+                                "effort": task.effort,
+                                "depends_on": list(task.depends_on),
+                                "verify_cmds": list(task.verify_cmds),
+                            }
+                            for task in tasks
+                        ],
+                    }
+                    self._pending_plan = dict(plan_meta)
                     self._append_message(
                         channel="team",
                         sender_id=lead_id,
                         sender_label=agent.label,
                         sender_role=agent.role,
-                        content=f"{intro}\n\n{task_lines}",
+                        content=plan_content,
                         reasoning=final_reasoning,
                         tools=final_tools,
                         usage=agent.usage,
+                        meta=plan_meta,
                     )
                 except (OutputParseError, DAGError):
                     plan_to_execute = None
@@ -1955,12 +2024,15 @@ class ChatHub:
                     lead_usage=combined_lead_usage or None,
                 )
             except Exception as exc:
+                with self._lock:
+                    self._pending_plan = None
                 self._append_message(
                     channel="team",
                     sender_id="system",
                     sender_label="Sistema",
                     sender_role="system",
                     content=f"⚠️ No se pudieron lanzar los worktrees: {exc}",
+                    meta={"kind": "run_status", "run_id": self.active_run_id, "status": "failed"},
                 )
             return
 
@@ -2193,9 +2265,10 @@ class ChatHub:
     def handle_orchestrator_event(self, event_type: str, payload: dict[str, Any]) -> None:
         """Receive live lifecycle events emitted by Orchestrator/TaskExecutor."""
         if event_type == "run_initialized":
+            run_id = str(payload.get("run_id", ""))
             with self._lock:
                 self._clear_task_agents()
-                self.active_run_id = str(payload.get("run_id", ""))
+                self.active_run_id = run_id
                 self.active_run = None
                 self._live_run_meta = {
                     "run_id": self.active_run_id,
@@ -2209,12 +2282,18 @@ class ChatHub:
                     "started_at": utc_now_iso(),
                     "task_order": [],
                 }
+                self._task_updates_by_run[run_id] = {}
+                self._delivery_notes_by_run[run_id] = []
+                if self._pending_plan is not None:
+                    self._plans_by_run[run_id] = self._pending_plan
+                    self._pending_plan = None
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
-                content=f"Worktrees aislados preparados en `{payload.get('integration_branch')}` — arrancando tareas en paralelo.",
+                content=f"Worktrees aislados preparados en `{payload.get('integration_branch') or '-'}`.",
+                meta={"kind": "run_status", "run_id": run_id, "status": "planning"},
             )
             self.bus.emit("run_status", payload)
             self._emit_run_progress(force=True)
@@ -2286,6 +2365,16 @@ class ChatHub:
             with self._lock:
                 if self._live_run_meta is not None and tid not in self._live_run_meta.get("task_order", []):
                     self._live_run_meta.setdefault("task_order", []).append(tid)
+                self._cache_task_update(
+                    run_id=self.active_run_id,
+                    task_id=tid,
+                    title=str(
+                        payload.get("title")
+                        or (self.agents[aid].task_title if aid in self.agents else "")
+                        or tid
+                    ),
+                    worker_role=wrole,
+                )
             self._emit_run_progress(force=True)
             return
 
@@ -2327,6 +2416,22 @@ class ChatHub:
                 has_verify=payload.get("has_verify") if "has_verify" in payload else None,
                 per_task_review=payload.get("per_task_review") if "per_task_review" in payload else None,
             )
+            status_name = str(payload.get("status", "working"))
+            if aid.startswith("task:") and status_name in ("completed", "failed", "cancelled", "blocked"):
+                file_stats = payload.get("file_stats") if isinstance(payload.get("file_stats"), dict) else {}
+                files_changed = [
+                    str(item.get("path")).strip()
+                    for item in file_stats.get("files", [])
+                    if isinstance(item, dict) and str(item.get("path", "")).strip()
+                ]
+                self._cache_task_update(
+                    run_id=self.active_run_id,
+                    task_id=aid[5:],
+                    outcome="done" if status_name == "completed" else status_name,
+                    attempt=int(payload["attempt"]) if payload.get("attempt") is not None else None,
+                    summary=str(payload.get("detail", "")),
+                    files_changed=files_changed,
+                )
             self._emit_run_progress(force=True)
             return
 
@@ -2507,6 +2612,93 @@ class ChatHub:
         if event_type == "team_note":
             sender_id = str(payload.get("sender_id", "system"))
             ag = self.agents.get(sender_id)
+            task_id = str(payload.get("task_id") or "").strip()
+            outcome = str(payload.get("outcome") or "").strip().lower()
+            if task_id and outcome:
+                run_id = str(payload.get("run_id") or self.active_run_id or "")
+                attempt: int | None = None
+                if payload.get("attempt") is not None:
+                    try:
+                        attempt = int(payload["attempt"])
+                    except (TypeError, ValueError):
+                        attempt = None
+                if attempt is None and ag is not None:
+                    attempt = int(ag.attempt or 0) or None
+                summary = str(payload.get("summary") or "").strip()
+                sha = str(payload.get("sha") or payload.get("commit_sha") or "").strip()
+                raw_files = payload.get("files_changed")
+                files_changed = (
+                    [str(item).strip() for item in raw_files if str(item).strip()]
+                    if isinstance(raw_files, list)
+                    else []
+                )
+                known = self._task_updates_by_run.get(run_id, {}).get(task_id, {})
+                task_title = str(payload.get("task_title") or payload.get("title") or "").strip()
+                if not task_title and ag is not None:
+                    task_title = ag.task_title
+                if not task_title:
+                    task_title = str(known.get("title") or "").strip()
+                task_title = task_title or task_id
+                worker_role = str(payload.get("worker_role") or "").strip()
+                if not worker_role and ag is not None and "·" in ag.label:
+                    worker_role = ag.label.split("·", 1)[0].strip()
+                if not worker_role:
+                    worker_role = str(known.get("worker_role") or "").strip()
+                worker_role = worker_role or "worker"
+
+                if outcome == "done":
+                    content = (
+                        f"✅ `{task_id}` ({worker_role}) — {task_title}: "
+                        f"completada en intento {attempt if attempt is not None else 0}"
+                    )
+                    if summary:
+                        content += f" · {summary}"
+                elif outcome == "failed":
+                    content = (
+                        f"❌ `{task_id}` ({worker_role}) — {task_title}: "
+                        f"falló tras {attempt if attempt is not None else 0} intento(s)"
+                    )
+                    if summary:
+                        content += f" · {summary}"
+                elif outcome == "escalated":
+                    content = f"⏫ `{task_id}`: escalada al escalador"
+                elif outcome == "started":
+                    content = f"▶️ `{task_id}` ({worker_role}) — {task_title}: empezando"
+                else:
+                    content = str(payload.get("content", ""))
+
+                self._cache_task_update(
+                    run_id=run_id,
+                    task_id=task_id,
+                    title=task_title,
+                    worker_role=worker_role,
+                    outcome=outcome,
+                    attempt=attempt,
+                    summary=summary,
+                    sha=sha,
+                    files_changed=files_changed,
+                )
+                self._append_message(
+                    channel="team",
+                    sender_id=sender_id,
+                    sender_label=ag.label if ag else str(payload.get("sender_label", "Sistema")),
+                    sender_role=ag.role if ag else str(payload.get("sender_role", "system")),
+                    content=content,
+                    reasoning=str(payload.get("reasoning", "")),
+                    tools=payload.get("tools"),
+                    usage=payload.get("usage"),
+                    meta={
+                        "kind": "task_update",
+                        "run_id": run_id,
+                        "task_id": task_id,
+                        "outcome": outcome,
+                        "attempt": attempt,
+                        "sha": sha,
+                        "summary": summary,
+                        "files_changed": files_changed,
+                    },
+                )
+                return
             self._append_message(
                 channel="team",
                 sender_id=sender_id,
@@ -2516,6 +2708,10 @@ class ChatHub:
                 reasoning=str(payload.get("reasoning", "")),
                 tools=payload.get("tools"),
                 usage=payload.get("usage"),
+                meta={
+                    "kind": "team_note",
+                    "run_id": str(payload.get("run_id") or self.active_run_id or ""),
+                },
             )
             return
 
@@ -2578,44 +2774,171 @@ class ChatHub:
                     f"Los cambios siguen en {integration}; puedes fusionarlos o publicarlos manualmente."
                 )
 
+            with self._lock:
+                notes = self._delivery_notes_by_run.setdefault(run_id, [])
+                if note not in notes:
+                    notes.append(note)
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
                 content=note,
+                meta={"kind": "run_status", "run_id": run_id, "event": event_type},
             )
             return
 
         if event_type == "run_finished":
             self.active_run_id = str(payload.get("run_id", self.active_run_id))
+            run_id = self.active_run_id
             try:
-                self.active_run = self.store.load_state(self.active_run_id)
+                self.active_run = self.store.load_state(run_id)
             except FileNotFoundError:
                 pass
-            status_val = str(payload.get("status", ""))
+            status_val = str(payload.get("status", "")) or "failed"
             with self._lock:
                 self._duration_stats = None  # force fresh historical median on next run
                 if self._live_run_meta is not None:
                     self._live_run_meta["status"] = status_val or "completed"
                     self._live_run_meta["phase"] = status_val or "completed"
-            tok_summary = _format_token_breakdown(payload.get("token_usage"))
-            tok_suffix = f"\nTokens — {tok_summary}" if tok_summary else ""
-            if status_val == "completed":
-                note = (
-                    f"Cambios listos en `{payload.get('integration_branch', '-')}`.{tok_suffix}"
-                )
+                plan_info = dict(self._plans_by_run.get(run_id) or {})
+                cached_tasks = {
+                    tid: dict(info)
+                    for tid, info in self._task_updates_by_run.get(run_id, {}).items()
+                }
+                delivery_notes = list(self._delivery_notes_by_run.get(run_id, []))
+
+            branch = str(payload.get("integration_branch") or "").strip()
+            if not branch and self.active_run is not None:
+                branch = str(self.active_run.integration_branch or "").strip()
+            branch = branch or "-"
+
+            plan_summary = str(plan_info.get("plan_summary") or "").strip()
+            if not plan_summary:
+                plan_summary = str((self._live_run_meta or {}).get("goal") or "").strip()
+            if not plan_summary:
+                plan_summary = "Objetivo completado" if status_val == "completed" else "La ejecución no pudo completarse"
+
+            if self.active_run is not None:
+                for tid, ts in self.active_run.tasks.items():
+                    info = cached_tasks.setdefault(tid, {"id": tid})
+                    info.setdefault("title", ts.spec.title or tid)
+                    if not info.get("worker_role"):
+                        info["worker_role"] = ts.spec.worker_role
+                    if ts.status == "completed":
+                        info["outcome"] = "done"
+                    elif ts.status in ("failed", "cancelled", "blocked"):
+                        info["outcome"] = ts.status
+                    if ts.commit_sha and not info.get("sha"):
+                        info["sha"] = ts.commit_sha
+                    if ts.last_error and not info.get("summary"):
+                        info["summary"] = ts.last_error
+
+            task_lines: list[str] = []
+            files_changed: list[str] = []
+            saw_failure = False
+            for tid, info in cached_tasks.items():
+                outcome = str(info.get("outcome") or "").strip().lower()
+                done = outcome in ("done", "completed")
+                if outcome in ("failed", "cancelled", "blocked"):
+                    saw_failure = True
+                marker = "✅" if done else "❌"
+                title = str(info.get("title") or tid).strip() or tid
+                task_lines.append(f"- {marker} `{tid}` — {title}")
+                for path in info.get("files_changed") or []:
+                    path_text = str(path).strip()
+                    if path_text and path_text not in files_changed:
+                        files_changed.append(path_text)
+            if not task_lines:
+                task_lines.append("- Sin tareas registradas.")
+
+            if files_changed:
+                shown = ", ".join(f"`{path}`" for path in files_changed[:12])
+                if len(files_changed) > 12:
+                    shown += f" y {len(files_changed) - 12} más"
+                files_line = shown
             else:
-                note = (
-                    f"El trabajo en worktrees terminó con estado **`{status_val}`** "
-                    f"(`{payload.get('integration_branch', '-')}`).{tok_suffix}"
+                files_line = f"ver rama `{branch}`"
+
+            verification_ok = status_val == "completed" and not saw_failure
+            verification_line = "superada" if verification_ok else "fallida"
+            error_text = str(payload.get("error") or "").strip()
+            if not verification_ok and error_text:
+                verification_line += f" · {error_text[:240]}"
+
+            final_review = payload.get("final_review")
+            if not isinstance(final_review, dict) and self.active_run is not None:
+                final_review = self.active_run.final_review
+            review_line = ""
+            if isinstance(final_review, dict):
+                review_ok = bool(final_review.get("approved"))
+                review_summary = str(final_review.get("summary") or "").strip()
+                review_line = f"**Revisión final:** {'aprobada' if review_ok else 'requiere cambios'}"
+                if review_summary:
+                    review_line += f" — {review_summary}"
+
+            headline = (
+                f"🏁 **Terminado** — {plan_summary}"
+                if status_val == "completed"
+                else f"⚠️ **Terminado con problemas** ({status_val})"
+            )
+            lines = [headline, "", "**Tareas:**", *task_lines, "", f"**Archivos cambiados:** {files_line}"]
+            lines.append(f"**Verificación:** {verification_line}")
+            if review_line:
+                lines.append(review_line)
+            if status_val == "completed":
+                lines.append(f"Cambios listos en `{branch}`.")
+            else:
+                lines.append(
+                    f"El trabajo en worktrees terminó con estado **`{status_val}`** (`{branch}`)."
                 )
+            tok_summary = _format_token_breakdown(payload.get("token_usage"))
+            lines.append(f"Tokens — {tok_summary or 'sin datos'}")
+            if status_val == "completed":
+                pr_url = str(getattr(self.active_run, "pr_url", "") or "").strip() if self.active_run else ""
+                if pr_url:
+                    next_step = f"Revisa y fusiona el PR: {pr_url}"
+                elif delivery_notes:
+                    next_step = " ".join(delivery_notes)
+                else:
+                    next_step = (
+                        f"Fusiona la rama `{branch}` en tu rama actual o abre un PR desde ella."
+                    )
+            else:
+                next_step = " ".join(delivery_notes)
+                retry = f"Revisa el error y reintenta con `agent-team resume {run_id}`."
+                next_step = f"{next_step} {retry}".strip() if next_step else retry
+            lines.extend(["", f"**Siguiente paso:** {next_step}"])
+
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
-                content=note,
+                content="\n".join(lines),
+                meta={
+                    "kind": "run_summary",
+                    "run_id": run_id,
+                    "status": status_val,
+                    "plan_summary": plan_summary,
+                    "review_mode": str(payload.get("review_mode") or plan_info.get("review_mode") or ""),
+                    "tasks": [
+                        {
+                            "id": tid,
+                            "title": str(info.get("title") or tid),
+                            "outcome": str(info.get("outcome") or ""),
+                            "attempt": info.get("attempt"),
+                            "sha": str(info.get("sha") or ""),
+                            "summary": str(info.get("summary") or ""),
+                            "files_changed": list(info.get("files_changed") or []),
+                        }
+                        for tid, info in cached_tasks.items()
+                    ],
+                    "files_changed": files_changed,
+                    "verification": verification_ok,
+                    "final_review": final_review if isinstance(final_review, dict) else None,
+                    "delivery": delivery_notes,
+                },
             )
             self.bus.emit("run_status", payload)
             self._emit_run_progress(force=True)
