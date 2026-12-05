@@ -12,6 +12,20 @@
 
   const esc = escapeHtml;
 
+  const DEFAULT_TEAM_NAMES = {
+    team: "equipo",
+    lead: "Líder",
+    escalator: "Escalador",
+  };
+
+  function displayNameFor(agentId, names) {
+    const source = names && typeof names === "object" ? names : DEFAULT_TEAM_NAMES;
+    const key = String(agentId || "").trim();
+    if (key === "lead") return String(source.lead || DEFAULT_TEAM_NAMES.lead);
+    if (key === "escalator") return String(source.escalator || DEFAULT_TEAM_NAMES.escalator);
+    return null;
+  }
+
   function messageKind(msg) {
     const meta = msg && typeof msg === "object" ? msg.meta : null;
     if (!meta || typeof meta !== "object") return "";
@@ -1017,6 +1031,8 @@
   const api = {
     escapeHtml,
     esc,
+    DEFAULT_TEAM_NAMES,
+    displayNameFor,
     messageKind,
     taskChipClass,
     planProgress,
