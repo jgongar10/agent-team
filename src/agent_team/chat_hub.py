@@ -2877,6 +2877,130 @@ class ChatHub:
                 if review_summary:
                     review_line += f" — {review_summary}"
 
+            # Auto-apply the integration branch when the run is safe to deliver.
+            # ``self.config`` is the TeamConfig the hub already holds; tolerate a
+            # nested ``team`` section and a missing ``auto_apply`` attribute.
+            auto_apply_enabled = True
+            for config_section in (getattr(self.config, "team", None), self.config):
+                if config_section is not None and hasattr(config_section, "auto_apply"):
+                    auto_apply_enabled = bool(
+                        getattr(config_section, "auto_apply", True)
+                    )
+                    break
+
+            run_matches = (
+                self.active_run is not None
+                and getattr(self.active_run, "run_id", "") == run_id
+            )
+            already_merged = bool(str(payload.get("merged_to_branch") or "").strip())
+            if not already_merged and run_matches:
+                already_merged = bool(
+                    str(getattr(self.active_run, "merged_to_branch", "") or "").strip()
+                )
+            if not already_merged:
+                already_merged = any(
+                    "fusionados automáticamente" in note for note in delivery_notes
+                )
+            review_rejected = (
+                isinstance(final_review, dict)
+                and final_review.get("approved") is False
+            )
+            base_branch_raw = str(payload.get("base_branch") or "").strip()
+            if not base_branch_raw and run_matches:
+                base_branch_raw = str(
+                    getattr(self.active_run, "base_branch", "") or ""
+                ).strip()
+            base_branch = base_branch_raw or None
+
+            apply_attempted = False
+            apply_meta: dict[str, Any] | None = None
+            apply_next_step = ""
+            if (
+                status_val == "completed"
+                and verification_ok
+                and not review_rejected
+                and auto_apply_enabled
+                and not already_merged
+                and not self.dry_run
+                and not payload.get("dry_run")
+                and branch not in ("", "-")
+            ):
+                apply_attempted = True
+                try:
+                    apply_fn = getattr(git_ops, "apply_integration_branch", None)
+                    if apply_fn is None:
+                        raise AttributeError(
+                            "agent_team.git_ops.apply_integration_branch no está disponible"
+                        )
+                    with self._git_op_lock:
+                        apply_result = apply_fn(
+                            self.repo_root,
+                            branch,
+                            base_branch=base_branch,
+                        )
+                    if isinstance(apply_result, dict):
+                        result_ok = bool(apply_result.get("ok"))
+                        result_method = str(apply_result.get("method") or "")
+                        result_message = str(apply_result.get("message") or "").strip()
+                        result_target = str(apply_result.get("target_branch") or "")
+                        result_files = [
+                            str(path) for path in (apply_result.get("files") or [])
+                        ]
+                    else:
+                        result_ok = bool(getattr(apply_result, "ok", False))
+                        result_method = str(getattr(apply_result, "method", "") or "")
+                        result_message = str(
+                            getattr(apply_result, "message", "") or ""
+                        ).strip()
+                        result_target = str(
+                            getattr(apply_result, "target_branch", "") or ""
+                        )
+                        result_files = [
+                            str(path)
+                            for path in (getattr(apply_result, "files", []) or [])
+                        ]
+                    apply_meta = {
+                        "ok": result_ok,
+                        "method": result_method,
+                        "target_branch": result_target,
+                        "files": result_files,
+                    }
+                    if result_ok:
+                        apply_next_step = (
+                            f"✅ {result_message}" if result_message else "✅ Cambios aplicados."
+                        )
+                        normalized_files = [
+                            path.replace("\\", "/").removeprefix("./")
+                            for path in result_files
+                        ]
+                        if any(
+                            path == "src/agent_team"
+                            or path.startswith("src/agent_team/")
+                            or "/src/agent_team/" in path
+                            for path in normalized_files
+                        ):
+                            apply_next_step += (
+                                " Reinicia `agent-team ui` para usar la nueva versión."
+                            )
+                    else:
+                        detail = result_message or "motivo desconocido"
+                        apply_next_step = (
+                            f"⚠️ No apliqué los cambios automáticamente: {detail}. "
+                            f"Para aplicarlos: `git merge {branch}`"
+                        )
+                except Exception as exc:
+                    detail = str(exc).strip() or exc.__class__.__name__
+                    apply_meta = {
+                        "ok": False,
+                        "method": "error",
+                        "target_branch": "",
+                        "files": [],
+                    }
+                    apply_next_step = (
+                        f"⚠️ No apliqué los cambios automáticamente: {detail}. "
+                        f"Para aplicarlos: `git merge {branch}`"
+                    )
+
             headline = (
                 f"🏁 **Terminado** — {plan_summary}"
                 if status_val == "completed"
@@ -2894,7 +3018,9 @@ class ChatHub:
                 )
             tok_summary = _format_token_breakdown(payload.get("token_usage"))
             lines.append(f"Tokens — {tok_summary or 'sin datos'}")
-            if status_val == "completed":
+            if apply_attempted and apply_next_step:
+                next_step = apply_next_step
+            elif status_val == "completed":
                 pr_url = str(getattr(self.active_run, "pr_url", "") or "").strip() if self.active_run else ""
                 if pr_url:
                     next_step = f"Revisa y fusiona el PR: {pr_url}"
@@ -2910,35 +3036,38 @@ class ChatHub:
                 next_step = f"{next_step} {retry}".strip() if next_step else retry
             lines.extend(["", f"**Siguiente paso:** {next_step}"])
 
+            summary_meta: dict[str, Any] = {
+                "kind": "run_summary",
+                "run_id": run_id,
+                "status": status_val,
+                "plan_summary": plan_summary,
+                "review_mode": str(payload.get("review_mode") or plan_info.get("review_mode") or ""),
+                "tasks": [
+                    {
+                        "id": tid,
+                        "title": str(info.get("title") or tid),
+                        "outcome": str(info.get("outcome") or ""),
+                        "attempt": info.get("attempt"),
+                        "sha": str(info.get("sha") or ""),
+                        "summary": str(info.get("summary") or ""),
+                        "files_changed": list(info.get("files_changed") or []),
+                    }
+                    for tid, info in cached_tasks.items()
+                ],
+                "files_changed": files_changed,
+                "verification": verification_ok,
+                "final_review": final_review if isinstance(final_review, dict) else None,
+                "delivery": delivery_notes,
+            }
+            if apply_meta is not None:
+                summary_meta["apply"] = apply_meta
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
                 content="\n".join(lines),
-                meta={
-                    "kind": "run_summary",
-                    "run_id": run_id,
-                    "status": status_val,
-                    "plan_summary": plan_summary,
-                    "review_mode": str(payload.get("review_mode") or plan_info.get("review_mode") or ""),
-                    "tasks": [
-                        {
-                            "id": tid,
-                            "title": str(info.get("title") or tid),
-                            "outcome": str(info.get("outcome") or ""),
-                            "attempt": info.get("attempt"),
-                            "sha": str(info.get("sha") or ""),
-                            "summary": str(info.get("summary") or ""),
-                            "files_changed": list(info.get("files_changed") or []),
-                        }
-                        for tid, info in cached_tasks.items()
-                    ],
-                    "files_changed": files_changed,
-                    "verification": verification_ok,
-                    "final_review": final_review if isinstance(final_review, dict) else None,
-                    "delivery": delivery_notes,
-                },
+                meta=summary_meta,
             )
             self.bus.emit("run_status", payload)
             self._emit_run_progress(force=True)
@@ -2967,16 +3096,23 @@ class ChatHub:
 
         from agent_team.presets import Orchestrator  # local import avoids circular dependency
 
-        cfg = build_mock_config(preset=preset or self.config.preset) if (dry_run or self.dry_run) else self.config
-        if dry_run or self.dry_run:
+        run_is_dry = dry_run or self.dry_run
+        cfg = build_mock_config(preset=preset or self.config.preset) if run_is_dry else self.config
+        if run_is_dry:
             # A dry run must never apply its integration branch to the user's active branch.
             cfg.auto_merge_target = False
+
+        def _on_event(event_type: str, event_payload: dict[str, Any]) -> None:
+            if run_is_dry and event_type == "run_finished":
+                event_payload = {**event_payload, "dry_run": True}
+            self.handle_orchestrator_event(event_type, event_payload)
+
         cancel_ev = self._begin_cancellable()
         orch = Orchestrator(
             repo_root=self.repo_root,
             config=cfg,
             log=lambda _msg: None,
-            on_event=self.handle_orchestrator_event,
+            on_event=_on_event,
             cancel_event=cancel_ev,
         )
 
