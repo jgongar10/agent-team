@@ -38,7 +38,7 @@
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="6" y1="2.5" x2="4.5" y2="13.5"/><line x1="11.5" y1="2.5" x2="10" y2="13.5"/><line x1="2.5" y1="6" x2="13.5" y2="6"/><line x1="2" y1="10.5" x2="13" y2="10.5"/></svg>
               </span>
               <span class="channel-main">
-                <span class="channel-name">equipo</span>
+                <span id="teamChannelName" class="channel-name">equipo</span>
               </span>
               <span id="teamUnread" class="unread-badge hidden">0</span>
             </button>
@@ -54,6 +54,19 @@
               <span class="channel-main">
                 <span class="channel-name">Plantilla workers</span>
                 <span id="workerTemplateSub" class="channel-sub"></span>
+              </span>
+            </button>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="group-title">Ajustes</div>
+            <button id="teamNamesBtn" class="channel-row" data-channel="team_names" type="button">
+              <span class="nav-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5.5" r="2.5"/><path d="M3.2 13.2a4.8 4.8 0 0 1 9.6 0"/></svg>
+              </span>
+              <span class="channel-main">
+                <span class="channel-name">Nombres del equipo</span>
+                <span id="teamNamesSub" class="channel-sub">equipo · Líder · Escalador</span>
               </span>
             </button>
           </div>
@@ -134,13 +147,58 @@
             <label class="setting-row setting-row-check">
               <span class="setting-copy">
                 <span class="setting-label">Scout de solo lectura</span>
-                <span class="setting-hint">Delega exploración de archivos grandes en un worker ligero</span>
+                <span class="setting-hint">Antes de planificar, un worker barato lee el código sin modificar nada y le pasa un resumen al líder. Ahorra tokens del líder en tareas grandes.</span>
               </span>
               <input id="wtScoutEnabled" class="setting-check" type="checkbox" checked />
             </label>
             <div id="wtError" class="form-error hidden" role="alert"></div>
             <div class="setting-foot">
               <button id="wtSaveBtn" class="btn-primary" type="submit">Guardar</button>
+            </div>
+          </form>
+        </section>
+
+        <section id="teamNamesPane" class="template-pane hidden" aria-label="Nombres del equipo">
+          <form id="teamNamesForm" class="template-settings">
+            <div class="settings-section-head">
+              <h2 class="settings-section-title">Nombres del equipo</h2>
+              <p class="setting-hint">Se muestran en el chat y en la interfaz. Las menciones @lead y @escalator no cambian.</p>
+            </div>
+            <label class="setting-row" for="teamNameInput">
+              <span class="setting-copy">
+                <span class="setting-label">Equipo</span>
+                <span class="setting-hint">Nombre del canal principal</span>
+              </span>
+              <input id="teamNameInput" class="setting-text" type="text" maxlength="40" autocomplete="off" value="equipo" />
+            </label>
+            <label class="setting-row" for="leadNameInput">
+              <span class="setting-copy">
+                <span class="setting-label">Líder</span>
+                <span class="setting-hint">Nombre visible del agente líder</span>
+              </span>
+              <input id="leadNameInput" class="setting-text" type="text" maxlength="40" autocomplete="off" value="Líder" />
+            </label>
+            <label class="setting-row" for="escalatorNameInput">
+              <span class="setting-copy">
+                <span class="setting-label">Escalador</span>
+                <span class="setting-hint">Nombre visible del agente de escalado</span>
+              </span>
+              <input id="escalatorNameInput" class="setting-text" type="text" maxlength="40" autocomplete="off" value="Escalador" />
+            </label>
+            <label class="setting-row" for="saveScope">
+              <span class="setting-copy">
+                <span class="setting-label">Guardar en</span>
+                <span class="setting-hint">Ámbito donde se aplican los nombres</span>
+              </span>
+              <select id="saveScope" class="setting-select">
+                <option value="project" selected>Proyecto</option>
+                <option value="global">Global</option>
+                <option value="memory">Solo esta sesión</option>
+              </select>
+            </label>
+            <div id="teamNamesError" class="form-error hidden" role="alert"></div>
+            <div class="setting-foot">
+              <button id="teamNamesSaveBtn" class="btn-primary" type="submit">Guardar</button>
             </div>
           </form>
         </section>
@@ -204,7 +262,7 @@
   <div id="modelAccountPopover" class="ob-popover hidden" role="dialog" aria-label="Cuentas y modelos">
     <div id="popoverTargetBar" class="ob-target-bar hidden">
       <div class="ob-target-tabs" role="tablist">
-        <button class="ob-target-tab active" data-target="lead" type="button" role="tab" aria-selected="true">Líder</button>
+        <button id="leadTargetTab" class="ob-target-tab active" data-target="lead" type="button" role="tab" aria-selected="true">Líder</button>
         <button class="ob-target-tab" data-target="reviewer" type="button" role="tab" aria-selected="false">Revisor</button>
         <button class="ob-target-tab" data-target="worker_template" type="button" role="tab" aria-selected="false">Workers</button>
       </div>

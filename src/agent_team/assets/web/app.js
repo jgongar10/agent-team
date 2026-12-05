@@ -32,7 +32,24 @@
     ARROW_LEFT_SVG,
     iconForProvider,
     effortFromSpec,
+    displayNameFor: helperDisplayNameFor,
+    DEFAULT_TEAM_NAMES: helperDefaultTeamNames,
   } = window.AgentTeamUI;
+
+  const DEFAULT_TEAM_NAMES =
+    helperDefaultTeamNames && typeof helperDefaultTeamNames === "object"
+      ? helperDefaultTeamNames
+      : { team: "equipo", lead: "Líder", escalator: "Escalador" };
+  const displayNameFor =
+    typeof helperDisplayNameFor === "function"
+      ? helperDisplayNameFor
+      : (agentId, names) => {
+          const key = String(agentId || "").trim();
+          const source = names && typeof names === "object" ? names : DEFAULT_TEAM_NAMES;
+          if (key === "lead") return String(source.lead || DEFAULT_TEAM_NAMES.lead);
+          if (key === "escalator") return String(source.escalator || DEFAULT_TEAM_NAMES.escalator);
+          return null;
+        };
 
   const NEAR_BOTTOM_PX = 80;
   const COMPOSER_MAX_HEIGHT = 180;
@@ -55,8 +72,10 @@
     runStripExpanded: false,
     agents: {},
     workerTemplate: null,
+    teamNames: { ...DEFAULT_TEAM_NAMES },
+    teamNamesLoaded: false,
     teamMessages: [],
-    activeChannel: "team", // "team" | "worker_template" | "agent:<id>"
+    activeChannel: "team", // "team" | "worker_template" | "team_names" | "agent:<id>"
     unreadByChannel: { team: 0 },
     liveStreams: {}, // `${channel}::${agentId}` -> { text }
     liveReasoningByAgent: {}, // agentId -> string
@@ -90,6 +109,7 @@
     settingsBtn: document.getElementById("settingsBtn"),
     usageHoverPopover: document.getElementById("usageHoverPopover"),
     teamChannelBtn: document.getElementById("teamChannelBtn"),
+    teamChannelName: document.getElementById("teamChannelName"),
     teamUnread: document.getElementById("teamUnread"),
     agentSearchInput: document.getElementById("agentSearchInput"),
     baseAgentsList: document.getElementById("baseAgentsList"),
@@ -97,6 +117,8 @@
     taskAgentsCount: document.getElementById("taskAgentsCount"),
     workerTemplateBtn: document.getElementById("workerTemplateBtn"),
     workerTemplateSub: document.getElementById("workerTemplateSub"),
+    teamNamesBtn: document.getElementById("teamNamesBtn"),
+    teamNamesSub: document.getElementById("teamNamesSub"),
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
     resumeRunBtn: document.getElementById("resumeRunBtn"),
@@ -121,6 +143,14 @@
     wtScoutEnabled: document.getElementById("wtScoutEnabled"),
     wtError: document.getElementById("wtError"),
     wtSaveBtn: document.getElementById("wtSaveBtn"),
+    teamNamesPane: document.getElementById("teamNamesPane"),
+    teamNamesForm: document.getElementById("teamNamesForm"),
+    teamNameInput: document.getElementById("teamNameInput"),
+    leadNameInput: document.getElementById("leadNameInput"),
+    escalatorNameInput: document.getElementById("escalatorNameInput"),
+    saveScope: document.getElementById("saveScope"),
+    teamNamesError: document.getElementById("teamNamesError"),
+    teamNamesSaveBtn: document.getElementById("teamNamesSaveBtn"),
     streamContainer: document.getElementById("streamContainer"),
     messageStream: document.getElementById("messageStream"),
     scrollToBottomBtn: document.getElementById("scrollToBottomBtn"),
@@ -155,6 +185,7 @@
     cancelGithubRepoModalBtn: document.getElementById("cancelGithubRepoModalBtn"),
     modelAccountPopover: document.getElementById("modelAccountPopover"),
     popoverTargetBar: document.getElementById("popoverTargetBar"),
+    leadTargetTab: document.getElementById("leadTargetTab"),
     openbotPopoverMount: document.getElementById("openbotPopoverMount"),
     diffModal: document.getElementById("diffModal"),
     diffModalTitle: document.getElementById("diffModalTitle"),
@@ -281,6 +312,77 @@
     }
   }
 
+  // ---------------------------------------------------------------- Team names
+  function unwrapTeamNames(source) {
+    const payload = source && typeof source === "object" ? source : {};
+    if (payload.team_names && typeof payload.team_names === "object") return payload.team_names;
+    if (payload.names && typeof payload.names === "object") return payload.names;
+    if (payload.state && typeof payload.state === "object") {
+      if (payload.state.team_names && typeof payload.state.team_names === "object") {
+        return payload.state.team_names;
+      }
+      if (payload.state.names && typeof payload.state.names === "object") {
+        return payload.state.names;
+      }
+    }
+    return payload;
+  }
+
+  function normalizeTeamNames(source) {
+    const payload = unwrapTeamNames(source);
+    const current = state.teamNames || DEFAULT_TEAM_NAMES;
+    const pick = (raw, fallback) => {
+      if (typeof raw !== "string") return fallback;
+      const value = raw.trim().slice(0, 40);
+      return value || fallback;
+    };
+    return {
+      team: pick(payload.team ?? payload.team_name, current.team || DEFAULT_TEAM_NAMES.team),
+      lead: pick(payload.lead ?? payload.lead_name, current.lead || DEFAULT_TEAM_NAMES.lead),
+      escalator: pick(
+        payload.escalator ?? payload.escalator_name,
+        current.escalator || DEFAULT_TEAM_NAMES.escalator
+      ),
+    };
+  }
+
+  function syncTeamNamesControls() {
+    const names = state.teamNames || DEFAULT_TEAM_NAMES;
+    if (els.teamChannelName) els.teamChannelName.textContent = names.team;
+    if (els.leadTargetTab) els.leadTargetTab.textContent = names.lead;
+    if (els.teamNamesSub) {
+      els.teamNamesSub.textContent = `${names.team} · ${names.lead} · ${names.escalator}`;
+    }
+    if (els.teamNameInput && document.activeElement !== els.teamNameInput) {
+      els.teamNameInput.value = names.team;
+    }
+    if (els.leadNameInput && document.activeElement !== els.leadNameInput) {
+      els.leadNameInput.value = names.lead;
+    }
+    if (els.escalatorNameInput && document.activeElement !== els.escalatorNameInput) {
+      els.escalatorNameInput.value = names.escalator;
+    }
+  }
+
+  function applyTeamNames(source) {
+    state.teamNames = normalizeTeamNames(source);
+    state.teamNamesLoaded = true;
+    syncTeamNamesControls();
+    renderSidebar();
+    renderMessages();
+  }
+
+  async function fetchTeamNames() {
+    try {
+      const res = await fetch("/api/team/names");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      applyTeamNames(data);
+    } catch (_err) {
+      if (!state.teamNamesLoaded) applyTeamNames(DEFAULT_TEAM_NAMES);
+    }
+  }
+
   // ---------------------------------------------------------------- Drawer
   function closeDrawers() {
     if (els.sidebar) els.sidebar.classList.remove("drawer-open");
@@ -320,7 +422,8 @@
 
   function cleanAgentTitle(ag) {
     if (!ag) return "";
-    if (ag.agent_id === "lead") return "Líder";
+    const displayName = displayNameFor(ag.agent_id, state.teamNames);
+    if (displayName) return displayName;
     if (ag.agent_id === "reviewer") return "Revisor";
     const raw = String(ag.label || ag.agent_id || "");
     if (isTaskAgent(ag)) return raw.replace(/^worker\s*·\s*/i, "").trim() || raw;
@@ -407,6 +510,7 @@
   function renderSidebar() {
     const unreadTeam = state.unreadByChannel.team || 0;
     const isTeamActive = state.activeChannel === "team";
+    if (els.teamChannelName) els.teamChannelName.textContent = state.teamNames.team;
     els.teamChannelBtn.classList.toggle("active", isTeamActive);
     if (isTeamActive) els.teamChannelBtn.setAttribute("aria-current", "page");
     else els.teamChannelBtn.removeAttribute("aria-current");
@@ -429,6 +533,13 @@
         const effortTag = eff ? ` · ${EFFORT_LABELS[eff] || eff}` : "";
         els.workerTemplateSub.textContent = `${modelLabel}${effortTag} · ×${wt.max_parallel || 6}`;
       }
+    }
+
+    if (els.teamNamesBtn) {
+      const isNamesActive = state.activeChannel === "team_names";
+      els.teamNamesBtn.classList.toggle("active", isNamesActive);
+      if (isNamesActive) els.teamNamesBtn.setAttribute("aria-current", "page");
+      else els.teamNamesBtn.removeAttribute("aria-current");
     }
 
     const query = state.agentQuery.trim().toLowerCase();
@@ -1053,17 +1164,26 @@
     if (!streamEl) return;
 
     const isTemplate = state.activeChannel === "worker_template";
+    const isNames = state.activeChannel === "team_names";
     const isTeam = state.activeChannel === "team";
 
     els.workerTemplatePane.classList.toggle("hidden", !isTemplate);
-    els.streamContainer.classList.toggle("hidden", isTemplate);
-    els.composerWrap.classList.toggle("hidden", isTemplate);
-    els.memberConfigBar.classList.toggle("hidden", isTeam);
+    els.teamNamesPane.classList.toggle("hidden", !isNames);
+    els.streamContainer.classList.toggle("hidden", isTemplate || isNames);
+    els.composerWrap.classList.toggle("hidden", isTemplate || isNames);
+    els.memberConfigBar.classList.toggle("hidden", isTeam || isNames);
     renderRunStrip();
 
     if (isTemplate) {
       els.chatTitle.textContent = "Plantilla workers";
       els.agentDiffBtn.classList.add("hidden");
+      return;
+    }
+
+    if (isNames) {
+      els.chatTitle.textContent = "Nombres del equipo";
+      els.agentDiffBtn.classList.add("hidden");
+      syncTeamNamesControls();
       return;
     }
 
@@ -1076,12 +1196,13 @@
     state.forceScroll = false;
     const prevTop = streamEl.scrollTop;
 
+    const teamChannelTitle = `# ${state.teamNames.team}`;
     let allMsgs = [];
-    let emptyHeading = "# equipo";
+    let emptyHeading = teamChannelTitle;
     let activeAgent = null;
 
     if (isTeam) {
-      els.chatTitle.textContent = "# equipo";
+      els.chatTitle.textContent = teamChannelTitle;
       els.composerInput.placeholder = "Escribe al equipo…";
       els.agentDiffBtn.classList.add("hidden");
       allMsgs = state.teamMessages;
@@ -1449,6 +1570,11 @@
     Object.values(incomingAgents).forEach((ag) => { ag._etaSnapshotMs = nowMs; });
     state.agents = incomingAgents;
     state.workerTemplate = data.worker_template || null;
+    const incomingTeamNames = data.team_names || data.names;
+    if (incomingTeamNames && typeof incomingTeamNames === "object") {
+      state.teamNames = normalizeTeamNames(incomingTeamNames);
+      state.teamNamesLoaded = true;
+    }
     state.teamMessages = data.team_messages || [];
     state.pendingQueue = Array.isArray(data.pending_queue) ? data.pending_queue : [];
     if (!state.unreadByChannel.team) state.unreadByChannel.team = 0;
@@ -1463,6 +1589,7 @@
       if (!state.agents[aid]) state.activeChannel = "team";
     }
 
+    syncTeamNamesControls();
     renderSidebar();
     renderMessages();
     renderQueueTray();
@@ -2610,6 +2737,10 @@
     handle("run_auto_merge_failed", handleRunAutoMergeFailed);
     handle("run_auto_pushed", handleRunAutoPushed);
     handle("run_auto_push_failed", handleRunAutoPushFailed);
+
+    handle("team_names_updated", (p) => {
+      applyTeamNames(p);
+    });
 
     handle("config_updated", () => {
       modelsState.configView = null;
@@ -4062,8 +4193,8 @@
 
   async function hydrateActiveConfigSurface(force = false) {
     const channel = state.activeChannel;
-    if (channel === "team") {
-      modelsState.loadedChannel = "team";
+    if (channel === "team" || channel === "team_names") {
+      modelsState.loadedChannel = channel;
       return;
     }
     if (!force && modelsState.loadedChannel === channel) return;
@@ -4154,8 +4285,51 @@
     }
   }
 
+  async function submitTeamNames(ev) {
+    ev.preventDefault();
+    if (els.teamNamesError) {
+      els.teamNamesError.textContent = "";
+      els.teamNamesError.classList.add("hidden");
+    }
+    if (els.teamNamesSaveBtn) els.teamNamesSaveBtn.disabled = true;
+    try {
+      const payload = {
+        team: String(els.teamNameInput.value || "").trim(),
+        lead: String(els.leadNameInput.value || "").trim(),
+        escalator: String(els.escalatorNameInput.value || "").trim(),
+        save_scope: String(els.saveScope.value || "project"),
+      };
+      const res = await fetch("/api/team/names", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      applyTeamNames(data);
+      const scope = String(data.save_scope || payload.save_scope);
+      const scopeLabel =
+        scope === "project" ? "proyecto" : scope === "global" ? "global" : "esta sesión";
+      const savedPath = String(data.saved_path || "").trim();
+      toast(
+        savedPath
+          ? `Nombres del equipo guardados en ${savedPath}`
+          : `Nombres del equipo actualizados (${scopeLabel})`,
+        "success"
+      );
+    } catch (err) {
+      if (els.teamNamesError) {
+        els.teamNamesError.textContent = err.message || String(err);
+        els.teamNamesError.classList.remove("hidden");
+      }
+    } finally {
+      if (els.teamNamesSaveBtn) els.teamNamesSaveBtn.disabled = false;
+    }
+  }
+
   // Event wiring for OpenBot Model & Account Picker
   on(els.workerTemplateBtn, "click", () => selectChannel("worker_template"));
+  on(els.teamNamesBtn, "click", () => selectChannel("team_names"));
 
   on(els.memberModelPickerBtn, "click", () => {
     const targetId = activeConfigTargetId();
@@ -4231,6 +4405,7 @@
 
   on(els.memberRevPolicySelect, "change", applyReviewerInlinePolicy);
   on(els.workerTemplateForm, "submit", submitWorkerTemplatePolicies);
+  on(els.teamNamesForm, "submit", submitTeamNames);
 
   on(document, "mousedown", (ev) => {
     const target = ev.target;
@@ -4296,6 +4471,8 @@
   });
 
   initMultimodalComposer();
+
+  fetchTeamNames();
 
   fetchState()
     .catch((err) => { console.error(err); toast("No se pudo cargar el estado inicial", "error"); })
