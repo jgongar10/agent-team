@@ -11,12 +11,14 @@ import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 from agent_team.adapters.base import AdapterError, AgentAdapter, AgentRequest, AgentResponse
+from agent_team.gemini_catalog import gemini_efforts
 from agent_team.prompts import OutputParseError, extract_json_object
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -411,6 +413,23 @@ class HTTPAdapter(AgentAdapter):
             return True
         return "generativelanguage.googleapis.com" in api_base and "/openai" not in api_base
 
+    def _is_gemini_compatible(self, api_base: str) -> bool:
+        """Detect the Gemini OpenAI-compatible endpoint, not arbitrary proxies."""
+        if self.spec.preset == "gemini":
+            return True
+        try:
+            parsed = urllib.parse.urlsplit(api_base)
+        except ValueError:
+            return False
+        return (
+            parsed.hostname == "generativelanguage.googleapis.com"
+            and parsed.path.rstrip("/").lower().endswith("/openai")
+        )
+
+    def _gemini_effort(self) -> str:
+        effort = (self.spec.reasoning_effort or "").strip().lower()
+        return effort if effort in gemini_efforts(self.spec.model) else ""
+
     def _gemini_generate_content_url(self, api_base: str) -> str:
         base = api_base.rstrip("/")
         if base.lower().endswith("/openai"):
@@ -470,6 +489,9 @@ class HTTPAdapter(AgentAdapter):
             generation_config: dict[str, Any] = {"maxOutputTokens": self.spec.max_tokens}
             if self.spec.temperature is not None:
                 generation_config["temperature"] = self.spec.temperature
+            effort = self._gemini_effort()
+            if effort:
+                generation_config["thinkingConfig"] = {"thinkingLevel": effort.upper()}
             body["generationConfig"] = generation_config
             return url, headers, body
 
@@ -518,8 +540,9 @@ class HTTPAdapter(AgentAdapter):
             "max_tokens": self.spec.max_tokens,
             "messages": full_msgs,
         }
-        if self.spec.reasoning_effort:
-            body["reasoning_effort"] = self.spec.reasoning_effort
+        effort = self._gemini_effort() if self._is_gemini_compatible(api_base) else self.spec.reasoning_effort
+        if effort:
+            body["reasoning_effort"] = effort
         if self.spec.temperature is not None:
             body["temperature"] = self.spec.temperature
         if stream:

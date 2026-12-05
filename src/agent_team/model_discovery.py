@@ -10,10 +10,17 @@ import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from agent_team.config import HTTP_PRESETS
+from agent_team.gemini_catalog import gemini_efforts, native_gemini_catalog
 from agent_team.opencode_relay import OpenCodeRelayClient
+from agent_team.opencode_catalog import (
+    is_opencode_model_id,
+    parse_opencode_verbose_output,
+    read_opencode_daemon_catalog,
+)
 
 _EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<effort>low|medium|high|xhigh|max)$", re.IGNORECASE)
 _EFFORT_LABEL_RE = re.compile(r"\s*\((?:low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
@@ -27,6 +34,7 @@ class ModelOption:
 
     id: str
     label: str = ""
+    efforts: tuple[str, ...] = ()
 
     def display(self) -> str:
         if self.label and self.label != self.id:
@@ -113,7 +121,7 @@ def parse_agy_models_output(output: str) -> list[ModelOption]:
             parts = line.split(None, 1)
             slug = parts[0].strip()
             label = parts[1].strip() if len(parts) > 1 else ""
-        if slug and not slug.startswith("-") and slug not in seen:
+        if re.fullmatch(r"[a-z0-9][a-z0-9._:-]*", slug) and slug not in seen:
             seen.add(slug)
             models.append(ModelOption(id=slug, label=label))
     return models
@@ -125,7 +133,7 @@ def parse_opencode_models_output(output: str) -> list[ModelOption]:
     seen: set[str] = set()
     for raw_line in output.splitlines():
         line = raw_line.strip()
-        if not line or " " in line or "/" not in line:
+        if not is_opencode_model_id(line):
             continue
         if line not in seen:
             seen.add(line)
@@ -156,6 +164,7 @@ def _run_quick_cmd(
     argv: list[str],
     timeout: float = 8.0,
     extra_env: dict[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> str:
     if not shutil.which(argv[0]):
         return ""
@@ -169,6 +178,7 @@ def _run_quick_cmd(
             capture_output=True,
             timeout=timeout,
             env=env,
+            cwd=cwd,
             check=False,
         )
         if proc.returncode != 0:
@@ -218,35 +228,75 @@ def discover_models(
     api_style: str = "openai",
     allow_network: bool = True,
     extra_env: dict[str, str] | None = None,
+    directory: Path | None = None,
 ) -> tuple[list[ModelOption], str]:
     """Return (models, source_label) discovered live or from curated fallbacks."""
     if adapter == "cli":
-        if preset == "antigravity":
+        if preset in ("antigravity", "agy", "gemini"):
+            agy_cmd = ["agy", "models"]
+            agy_env = dict(extra_env or {})
+            if agy_env.get("AGENT_TEAM_AGY_MODEL_PROVIDER") == "gemini":
+                agy_cmd[1:1] = ["--settings", '{"modelProvider":"gemini"}']
+                key = os.environ.get(api_key_env or "GEMINI_API_KEY", "").strip()
+                if not key:
+                    return [], "Cuenta Gemini sin clave"
+                agy_env["GEMINI_API_KEY"] = key
             live = parse_agy_models_output(
-                _run_quick_cmd(["agy", "models"], timeout=8.0, extra_env=extra_env)
+                _run_quick_cmd(agy_cmd, timeout=8.0, extra_env=agy_env, cwd=directory)
             )
-            if live:
-                return live, "agy models"
-        elif preset == "opencode":
-            oc_cmd = ["opencode", "models"]
-            if extra_env and extra_env.get("XDG_CONFIG_HOME"):
-                oc_cmd = ["opencode", "--standalone", "models"]
-            oc_env = dict(extra_env) if extra_env else {}
+            return (live, "agy models") if live else ([], "Catálogo de Antigravity no disponible")
+        if preset == "opencode":
+            oc_env = dict(extra_env or {})
+            isolated = bool(oc_env.get("XDG_CONFIG_HOME"))
             relay = OpenCodeRelayClient()
-            if relay.is_active():
-                merged_env = dict(os.environ)
-                merged_env.update(oc_env)
-                oc_cmd, prep_env = relay.prepare_env_and_argv(oc_cmd, merged_env)
-                if "PATH" in prep_env:
-                    oc_env["PATH"] = prep_env["PATH"]
-            live = parse_opencode_models_output(
-                _run_quick_cmd(oc_cmd, timeout=8.0, extra_env=oc_env or None)
-            )
-            if live:
-                return live, "opencode models"
+
+            def run_opencode(*args: str, timeout: float = 8.0) -> str:
+                argv = ["opencode", *(["--standalone"] if isolated else []), *args]
+                final_env = dict(oc_env)
+                if relay.is_active():
+                    merged_env = {**os.environ, **final_env}
+                    argv, prepared_env = relay.prepare_env_and_argv(argv, merged_env)
+                    final_env.update(prepared_env)
+                return _run_quick_cmd(argv, timeout=timeout, extra_env=final_env or None, cwd=directory)
+
+            output = run_opencode("models")
+            live = parse_opencode_models_output(output)
+            if not live:
+                return [], "Catálogo de OpenCode no disponible"
+            details = {}
+            if not isolated and allow_network:
+                details = read_opencode_daemon_catalog(
+                    run_opencode("service", "status", timeout=2.5),
+                    env={**os.environ, **oc_env},
+                    directory=directory or Path.cwd(),
+                )
+            if not details:
+                # CLI v1 implemented --verbose, v2 instead exposes /api/model.
+                details = parse_opencode_verbose_output(
+                    run_opencode("models", "--verbose", timeout=4.0)
+                )
+            # The CLI (including its relay and account context) decides which
+            # IDs are offered. The metadata only enriches those same IDs.
+            return [
+                ModelOption(model.id, details[model.id][0], details[model.id][1])
+                if model.id in details else model
+                for model in live
+            ], "opencode models"
 
         curated = list(CURATED_CLI_MODELS.get(preset or "", []))
         return curated, "sugeridos"
+
+    if adapter == "http" and preset == "gemini":
+        key = os.environ.get(api_key_env or "GEMINI_API_KEY", "").strip()
+        if not allow_network or not api_base or not key:
+            return [], "Catálogo de Gemini no disponible"
+        entries = native_gemini_catalog(api_base, key)
+        if not entries:
+            return [], "Catálogo de Gemini no disponible"
+        return [
+            ModelOption(model_id, label, gemini_efforts(model_id))
+            for model_id, label in entries
+        ], "Gemini API /models"
 
     if adapter == "http":
         if preset == "ollama":
@@ -285,6 +335,7 @@ def group_models_for_picker(
     preset_norm = (preset or "").strip().lower()
     collapse_efforts = preset_norm == "antigravity"
     is_opencode = preset_norm == "opencode"
+    restricted_effort = preset_norm in ("opencode", "antigravity", "gemini")
     groups: list[dict[str, Any]] = []
     by_key: dict[str, dict[str, Any]] = {}
 
@@ -316,7 +367,7 @@ def group_models_for_picker(
                     "sub": provider_prefix,
                     "default_id": item.id,
                     "variants": {},
-                    "efforts": [],
+                    "efforts": list(item.efforts),
                 }
             )
         else:
@@ -328,7 +379,7 @@ def group_models_for_picker(
                     "sub": item.id if display_label != item.id else "",
                     "default_id": item.id,
                     "variants": {},
-                    "efforts": [],
+                    "efforts": list(item.efforts),
                 }
             )
 
@@ -341,6 +392,8 @@ def group_models_for_picker(
                     entry["default_id"] = variants[pref]
                     break
             entry.setdefault("sub", "")
+        if restricted_effort:
+            entry["efforts"] = [""] + [effort for effort in entry["efforts"] if effort]
 
     if is_opencode:
         # Put native opencode/* models first (free models at top), then google, ollama, and others

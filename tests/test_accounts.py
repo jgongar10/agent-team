@@ -30,13 +30,13 @@ class AccountsAndGroupingTests(unittest.TestCase):
         ]
         grouped = group_models_for_picker(raw, preset="antigravity")
         self.assertEqual([g["label"] for g in grouped], ["Gemini 4 Neon", "Orchestrator (Neon)", "Claude Opus 5.5"])
-        self.assertEqual(grouped[0]["efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(grouped[0]["efforts"], ["", "low", "medium", "high", "xhigh"])
         self.assertEqual(grouped[0]["default_id"], "gemini-4-neon-high")
         self.assertEqual(grouped[0]["variants"]["xhigh"], "gemini-4-neon-xhigh")
         # Orchestrator has no effort suffix -> stays single row
         self.assertEqual(grouped[1]["default_id"], "gemini-pro-orchestrator-neon")
-        self.assertEqual(grouped[1]["efforts"], [])
-        self.assertEqual(grouped[2]["efforts"], ["low", "high"])
+        self.assertEqual(grouped[1]["efforts"], [""])
+        self.assertEqual(grouped[2]["efforts"], ["", "low", "high"])
         self.assertEqual(grouped[2]["default_id"], "claude-opus-5-5-high")
 
         # Non-antigravity presets do not strip hyphens

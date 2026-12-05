@@ -421,6 +421,7 @@
 
   const EFFORT_LABELS = {
     "": "Auto",
+    minimal: "Mínimo",
     low: "Bajo",
     medium: "Medio",
     high: "Alto",
@@ -428,6 +429,101 @@
     max: "Máximo",
   };
   const ALL_EFFORTS = ["", "low", "medium", "high", "xhigh", "max"];
+
+  const DISCOVERED_EFFORT_PRESETS = new Set(["opencode", "gemini", "antigravity"]);
+
+  function pickerPreset(account) {
+    return String(account?.preset || "").trim().toLowerCase();
+  }
+
+  function pickerEffortLabel(effort) {
+    return Object.prototype.hasOwnProperty.call(EFFORT_LABELS, effort) ? EFFORT_LABELS[effort] : effort;
+  }
+
+  function pickerRequiresDiscovery(account) {
+    return DISCOVERED_EFFORT_PRESETS.has(pickerPreset(account));
+  }
+
+  function pickerVariantId(group, effort) {
+    const variants = group?.variants || {};
+    const id = Object.prototype.hasOwnProperty.call(variants, effort) ? variants[effort] : "";
+    return typeof id === "string" ? id.trim() : "";
+  }
+
+  function pickerAvailableEfforts(account, group) {
+    if (!account || account.adapter === "mock") return [""];
+    const advertised = Array.isArray(group?.efforts) ? group.efforts : [];
+    if (!pickerRequiresDiscovery(account)) {
+      return advertised.length ? advertised : ALL_EFFORTS;
+    }
+    const explicit = advertised.filter((effort) => typeof effort === "string" && effort.trim());
+    if (pickerPreset(account) === "antigravity") {
+      // The variant map, not a suffix guess or the generic menu, proves those IDs exist.
+      const variants = Object.keys(group?.variants || {}).filter((effort) => effort && pickerVariantId(group, effort));
+      return ["", ...new Set([...explicit.filter((effort) => variants.includes(effort)), ...variants])];
+    }
+    return ["", ...new Set(explicit)];
+  }
+
+  function pickerGroupForModel(account, rows, modelId) {
+    const model = String(modelId || "").trim();
+    const same = rows.find((row) =>
+      row.default_id === model || Object.values(row.variants || {}).includes(model)
+    ) || rows.find((row) => row.key === model);
+    if (same || pickerPreset(account) !== "opencode") return same || null;
+    const hash = model.lastIndexOf("#");
+    if (hash < 1) return null;
+    const baseId = model.slice(0, hash);
+    return rows.find((row) => row.default_id === baseId) || null;
+  }
+
+  function pickerEffortForSpec(account, group, spec) {
+    if (!pickerRequiresDiscovery(account)) return effortFromSpec(spec?.model, spec?.reasoning_effort);
+    const stored = String(spec?.reasoning_effort || "").trim();
+    if (stored) {
+      return pickerAvailableEfforts(account, group).includes(stored) ? stored : "";
+    }
+    const model = String(spec?.model || "").trim();
+    if (pickerPreset(account) === "opencode" && group?.default_id && model.startsWith(`${group.default_id}#`)) {
+      const legacy = model.slice(group.default_id.length + 1);
+      return pickerAvailableEfforts(account, group).includes(legacy) ? legacy : "";
+    }
+    // A non-default ID from an old Antigravity config can still identify a real variant.
+    // The default ID plus a blank effort must remain Auto, even if its ID has a suffix.
+    if (pickerPreset(account) === "antigravity" && spec?.model && spec.model !== group?.default_id) {
+      return pickerAvailableEfforts(account, group).find((effort) =>
+        effort && pickerVariantId(group, effort) === spec.model
+      ) || "";
+    }
+    return "";
+  }
+
+  function pickerResolveSelection(account, group, customId, requestedEffort) {
+    const effort = String(requestedEffort || "").trim();
+    const available = pickerAvailableEfforts(account, group);
+    const resolved = available.includes(effort) ? effort : "";
+    if (!group) {
+      return { model: String(customId || "").trim(), reasoning_effort: resolved };
+    }
+    if (pickerPreset(account) === "antigravity") {
+      const variant = resolved && pickerVariantId(group, resolved);
+      return {
+        model: variant || group.default_id,
+        reasoning_effort: variant ? resolved : "",
+      };
+    }
+    if (pickerRequiresDiscovery(account)) {
+      return { model: group.default_id, reasoning_effort: resolved };
+    }
+    if (Object.keys(group.variants || {}).length) {
+      const variant = pickerVariantId(group, effort);
+      return {
+        model: variant || group.default_id,
+        reasoning_effort: variant ? effort : effortFromSpec(group.default_id, ""),
+      };
+    }
+    return { model: group.default_id, reasoning_effort: effort };
+  }
   const CHEVRON_UD_SVG =
     '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 6 8 3 11 6"/><polyline points="5 10 8 13 11 10"/></svg>';
   const CHEVRON_RIGHT_SVG =
@@ -1057,6 +1153,12 @@
     PROVIDER_ICONS,
     EFFORT_LABELS,
     ALL_EFFORTS,
+    pickerRequiresDiscovery,
+    pickerEffortLabel,
+    pickerAvailableEfforts,
+    pickerGroupForModel,
+    pickerEffortForSpec,
+    pickerResolveSelection,
     CHEVRON_UD_SVG,
     CHEVRON_RIGHT_SVG,
     REFRESH_SVG,

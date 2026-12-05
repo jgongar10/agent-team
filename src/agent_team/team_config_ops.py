@@ -181,7 +181,7 @@ def build_tier_agent(
     adapter = str(raw.get("adapter") or overlay.get("adapter") or "cli").strip().lower()
     preset = str(raw.get("preset") or overlay.get("preset") or "").strip().lower() or None
     model = str(raw.get("model", "")).strip() or None
-    reasoning_effort = str(raw.get("reasoning_effort", "")).strip().lower() or None
+    reasoning_effort = str(raw.get("reasoning_effort", "")).strip() or None
     env_overlay = dict(overlay.get("env", {})) if isinstance(overlay.get("env"), dict) else {}
 
     if adapter == "mock":

@@ -114,7 +114,7 @@ class LatencyAndVerifierTests(unittest.TestCase):
                 self.assertEqual(seen_sessions, [None, "sess-1", "stale-session", None])
                 self.assertEqual(hub.agents["lead"].session_id, "sess-4")
 
-    def test_scout_caps_worker_reasoning_effort_to_low(self) -> None:
+    def test_scout_uses_provider_default_instead_of_guessing_effort(self) -> None:
         captured_specs: list[AgentSpec] = []
 
         class FakeScoutAdapter(AgentAdapter):
@@ -153,7 +153,7 @@ class LatencyAndVerifierTests(unittest.TestCase):
 
             self.assertEqual(summary, "Resumen compacto.")
             self.assertEqual(len(captured_specs), 1)
-            self.assertEqual(captured_specs[0].reasoning_effort, "low")
+            self.assertIsNone(captured_specs[0].reasoning_effort)
             # Original configured worker spec stays untouched for code implementation tasks
             self.assertEqual(cfg.agents["worker_cli"].reasoning_effort, "max")
 

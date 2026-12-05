@@ -23,7 +23,12 @@
     taskChipClass,
     planProgress,
     EFFORT_LABELS,
-    ALL_EFFORTS,
+    pickerRequiresDiscovery,
+    pickerEffortLabel,
+    pickerAvailableEfforts,
+    pickerGroupForModel,
+    pickerEffortForSpec,
+    pickerResolveSelection,
     CHEVRON_UD_SVG,
     CHEVRON_RIGHT_SVG,
     REFRESH_SVG,
@@ -3107,6 +3112,7 @@
       state.runStripExpanded = false;
       state.activeChannel = "team";
       state.unreadByChannel = { team: 0 };
+      modelsState.discovered = {};
       clearAgentActivity();
       fetchState().catch(() => {}).then(() => connectSSE());
     });
@@ -3121,6 +3127,7 @@
     state.runStripExpanded = false;
     state.activeChannel = "team";
     state.unreadByChannel = { team: 0 };
+    modelsState.discovered = {};
     clearAgentActivity();
     if (nextState) {
       applyState(nextState);
@@ -3607,6 +3614,7 @@
     if (!forceRefresh && modelsState.discovered[acc.id]) {
       return modelsState.discovered[acc.id];
     }
+    const projectAtRequest = state.repoRoot;
     const qs = new URLSearchParams({
       adapter: acc.adapter || "cli",
       preset: acc.preset || "",
@@ -3615,7 +3623,7 @@
     });
     const res = await fetch(`/api/models/discover?${qs.toString()}`);
     const data = await res.json();
-    if (res.ok) {
+    if (res.ok && state.repoRoot === projectAtRequest) {
       modelsState.discovered[acc.id] = data;
       return data;
     }
@@ -3748,12 +3756,7 @@
           ? spec.account_id === acc.id
           : (spec.adapter === acc.adapter && (spec.preset || "") === (acc.preset || ""));
       if (!sameAccount) return null;
-      const curModel = String(spec.model || "").trim();
-      for (const g of grouped) {
-        if (g.default_id === curModel || g.key === curModel) return g;
-        if (g.variants && Object.values(g.variants).includes(curModel)) return g;
-      }
-      return null;
+      return pickerGroupForModel(acc, grouped, spec.model);
     }
 
     function renderRail() {
@@ -3918,23 +3921,16 @@
     function renderEffortFooter(acc, selectedGroup) {
       const spec = activeSpec();
       const selEl = picker.dom.effortSelect;
-      if (!acc || acc.adapter === "mock") {
-        selEl.innerHTML = '<option value="">Auto</option>';
-        selEl.disabled = true;
-        return;
-      }
-      selEl.disabled = false;
-      const availableEfforts =
-        selectedGroup && Array.isArray(selectedGroup.efforts) && selectedGroup.efforts.length
-          ? selectedGroup.efforts
-          : ALL_EFFORTS;
-      const curEffort = effortFromSpec(spec.model, spec.reasoning_effort);
+      const discoveredOnly = pickerRequiresDiscovery(acc);
+      const availableEfforts = pickerAvailableEfforts(acc, selectedGroup);
+      const curEffort = pickerEffortForSpec(acc, selectedGroup, spec);
+      selEl.disabled = !acc || acc.adapter === "mock" || (discoveredOnly && availableEfforts.length === 1);
       selEl.innerHTML = availableEfforts
-        .map((val) => `<option value="${esc(val)}">${esc(EFFORT_LABELS[val] || val)}</option>`)
+        .map((val) => `<option value="${esc(val)}">${esc(pickerEffortLabel(val))}</option>`)
         .join("");
       if (availableEfforts.includes(curEffort)) {
         selEl.value = curEffort;
-      } else if (availableEfforts.includes("high")) {
+      } else if (!discoveredOnly && availableEfforts.includes("high")) {
         selEl.value = "high";
       } else {
         selEl.value = availableEfforts[0] || "";
@@ -4009,9 +4005,9 @@
           </button>`);
       }
 
-      // Allow selecting typed manual model ID cleanly if user typed something custom
+      // Retain manual IDs for providers without model-specific discovery requirements.
       const trimmedRaw = picker.searchQuery.trim();
-      if (trimmedRaw && acc.adapter !== "mock" && !filtered.some((g) => g.default_id === trimmedRaw || g.key === trimmedRaw)) {
+      if (trimmedRaw && acc.adapter !== "mock" && !pickerRequiresDiscovery(acc) && !filtered.some((g) => g.default_id === trimmedRaw || g.key === trimmedRaw)) {
         rows.push(`
           <button class="ob-model-row" data-custom-id="${esc(trimmedRaw)}" type="button" role="radio" aria-checked="false">
             <span class="ob-radio" aria-hidden="true"></span>
@@ -4034,34 +4030,20 @@
         btn.addEventListener("click", () => {
           const gKey = btn.dataset.groupKey;
           const customId = btn.dataset.customId;
-          const chosenEffort = String(picker.dom.effortSelect.value || "").trim();
-          let resolvedModel = customId !== undefined ? customId : "";
-          let resolvedEffort = chosenEffort;
-
-          if (gKey !== undefined) {
-            const g = grouped.find((item) => item.key === gKey);
-            if (g) {
-              if (g.variants && Object.keys(g.variants).length) {
-                if (chosenEffort && g.variants[chosenEffort]) {
-                  resolvedModel = g.variants[chosenEffort];
-                  resolvedEffort = chosenEffort;
-                } else {
-                  resolvedModel = g.default_id;
-                  resolvedEffort = effortFromSpec(g.default_id, "");
-                }
-              } else {
-                resolvedModel = g.default_id;
-              }
-            }
-          }
+          const group = gKey === undefined ? null : grouped.find((g) => g.key === gKey);
+          if (!group && customId === undefined) return;
+          const fromDifferentModel = group !== selectedGroup;
+          const chosenEffort = pickerRequiresDiscovery(acc) && fromDifferentModel
+            ? ""
+            : picker.dom.effortSelect.value;
+          const selection = pickerResolveSelection(acc, group, customId, chosenEffort);
 
           if (opts.onApply) {
             opts.onApply({
               account_id: acc.id,
               adapter: acc.adapter,
               preset: acc.preset,
-              model: resolvedModel,
-              reasoning_effort: resolvedEffort,
+              ...selection,
               api_base: acc.api_base || "",
               api_key_env: acc.api_key_env || "",
             });
@@ -4405,24 +4387,27 @@
       const entry = modelsState.discovered[acc.id];
       const grouped = entry && Array.isArray(entry.grouped_models) ? entry.grouped_models : [];
       const selectedGroup = matchSelectedGroup(acc, grouped, spec);
-      let modelToSend = String(spec.model || "").trim();
-      if (selectedGroup && selectedGroup.variants && Object.keys(selectedGroup.variants).length) {
-        modelToSend = selectedGroup.variants[newEffort] || selectedGroup.default_id;
-      } else if (!selectedGroup) {
-        // Effort changed on a different account than currently active -> pick its first model or wait
+      if (!selectedGroup) {
         const sameAcc =
           spec.account_id
             ? spec.account_id === acc.id
             : (spec.adapter === acc.adapter && (spec.preset || "") === (acc.preset || ""));
-        if (!sameAcc) return;
+        if (!sameAcc || pickerRequiresDiscovery(acc)) return;
       }
+      const selection = pickerRequiresDiscovery(acc)
+        ? pickerResolveSelection(acc, selectedGroup, spec.model, newEffort)
+        : {
+          model: Object.keys(selectedGroup?.variants || {}).length
+            ? selectedGroup.variants[newEffort] || selectedGroup.default_id
+            : String(spec.model || "").trim(),
+          reasoning_effort: newEffort,
+        };
       if (opts.onApply) {
         opts.onApply({
           account_id: acc.id,
           adapter: acc.adapter,
           preset: acc.preset,
-          model: modelToSend,
-          reasoning_effort: newEffort,
+          ...selection,
           api_base: acc.api_base || "",
           api_key_env: acc.api_key_env || "",
         });
@@ -4499,7 +4484,7 @@
       syncAllPickers();
       const targetName = targetId === "worker_template" ? "Plantilla workers" : `@${targetId}`;
       const prettyModel = cleanModelDisplayName(selection.model);
-      const eff = selection.reasoning_effort ? ` (${EFFORT_LABELS[selection.reasoning_effort] || selection.reasoning_effort})` : "";
+      const eff = selection.reasoning_effort ? ` (${pickerEffortLabel(selection.reasoning_effort)})` : "";
       toast(`${targetName} → ${prettyModel}${eff}`, "success");
     } catch (err) {
       toast(`No se pudo aplicar: ${err.message || err}`, "error");
@@ -4643,11 +4628,19 @@
 
     const iconKey = (acc && (acc.icon || acc.provider)) || spec.preset || fallbackPreset;
     els.memberTriggerIcon.innerHTML = iconForProvider(iconKey);
-    els.memberTriggerModel.textContent = cleanModelDisplayName(spec.model || fallbackModel);
+    const model = spec.model ?? fallbackModel;
+    const effort = spec.reasoning_effort ?? fallbackEff;
+    const effortAccount = { preset: spec.preset || fallbackPreset };
+    const discoveredOnly = pickerRequiresDiscovery(effortAccount);
+    const rows = acc ? modelsState.discovered[acc.id]?.grouped_models : null;
+    const group = discoveredOnly && Array.isArray(rows)
+      ? pickerGroupForModel(effortAccount, rows, model)
+      : null;
+    els.memberTriggerModel.textContent = group?.label || cleanModelDisplayName(model);
 
-    const eff = effortFromSpec(spec.model || fallbackModel, spec.reasoning_effort || fallbackEff);
-    if (eff) {
-      els.memberTriggerEffort.textContent = EFFORT_LABELS[eff] || eff;
+    const eff = pickerEffortForSpec(effortAccount, group, { model, reasoning_effort: effort });
+    if (eff || discoveredOnly) {
+      els.memberTriggerEffort.textContent = pickerEffortLabel(eff);
       els.memberTriggerEffort.classList.remove("hidden");
     } else {
       els.memberTriggerEffort.classList.add("hidden");

@@ -38,6 +38,157 @@ class UsageUiHelperBehaviorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         return json.loads(proc.stdout)
 
+    def test_discovered_model_efforts_and_payloads(self) -> None:
+        actual = self._eval("""(() => {
+            const opencode = {preset:"opencode",adapter:"cli"};
+            const gemini = {preset:"gemini",adapter:"http"};
+            const ag = {preset:"antigravity",adapter:"cli"};
+            const codex = {preset:"codex",adapter:"cli"};
+            const openRow = {key:"provider/model",default_id:"provider/model",
+                             efforts:["", "High", "Deep-Review"],variants:{}};
+            const gemRow = {default_id:"gemini-model",efforts:["", "minimal", "high"],variants:{}};
+            const agRow = {key:"model",default_id:"model-high",
+                           efforts:["", "high", "medium", "max"],
+                           variants:{high:"model-high",medium:"model-medium",fake:""}};
+            const fixed = {default_id:"fixed-high",efforts:["", "high"],variants:{}};
+            const rows = [openRow];
+            const legacyRow = h.pickerGroupForModel(opencode, rows, "provider/model#Deep-Review");
+            const unknownRow = h.pickerGroupForModel(opencode, rows, "provider/missing#Deep-Review");
+            return {
+              unknown: [opencode, gemini, ag].map((a) => h.pickerAvailableEfforts(a, null)),
+              open: h.pickerAvailableEfforts(opencode, openRow),
+              gem: h.pickerAvailableEfforts(gemini, gemRow),
+              ag: h.pickerAvailableEfforts(ag, agRow),
+              fixed: h.pickerAvailableEfforts(ag, fixed),
+              codex: h.pickerAvailableEfforts(codex, null),
+              openLegacy: h.pickerEffortForSpec(opencode, legacyRow, {model:"provider/model#Deep-Review"}),
+              unknownLegacy: unknownRow,
+              openStale: h.pickerEffortForSpec(opencode, openRow, {model:"provider/model", reasoning_effort:"high"}),
+              staleLegacy: h.pickerEffortForSpec(opencode, openRow, {model:"provider/model#Removed"}),
+              agDefault: h.pickerEffortForSpec(ag, agRow, {model:"model-high",reasoning_effort:""}),
+              agWithoutEffort: h.pickerEffortForSpec(ag, agRow, {model:"model-medium"}),
+              agStale: h.pickerEffortForSpec(ag, agRow, {model:"model-medium",reasoning_effort:"max"}),
+              fixedShown: h.pickerEffortForSpec(ag, fixed, {model:"fixed-high"}),
+              selected: [
+                h.pickerResolveSelection(opencode, openRow, "", "Deep-Review"),
+                h.pickerResolveSelection(gemini, gemRow, "", "minimal"),
+                h.pickerResolveSelection(ag, agRow, "", "medium"),
+                h.pickerResolveSelection(ag, agRow, "", ""),
+                h.pickerResolveSelection(ag, agRow, "", "max"),
+                h.pickerResolveSelection(ag, fixed, "", "high"),
+              ],
+            };
+        })()""")
+        self.assertEqual(actual, {
+            "unknown": [[""], [""], [""]],
+            "open": ["", "High", "Deep-Review"],
+            "gem": ["", "minimal", "high"],
+            "ag": ["", "high", "medium"],
+            "fixed": [""],
+            "codex": ["", "low", "medium", "high", "xhigh", "max"],
+            "openLegacy": "Deep-Review",
+            "unknownLegacy": None,
+            "openStale": "",
+            "staleLegacy": "",
+            "agDefault": "",
+            "agWithoutEffort": "medium",
+            "agStale": "",
+            "fixedShown": "",
+            "selected": [
+                {"model": "provider/model", "reasoning_effort": "Deep-Review"},
+                {"model": "gemini-model", "reasoning_effort": "minimal"},
+                {"model": "model-medium", "reasoning_effort": "medium"},
+                {"model": "model-high", "reasoning_effort": ""},
+                {"model": "model-high", "reasoning_effort": ""},
+                {"model": "fixed-high", "reasoning_effort": ""},
+            ],
+        })
+
+    def test_picker_refresh_search_click_and_effort_change_use_actual_model_rows(self) -> None:
+        actual = self._eval(r"""(() => {
+            const app = require("node:fs").readFileSync(data, "utf8");
+            const start = app.indexOf("  function createOpenBotPicker(");
+            const end = app.indexOf("  // Apply model/account/effort", start);
+            const pickerFactory = new Function(
+                ...Object.keys(h), "modelsState", "findAccountBySpec", "on",
+                app.slice(start, end) + "\nreturn createOpenBotPicker;"
+            );
+            class Element {
+                constructor(dataset = {}) {
+                    this.dataset = dataset;
+                    this.children = new Map();
+                    this.listeners = new Map();
+                    this.classList = {toggle(){},add(){},remove(){}};
+                    this.value = "";
+                    this.disabled = false;
+                    this.html = "";
+                }
+                set innerHTML(html) { this.html = html; this.children.clear(); }
+                get innerHTML() { return this.html; }
+                querySelector(selector) {
+                    if (!this.children.has(selector)) this.children.set(selector, new Element());
+                    return this.children.get(selector);
+                }
+                querySelectorAll(selector) {
+                    if (selector !== ".ob-model-row") return [];
+                    if (!this.modelRows || this.modelRowsHtml !== this.html) {
+                      this.modelRowsHtml = this.html;
+                      this.modelRows = [...this.html.matchAll(/data-(group-key|custom-id)="([^"]*)"/g)]
+                        .map((m) => new Element({[m[1] === "group-key" ? "groupKey" : "customId"]:m[2]}));
+                    }
+                    return this.modelRows;
+                }
+                addEventListener(event, cb) { this.listeners.set(event, cb); }
+                fire(event) { this.listeners.get(event)?.(); }
+            }
+            const acc = {id:"account",preset:"opencode",provider:"opencode",adapter:"cli",authenticated:true};
+            const mount = new Element();
+            const payloads = [];
+            const server = { accounts:[acc], discovered: {} };
+            const on = (el, event, cb) => el.addEventListener(event, cb);
+            const createPicker = pickerFactory(...Object.values(h), server, () => acc, on);
+            let spec = {account_id:acc.id,model:"provider/first#Deep-Review",reasoning_effort:""};
+            const picker = createPicker(mount, {getTargetSpec:() => spec, onApply:(s) => payloads.push(s)});
+            const select = mount.querySelector(".ob-effort-select");
+            const list = mount.querySelector(".ob-model-list");
+            const search = mount.querySelector(".ob-search");
+            const choices = () => [...select.innerHTML.matchAll(/<option value="([^"]*)"/g)].map((m) => m[1]);
+            picker.render();
+            const pending = {choices:choices(),disabled:select.disabled};
+            server.discovered[acc.id] = {grouped_models:[
+                {key:"provider/first",default_id:"provider/first",efforts:["","Deep-Review"],variants:{}},
+                {key:"provider/second",default_id:"provider/second",efforts:["","Deep-Review"],variants:{}},
+            ]};
+            picker.render();
+            const current = {choices:choices(),value:select.value};
+            list.querySelectorAll(".ob-model-row")[1].fire("click");
+            spec = {account_id:acc.id,model:"provider/second",reasoning_effort:"removed"};
+            picker.render();
+            const stale = select.value;
+            select.value = "Deep-Review";
+            select.fire("change");
+            select.value = "removed";
+            select.fire("change");
+            search.value = "made-up-model";
+            search.fire("input");
+            return {
+              pending,current,stale,
+              noInventedRow: !list.querySelectorAll(".ob-model-row").length,
+              payloads: payloads.map(({model,reasoning_effort}) => ({model,reasoning_effort})),
+            };
+        })()""", data=str(APP_PATH))
+        self.assertEqual(actual, {
+            "pending": {"choices": [""], "disabled": True},
+            "current": {"choices": ["", "Deep-Review"], "value": "Deep-Review"},
+            "stale": "",
+            "noInventedRow": True,
+            "payloads": [
+                {"model": "provider/second", "reasoning_effort": ""},
+                {"model": "provider/second", "reasoning_effort": "Deep-Review"},
+                {"model": "provider/second", "reasoning_effort": ""},
+            ],
+        })
+
     # --------------------------------------------------------------- levels
 
     def test_usage_level_thresholds(self) -> None:

@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from agent_team.opencode_catalog import is_opencode_variant_id
 from agent_team.models import AgentSpec, TeamConfig
 
 VALID_PRESETS = ("lead-workers", "pipeline", "tournament")
@@ -132,8 +133,18 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
     input_mode = str(raw.get("input_mode", "")).lower()
     model = str(raw["model"]) if raw.get("model") is not None else None
     raw_effort = raw.get("reasoning_effort")
-    reasoning_effort = str(raw_effort).strip().lower() if raw_effort is not None and str(raw_effort).strip() else None
-    if reasoning_effort is not None and reasoning_effort not in VALID_REASONING_EFFORTS:
+    explicit_effort = str(raw_effort or "").strip()
+    exact_variant = adapter == "cli" and preset == "opencode"
+    reasoning_effort = (explicit_effort if exact_variant else explicit_effort.lower()) or None
+    gemini_native = adapter == "http" and (
+        preset == "gemini"
+        or str(raw.get("api_style", "")).lower() in ("gemini", "google", "google-gemini", "generativelanguage")
+    )
+    accepted_effort = (
+        is_opencode_variant_id(reasoning_effort) if exact_variant and reasoning_effort
+        else reasoning_effort in VALID_REASONING_EFFORTS or (gemini_native and reasoning_effort == "minimal")
+    )
+    if reasoning_effort and not accepted_effort:
         raise ConfigError(
             f"Agent '{name}' has invalid reasoning_effort '{reasoning_effort}'. "
             f"Valid values: {', '.join(VALID_REASONING_EFFORTS)}."
@@ -187,7 +198,8 @@ def _build_agent_spec(name: str, raw: dict[str, Any]) -> AgentSpec:
             raise ConfigError(f"HTTP agent '{name}' must define 'api_base' or a known 'preset'.")
         if not model:
             raise ConfigError(f"HTTP agent '{name}' must define 'model' or a known 'preset'.")
-        if api_style not in ("openai", "anthropic"):
+        native_google = api_style in ("gemini", "google", "google-gemini", "generativelanguage")
+        if api_style not in ("openai", "anthropic") and not native_google:
             raise ConfigError(f"HTTP agent '{name}' has unsupported api_style '{api_style}'.")
         input_mode = "stdin"
     else:

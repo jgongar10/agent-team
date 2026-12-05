@@ -1846,7 +1846,10 @@ class ChatHub:
             "xhigh",
             "max",
         ):
-            scout_spec = replace(spec, reasoning_effort="low")
+            # Provider-specific models may not support "low". Let the
+            # provider choose its default instead of inventing a variant.
+            scout_effort = None if spec.preset in ("opencode", "antigravity", "gemini") else "low"
+            scout_spec = replace(spec, reasoning_effort=scout_effort)
         adapter = create_adapter(scout_spec)
         scout_aid = "task:scout"
         turn_id = uuid.uuid4().hex[:10]

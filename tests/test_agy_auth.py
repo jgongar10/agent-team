@@ -227,8 +227,10 @@ class AgyAuthAndConfigSaveTests(unittest.TestCase):
                 {"adapter": "cli", "preset": "antigravity", "model": "gemini-4-neon-high", "reasoning_effort": "xhigh"},
             )
             agy_cmd = CLIAdapter(agy_spec)._render_command(req, streaming=True)
-            self.assertIn("--effort", agy_cmd)
-            self.assertEqual(agy_cmd[agy_cmd.index("--effort") + 1], "xhigh")
+            # The exact catalog id already encodes High. An old xhigh
+            # setting must not override this model or dispatch an invalid tier.
+            self.assertIn("gemini-4-neon-high", agy_cmd)
+            self.assertNotIn("--effort", agy_cmd)
 
             cl_spec = build_agent_spec(
                 "cl_lead",

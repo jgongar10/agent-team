@@ -377,7 +377,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         else:
             self.account_store = hub.account_store
         hub.account_store = self.account_store
-        self._models_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._models_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
         self._agy_status_cache: tuple[float, dict[str, Any]] | None = None
         self._accounts_cache: tuple[float, dict[str, Any]] | None = None
         self._relay_status_cache: tuple[float, dict[str, Any]] | None = None
@@ -563,7 +563,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         overlay = self.account_store.runtime_overlay(acc_id) if acc_id else {}
         adapter_norm = (adapter or str(overlay.get("adapter") or "cli")).strip().lower()
         preset_norm = (preset or str(overlay.get("preset") or "")).strip().lower()
-        cache_key = (adapter_norm, preset_norm, acc_id)
+        cache_key = (adapter_norm, preset_norm, acc_id, str(self.hub.repo_root))
         now = time.monotonic()
         if not refresh:
             cached = self._models_cache.get(cache_key)
@@ -588,6 +588,7 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             api_key_env=api_key_env,
             api_style=api_style,
             extra_env=extra_env,
+            **({"directory": self.hub.repo_root} if preset_norm in ("opencode", "antigravity", "gemini") else {}),
         )
         payload = {
             "adapter": adapter_norm,
@@ -599,6 +600,34 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         }
         self._models_cache[cache_key] = (now, payload)
         return payload
+
+    def validate_discovered_effort(self, selection: dict[str, Any]) -> None:
+        """Reject a stale Web picker choice when the provider catalog is known."""
+        effort = str(selection.get("reasoning_effort") or "").strip()
+        model = str(selection.get("model") or "").strip()
+        if not effort or not model:
+            return
+        preset = str(selection.get("preset") or "").strip().lower()
+        adapter = str(selection.get("adapter") or "").strip().lower()
+        account_id = str(selection.get("account_id") or "").strip()
+        if preset not in ("opencode", "antigravity", "gemini"):
+            return
+        snapshot = self._models_cache.get((adapter, preset, account_id, str(self.hub.repo_root)))
+        if not snapshot or not snapshot[1].get("models"):
+            # Config files and CLI users can explicitly configure a provider
+            # while the catalog is unavailable. The UI only offers Auto then.
+            return
+        groups = snapshot[1].get("grouped_models", [])
+        for group in groups:
+            variants = group.get("variants") or {}
+            if model not in (group.get("key"), group.get("default_id"), *variants.values()):
+                continue
+            if effort in group.get("efforts", []) and (
+                preset != "antigravity" or variants.get(effort) == model
+            ):
+                return
+            raise ValueError(f"El modelo {model!r} no admite el esfuerzo {effort!r}. Elige Auto o un nivel que ofrezca el proveedor.")
+        raise ValueError("Ese modelo no aparece en el catálogo actual de la cuenta. Actualiza la lista de modelos.")
 
     def get_agy_status_payload(self, *, refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -1596,6 +1625,11 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
     def _post_models(self, path: str, body: dict[str, Any]) -> bool:
         if path != "/api/models/config":
             return False
+        tiers = body.get("tiers")
+        if isinstance(tiers, dict):
+            for selection in tiers.values():
+                if isinstance(selection, dict):
+                    self.server.validate_discovered_effort(selection)
         result = self.server.hub.update_models_config(body)
         if result.get("save_scope") == "global":
             self.server._sync_global_config_across_hubs(self.server.hub)
@@ -1607,6 +1641,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         encoded_id = path[len("/api/agents/") : -len("/config")]
         member_id = urllib.parse.unquote(encoded_id)
+        self.server.validate_discovered_effort(body)
         result = self.server.hub.update_member_config(member_id, body)
         if result.get("save_scope") == "global":
             self.server._sync_global_config_across_hubs(self.server.hub)

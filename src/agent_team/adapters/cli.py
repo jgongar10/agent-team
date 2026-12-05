@@ -249,7 +249,8 @@ class CLIAdapter(AgentAdapter):
         rendered = [part.format(**substitutions) for part in self.spec.command]
 
         # Upgrade known presets for reasoning effort, structured streaming & conversation resume
-        effort = (self.spec.reasoning_effort or "").strip().lower()
+        raw_effort = (self.spec.reasoning_effort or "").strip()
+        effort = raw_effort if self.spec.preset == "opencode" else raw_effort.lower()
         if self.spec.preset == "antigravity":
             agy_settings: dict[str, Any] = {}
             if self.spec.env.get("AGENT_TEAM_AGY_MODEL_PROVIDER") == "gemini":
@@ -264,8 +265,15 @@ class CLIAdapter(AgentAdapter):
                         rendered[mode_idx + 1] = "plan"
             if agy_settings and "--settings" not in rendered:
                 rendered[1:1] = ["--settings", json.dumps(agy_settings, separators=(",", ":"))]
-            if effort and "--effort" not in rendered:
+            # agy models lists a selectable ID for every advertised tier.
+            # Do not let a stale global tier override a model-specific ID.
+            model_id = (self.spec.model or "").strip().lower()
+            model_has_variant = model_id.endswith(("-low", "-medium", "-high", "-xhigh", "-max"))
+            if effort and not model_id and "--effort" not in rendered:
                 rendered[1:1] = ["--effort", effort]
+            if model_has_variant and "--effort" in rendered:
+                i = rendered.index("--effort")
+                del rendered[i:i+2]
             if streaming:
                 if "--output-format" in rendered:
                     idx = rendered.index("--output-format")
