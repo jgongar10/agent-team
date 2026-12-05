@@ -1408,7 +1408,7 @@
     state.forceScroll = false;
     const prevTop = streamEl.scrollTop;
 
-    const teamChannelTitle = `# ${state.teamNames.team}`;
+    const teamChannelTitle = state.teamNames.team;
     let allMsgs = [];
     let emptyHeading = teamChannelTitle;
     let activeAgent = null;
