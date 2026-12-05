@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,17 @@ class WorkingTreeDirtyError(GitError):
         )
         self.changed_count = changed_count
         self.branch = branch
+
+
+@dataclass
+class ApplyResult:
+    """Outcome of applying an integration branch onto the user's checkout."""
+
+    ok: bool
+    method: str
+    message: str
+    files: list[str] = field(default_factory=list)
+    target_branch: str = ""
 
 
 def _fallback_identity_env(worktree: Path) -> dict[str, str]:
@@ -329,6 +341,213 @@ def merge_branch(
         if staged.returncode != 0:  # staged changes exist -> create the squash commit
             run_git(repo_root, ["commit", "-m", commit_message], extra_env=extra)
     return resolve_commit_sha(repo_root, "HEAD")
+
+
+def _git_output_path(raw: str) -> str:
+    """Normalize a path printed by git, unquoting the C-style representation."""
+    path = raw.strip()
+    if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
+        inner = path[1:-1]
+        try:
+            path = bytes(inner, "utf-8").decode("unicode_escape")
+        except UnicodeDecodeError:
+            path = inner
+    return path
+
+
+def _working_tree_paths(repo_root: Path) -> set[str]:
+    """Return every tracked-dirty and untracked path reported by `git status`."""
+    proc = run_git(
+        repo_root,
+        ["status", "--porcelain", "--untracked-files=all"],
+        check=False,
+    )
+    paths: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if len(line) < 4 or not line.strip():
+            continue
+        payload = line[3:]
+        candidates = payload.split(" -> ", 1) if " -> " in payload else [payload]
+        for candidate in candidates:
+            path = _git_output_path(candidate)
+            if path:
+                paths.add(path)
+    return paths
+
+
+def _diff_against_integration(repo_root: Path, integration_branch: str) -> tuple[list[str], str]:
+    """Return the integration diff paths plus an error message when git fails."""
+    proc = run_git(
+        repo_root,
+        ["diff", "--name-only", f"HEAD...{integration_branch}"],
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [], (proc.stderr or proc.stdout).strip()
+    files = [_git_output_path(line) for line in proc.stdout.splitlines() if line.strip()]
+    return files, ""
+
+
+def _path_overlaps(path: str, candidates: set[str]) -> bool:
+    """True when `path` equals or shares a directory prefix with any candidate."""
+    for candidate in candidates:
+        if path == candidate:
+            return True
+        if candidate.endswith("/") and path.startswith(candidate):
+            return True
+        if path.startswith(f"{candidate}/"):
+            return True
+    return False
+
+
+def _count_archivos(count: int) -> str:
+    return f"{count} archivo" if count == 1 else f"{count} archivos"
+
+
+def _format_conflict_paths(paths: list[str]) -> str:
+    shown = paths[:5]
+    listing = ", ".join(f"`{path}`" for path in shown)
+    remaining = len(paths) - len(shown)
+    if remaining > 0:
+        listing += f" y {remaining} más"
+    return listing
+
+
+def apply_integration_branch(
+    repo_root: Path,
+    integration_branch: str,
+    base_branch: str | None = None,
+) -> ApplyResult:
+    """Safely merge `integration_branch` into the user's current checkout.
+
+    Only fast-forwards or regular merges are attempted, and only when local
+    modifications do not overlap the integration diff. Local work is never
+    discarded and no remote is contacted.
+    """
+    repo_root = Path(repo_root)
+    branch_proc = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+    current = branch_proc.stdout.strip()
+    if branch_proc.returncode != 0 or not current or current == "HEAD":
+        return ApplyResult(
+            ok=False,
+            method="skipped",
+            message="No se aplicó: HEAD está en estado detached, sin una rama activa.",
+        )
+    if base_branch and base_branch != current:
+        return ApplyResult(
+            ok=False,
+            method="skipped",
+            message=(
+                f"No se aplicó: tu checkout está en la rama '{current}', "
+                f"no en '{base_branch}'."
+            ),
+            target_branch=current,
+        )
+    if not branch_exists(repo_root, integration_branch):
+        return ApplyResult(
+            ok=False,
+            method="skipped",
+            message=(
+                f"No se aplicó: la rama de integración '{integration_branch}' no existe."
+            ),
+            target_branch=current,
+        )
+
+    files, diff_error = _diff_against_integration(repo_root, integration_branch)
+    if diff_error:
+        return ApplyResult(
+            ok=False,
+            method="skipped",
+            message=(
+                f"No se pudo calcular el diff de '{integration_branch}': {diff_error}"
+            ),
+            target_branch=current,
+        )
+    if not files:
+        return ApplyResult(
+            ok=True,
+            method="noop",
+            message=f"No hay cambios pendientes de aplicar en `{current}`.",
+            target_branch=current,
+        )
+
+    dirty_paths = _working_tree_paths(repo_root)
+    conflicting = list(
+        dict.fromkeys(path for path in files if _path_overlaps(path, dirty_paths))
+    )
+    if conflicting:
+        return ApplyResult(
+            ok=False,
+            method="blocked",
+            message=(
+                "No se aplicó: hay cambios locales sin commitear en archivos que "
+                f"la integración modifica: {_format_conflict_paths(conflicting)}. "
+                "Haz commit o mueve esos cambios antes de reintentar."
+            ),
+            files=files,
+            target_branch=current,
+        )
+
+    extra = _fallback_identity_env(repo_root)
+    fast_forward = run_git(
+        repo_root,
+        ["merge", "--ff-only", integration_branch],
+        check=False,
+        extra_env=extra,
+    )
+    if fast_forward.returncode == 0:
+        return ApplyResult(
+            ok=True,
+            method="fast-forward",
+            message=(
+                f"Cambios aplicados en `{current}` "
+                f"(fast-forward, {_count_archivos(len(files))})."
+            ),
+            files=files,
+            target_branch=current,
+        )
+
+    merge = run_git(
+        repo_root,
+        ["merge", "--no-edit", integration_branch],
+        check=False,
+        extra_env=extra,
+    )
+    if merge.returncode == 0:
+        return ApplyResult(
+            ok=True,
+            method="merge",
+            message=(
+                f"Cambios aplicados en `{current}` "
+                f"(merge, {_count_archivos(len(files))})."
+            ),
+            files=files,
+            target_branch=current,
+        )
+
+    conflict_proc = run_git(
+        repo_root,
+        ["diff", "--name-only", "--diff-filter=U"],
+        check=False,
+    )
+    conflicted = [line.strip() for line in conflict_proc.stdout.splitlines() if line.strip()]
+    run_git(repo_root, ["merge", "--abort"], check=False)
+    detail = (
+        _format_conflict_paths(conflicted)
+        if conflicted
+        else (merge.stderr or merge.stdout).strip()
+    )
+    suffix = f" ({detail})" if detail else ""
+    return ApplyResult(
+        ok=False,
+        method="conflict",
+        message=(
+            f"No se pudo aplicar la integración en `{current}`: "
+            f"conflicto al fusionar{suffix}. Se revirtió el merge."
+        ),
+        files=files,
+        target_branch=current,
+    )
 
 
 def commit_all(worktree_path: Path, message: str) -> str:
