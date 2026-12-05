@@ -27,7 +27,7 @@ from agent_team.config import (
     global_config_path,
     save_config,
 )
-from agent_team.events import EventBus
+from agent_team.events import EventBus, emit_agent_activity
 from agent_team.models import AgentSpec, RunState, TaskSpec, TeamConfig, utc_now_iso
 from agent_team.progress import (
     DEFAULT_REVIEW_SECONDS,
@@ -1306,6 +1306,17 @@ class ChatHub:
         prompt = "\n\n".join(parts) + "\n"
         return self._append_attachment_section(prompt, attachments)
 
+    def _emit_agent_activity(
+        self, agent_id: str, state: str, detail: str | None = None
+    ) -> None:
+        """Broadcast an activity transition using the agent's visible name and role."""
+        with self._lock:
+            agent = self.agents.get(agent_id)
+            if agent is None:
+                return
+            label, role = agent.label, agent.role
+        emit_agent_activity(label, role, state, detail)
+
     def _make_stream_forwarder(
         self,
         agent_id: str,
@@ -1316,10 +1327,14 @@ class ChatHub:
         agent: LiveAgent | None = None,
         capture_session: bool = False,
         log_activity: bool = False,
+        activity_started: bool = False,
     ) -> Callable[[dict[str, Any]], None]:
         """Build an adapter callback that forwards streamed reasoning/tools/usage."""
 
+        activity_working = activity_started
+
         def _on_event(ev: dict[str, Any]) -> None:
+            nonlocal activity_working
             etype = ev.get("type")
             if capture_session and etype == "session" and ev.get("session_id"):
                 current = agent or self.agents.get(agent_id)
@@ -1333,6 +1348,12 @@ class ChatHub:
                     "agent_reasoning",
                     {"agent_id": agent_id, "turn_id": turn_id, "delta": delta},
                 )
+            elif etype == "text_delta" and ev.get("delta"):
+                if not activity_working:
+                    activity_working = True
+                    self._emit_agent_activity(
+                        agent_id, "working", "Escribiendo respuesta..."
+                    )
             elif etype == "tool" and isinstance(ev.get("tool"), dict):
                 action = format_tool_action(ev["tool"])
                 entry = {
@@ -1364,6 +1385,11 @@ class ChatHub:
                                 }
                             )
                             current.activity_log = current.activity_log[-60:]
+                if not activity_working:
+                    activity_working = True
+                    self._emit_agent_activity(
+                        agent_id, "working", action.get("active") or action["past"]
+                    )
                 self.set_agent_status(agent_id, "running_tool", action["active"])
                 self.bus.emit("agent_tool", {"agent_id": agent_id, "turn_id": turn_id, **entry})
             elif etype == "usage" and isinstance(ev.get("usage"), dict):
@@ -1416,11 +1442,14 @@ class ChatHub:
                 },
             )
             self.set_agent_status(agent_id, "thinking", "Procesando mensaje...")
+            self._emit_agent_activity(agent_id, "thinking", "Procesando mensaje...")
 
             stream_reasoning: list[str] = []
             stream_tools: list[dict[str, Any]] = []
+            activity_working = False
 
             def _on_event(ev: dict[str, Any]) -> None:
+                nonlocal activity_working
                 etype = ev.get("type")
                 if etype == "session" and ev.get("session_id"):
                     with self._lock:
@@ -1451,6 +1480,11 @@ class ChatHub:
                         agent.last_activity_at = tool_entry["timestamp"]
                         if action.get("plan_steps"):
                             agent.plan_steps = list(action["plan_steps"])
+                    if not activity_working:
+                        activity_working = True
+                        self._emit_agent_activity(
+                            agent_id, "working", action.get("active") or action["past"]
+                        )
                     self.set_agent_status(
                         agent_id,
                         "running_tool",
@@ -1463,6 +1497,11 @@ class ChatHub:
                         agent.last_activity_at = utc_now_iso()
                     self.bus.emit("agent_plan", {"agent_id": agent_id, "steps": agent.plan_steps})
                 elif etype == "text_delta" and ev.get("delta"):
+                    if not activity_working:
+                        activity_working = True
+                        self._emit_agent_activity(
+                            agent_id, "working", "Escribiendo respuesta..."
+                        )
                     self.set_agent_status(agent_id, "working", "Escribiendo respuesta...")
                     self.bus.emit(
                         "agent_text",
@@ -1535,6 +1574,20 @@ class ChatHub:
                     attachments=image_attachments,
                 )
                 resp = adapter.invoke(req)
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                self._emit_agent_activity(agent_id, "error", detail)
+                self.set_agent_status(agent_id, "failed", detail)
+                return self._append_message(
+                    channel=channel,
+                    sender_id=agent_id,
+                    sender_label=agent.label,
+                    sender_role=agent.role,
+                    content=f"⚠️ Error al ejecutar `{spec.name}`: {detail}",
+                    reasoning="".join(stream_reasoning),
+                    tools=stream_tools,
+                    usage=agent.usage,
+                )
             finally:
                 self._end_cancellable(cancel_ev)
 
@@ -1558,8 +1611,11 @@ class ChatHub:
                 if spec.adapter == "http":
                     with self._lock:
                         agent.http_history.append({"role": "assistant", "content": reply_text})
+                self._emit_agent_activity(agent_id, "done", "Respuesta completada")
                 self.set_agent_status(agent_id, "idle", "Listo")
             else:
+                detail = resp.stderr or resp.summary or "Error"
+                self._emit_agent_activity(agent_id, "error", detail)
                 reply_text = f"⚠️ Error al ejecutar `{spec.name}`: {resp.stderr or resp.summary}"
                 self.set_agent_status(agent_id, "failed", resp.summary or "Error")
 
@@ -1704,6 +1760,10 @@ class ChatHub:
             status="working",
             status_detail="Explorando código (worker barato)...",
         )
+        self._emit_agent_activity(scout_aid, "thinking", "Analizando exploración...")
+        self._emit_agent_activity(
+            scout_aid, "working", "Explorando código (worker barato)..."
+        )
 
         role_prompt = load_role_prompt("scout", self.repo_root, self.config.roles_dir)
         compact_tree = collect_compact_tree(self.repo_root)
@@ -1729,6 +1789,7 @@ class ChatHub:
             stream_reasoning,
             stream_tools,
             log_activity=True,
+            activity_started=True,
         )
 
         cancel_ev = self._begin_cancellable()
@@ -1751,12 +1812,18 @@ class ChatHub:
                     ),
                 )
             )
+        except Exception as exc:
+            detail = str(exc).strip() or exc.__class__.__name__
+            self._emit_agent_activity(scout_aid, "error", detail)
+            self.set_agent_status(scout_aid, "failed", detail)
+            raise
         finally:
             self._end_cancellable(cancel_ev)
         final_reasoning = resp.reasoning or "".join(stream_reasoning)
         final_tools = resp.tools or stream_tools
         if resp.ok:
             summary = resp.output.strip() or "(Scout sin hallazgos)"
+            self._emit_agent_activity(scout_aid, "done", "Exploración completada")
             self.set_agent_status(scout_aid, "completed", "Exploración completada")
             self._append_message(
                 channel="team",
@@ -1770,6 +1837,9 @@ class ChatHub:
             )
             return summary[:2_400], dict(resp.usage or {})
 
+        self._emit_agent_activity(
+            scout_aid, "error", resp.summary or "Error en scout"
+        )
         self.set_agent_status(scout_aid, "failed", resp.summary or "Error en scout")
         return "", dict(resp.usage or {})
 
@@ -1814,6 +1884,9 @@ class ChatHub:
             with self._lock:
                 agent.context_brief = prompt[:12_000]
             self.set_agent_status(lead_id, "thinking", "Analizando petición y planificando...")
+            self._emit_agent_activity(
+                lead_id, "thinking", "Analizando petición y planificando..."
+            )
 
             stream_reasoning: list[str] = []
             stream_tools: list[dict[str, Any]] = []
@@ -1859,6 +1932,18 @@ class ChatHub:
                         agent.session_id = ""
                     retry_req = replace(req, session_id=None)
                     resp = adapter.invoke(retry_req)
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                self._emit_agent_activity(lead_id, "error", detail)
+                self.set_agent_status(lead_id, "failed", detail)
+                self._append_message(
+                    channel="team",
+                    sender_id=lead_id,
+                    sender_label=agent.label,
+                    sender_role=agent.role,
+                    content=f"⚠️ Error al consultar a `{spec.name}`: {detail}",
+                )
+                return
             finally:
                 self._end_cancellable(cancel_ev)
 
@@ -1882,6 +1967,8 @@ class ChatHub:
                     agent.reasoning_log = agent.reasoning_log[-80:]
 
             if not resp.ok:
+                detail = resp.stderr or resp.summary or "Error"
+                self._emit_agent_activity(lead_id, "error", detail)
                 self.set_agent_status(lead_id, "failed", resp.summary or "Error")
                 self._append_message(
                     channel="team",
@@ -1892,6 +1979,7 @@ class ChatHub:
                 )
                 return
 
+            self._emit_agent_activity(lead_id, "done", "Respuesta completada")
             self.set_agent_status(lead_id, "idle", "Listo")
 
             # Parse structured router decision with graceful fallback to plain chat
