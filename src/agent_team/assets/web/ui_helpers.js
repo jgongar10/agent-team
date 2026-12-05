@@ -12,6 +12,51 @@
 
   const esc = escapeHtml;
 
+  function messageKind(msg) {
+    const meta = msg && typeof msg === "object" ? msg.meta : null;
+    if (!meta || typeof meta !== "object") return "";
+    return String(meta.kind || "").trim().toLowerCase();
+  }
+
+  function taskStatusKey(outcome) {
+    let raw = outcome;
+    if (raw && typeof raw === "object") {
+      raw = raw.outcome ?? raw.status ?? raw.state ?? raw.chipClass ?? raw.className ?? "";
+    }
+    const key = String(raw ?? "").trim().toLowerCase();
+    if (key === "done" || key === "completed" || key.includes("task-chip--done")) return "done";
+    if (key === "failed" || key === "error" || key.includes("task-chip--failed")) return "failed";
+    if (
+      key === "started" ||
+      key === "running" ||
+      key === "escalated" ||
+      key === "in_progress" ||
+      key === "working" ||
+      key.includes("task-chip--running")
+    ) {
+      return "running";
+    }
+    return "pending";
+  }
+
+  function taskChipClass(outcome) {
+    return `task-chip--${taskStatusKey(outcome)}`;
+  }
+
+  function planProgress(tasksState) {
+    let entries = [];
+    if (Array.isArray(tasksState)) entries = tasksState;
+    else if (tasksState && typeof tasksState === "object") entries = Object.values(tasksState);
+    let done = 0;
+    let total = 0;
+    for (const entry of entries) {
+      if (entry == null) continue;
+      total += 1;
+      if (taskStatusKey(entry) === "done") done += 1;
+    }
+    return { done, total };
+  }
+
   function formatTime(iso) {
     if (!iso) return "";
     const d = new Date(iso);
@@ -227,6 +272,30 @@
     return text.replace(/\u0000I(\d+)\u0000/g, (_m, idx) => stash[Number(idx)] || "");
   }
 
+  function isTableSeparatorLine(line) {
+    const compact = String(line || "").trim().replace(/^\|/, "").replace(/\|$/, "");
+    if (!compact.includes("-")) return false;
+    const cells = compact.split("|");
+    return cells.length > 0 && cells.every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
+  }
+
+  function renderTableBlock(rows) {
+    const splitRow = (row) =>
+      String(row || "")
+        .trim()
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((cell) => cell.trim());
+    const header = splitRow(rows[0]);
+    const body = rows.slice(2).map(splitRow);
+    const headHtml = header.map((cell) => `<th>${renderInline(esc(cell))}</th>`).join("");
+    const bodyHtml = body
+      .map((row) => `<tr>${row.map((cell) => `<td>${renderInline(esc(cell))}</td>`).join("")}</tr>`)
+      .join("");
+    return `<div class="msg-table-wrap"><table class="msg-table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`;
+  }
+
   function renderMarkdown(raw) {
     const source = String(raw ?? "");
     if (!source.trim()) return "<p></p>";
@@ -239,7 +308,18 @@
         return `\u0000CB${idx}\u0000`;
       }
     );
-    const lines = esc(withPlaceholders).split(/\r?\n/);
+    const tableBlocks = [];
+    const withTables = withPlaceholders.replace(
+      /(?:^[ \t]*\|.*\|[ \t]*(?:\r?\n|$)){2,}/gm,
+      (block) => {
+        const rows = block.replace(/\r?\n$/, "").split(/\r?\n/);
+        if (rows.length < 2 || !isTableSeparatorLine(rows[1])) return block;
+        const idx = tableBlocks.length;
+        tableBlocks.push(rows);
+        return `\u0000TB${idx}\u0000`;
+      }
+    );
+    const lines = esc(withTables).split(/\r?\n/);
     const html = [];
     let paragraph = [];
     let list = null;
@@ -266,6 +346,8 @@
       if (!trimmed) { flushAll(); continue; }
       const cb = trimmed.match(/^\u0000CB(\d+)\u0000$/);
       if (cb) { flushAll(); html.push(renderCodeBlock(codeBlocks[Number(cb[1])])); continue; }
+      const tb = trimmed.match(/^\u0000TB(\d+)\u0000$/);
+      if (tb) { flushAll(); html.push(renderTableBlock(tableBlocks[Number(tb[1])])); continue; }
       const h = trimmed.match(/^(#{1,4})\s+(.*)$/);
       if (h) { flushAll(); html.push(`<h${h[1].length}>${renderInline(h[2])}</h${h[1].length}>`); continue; }
       const ul = line.match(/^\s*[-*+]\s+(.*)$/);
@@ -935,6 +1017,9 @@
   const api = {
     escapeHtml,
     esc,
+    messageKind,
+    taskChipClass,
+    planProgress,
     formatTime,
     formatUnread,
     statusLabel,
