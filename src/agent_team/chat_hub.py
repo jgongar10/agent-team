@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 import threading
 import time
 import uuid
@@ -13,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from agent_team import chat_storage, git_ops, team_config_ops
 from agent_team.accounts import AccountStore, default_account_id_for
@@ -30,7 +28,7 @@ from agent_team.config import (
     global_config_path,
     save_config,
 )
-from agent_team.events import EventBus
+from agent_team.events import EventBus, emit_agent_activity
 from agent_team.models import AgentSpec, RunState, TaskSpec, TeamConfig, utc_now_iso
 from agent_team.progress import (
     DEFAULT_REVIEW_SECONDS,
@@ -38,7 +36,6 @@ from agent_team.progress import (
     collect_worktree_file_stats,
     estimate_dag_remaining_seconds,
     estimate_worker_eta,
-    extract_plan_steps,
     format_file_stats_brief,
     format_tool_action,
     load_duration_stats,
@@ -58,8 +55,25 @@ from agent_team.scheduler import DAGError, validate_dag
 from agent_team.state import RunStore, validate_run_id
 from agent_team.task_queue import ChatTaskQueue
 
-MENTION_RE = re.compile(r"@([a-zA-Z0-9._-]+)")
+MENTION_RE = re.compile(r"@([\w.-]+)")
 BROADCAST_TOKENS = {"todos", "all", "equipo", "team"}
+
+# Defaults used until TeamConfig exposes the configurable display names.
+DEFAULT_TEAM_NAME = "equipo"
+DEFAULT_LEAD_NAME = "Líder"
+DEFAULT_ESCALATOR_NAME = "Escalador"
+
+
+def _normalize_display_name(value: str) -> str:
+    """Normalize a display name, tolerating older configs without the helper."""
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    try:
+        from agent_team.config import normalize_display_name
+    except ImportError:
+        return text
+    return str(normalize_display_name(text, ""))
 
 
 @dataclass
@@ -134,6 +148,7 @@ def parse_team_mentions(
                 ag.role.lower(),
                 ag.spec_name.lower(),
                 aid.removeprefix("task:").lower(),
+                ag.label.lower().replace(" ", ""),
             }
             if tok in candidates and aid not in matched:
                 matched.append(aid)
@@ -334,6 +349,10 @@ class ChatHub:
         self._last_file_stats_mono: dict[str, float] = {}
         self._last_heartbeat_mono: dict[str, float] = {}
         self._last_run_progress_mono: float = 0.0
+        self._pending_plan: dict[str, Any] | None = None
+        self._plans_by_run: dict[str, dict[str, Any]] = {}
+        self._task_updates_by_run: dict[str, dict[str, dict[str, Any]]] = {}
+        self._delivery_notes_by_run: dict[str, list[str]] = {}
 
         self._init_base_roster()
         self._load_persisted_chat()
@@ -592,45 +611,67 @@ class ChatHub:
         self._emit_queue_update()
         return len(removed)
 
-    def _maybe_drain_team_queue(self) -> None:
-        """Start the next queued #equipo task when no run/dispatch is active."""
-        with self._queue_lock:
-            if self._run_in_progress or self._team_dispatch_active:
-                return
-            item = self._task_queue.pop_next("team")
-            if item is None:
-                return
-            self._team_dispatch_active = True
-            self._mark_queue_message(item, "running")
-        self._emit_queue_update()
-        self._pool.submit(
-            self._dispatch_team_task,
-            item.content,
-            item.attachments,
-            item.allow_delegation,
-            item.auto_execute,
-            queue_item=item,
-        )
+    def _drain_queued_task(self, *, agent_id: str | None = None) -> None:
+        """Claim a free queue lane under ``_queue_lock`` and submit its next task.
 
-    def _maybe_drain_direct_queue(self, agent_id: str) -> None:
-        """Start the next queued 1-on-1 message for an idle agent."""
-        channel = f"agent:{agent_id}"
+        ``agent_id=None`` drains the shared #equipo lane; otherwise it drains the
+        per-agent 1-on-1 lane. The busy check and slot claim stay atomic so a lane
+        never runs two tasks concurrently.
+        """
+        channel = "team" if agent_id is None else f"agent:{agent_id}"
         with self._queue_lock:
-            if agent_id in self._active_direct_agents:
+            if agent_id is None:
+                busy = self._run_in_progress or self._team_dispatch_active
+            else:
+                busy = agent_id in self._active_direct_agents
+            if busy:
                 return
             item = self._task_queue.pop_next(channel)
             if item is None:
                 return
-            self._active_direct_agents.add(agent_id)
+            if agent_id is None:
+                self._team_dispatch_active = True
+            else:
+                self._active_direct_agents.add(agent_id)
             self._mark_queue_message(item, "running")
         self._emit_queue_update()
-        self._pool.submit(
-            self._dispatch_direct_task,
-            agent_id,
-            item.content,
-            item.attachments,
-            queue_item=item,
-        )
+        if agent_id is None:
+            self._pool.submit(
+                self._dispatch_team_task,
+                item.content,
+                item.attachments,
+                item.allow_delegation,
+                item.auto_execute,
+                queue_item=item,
+            )
+        else:
+            self._pool.submit(
+                self._dispatch_direct_task,
+                agent_id,
+                item.content,
+                item.attachments,
+                queue_item=item,
+            )
+
+    def _release_dispatch_lane(self, *, agent_id: str | None = None) -> None:
+        """Clear a lane's busy flag under ``_queue_lock``, then drain its queue."""
+        with self._queue_lock:
+            if agent_id is None:
+                self._team_dispatch_active = False
+            else:
+                self._active_direct_agents.discard(agent_id)
+        if agent_id is None:
+            self._maybe_drain_team_queue()
+        else:
+            self._maybe_drain_direct_queue(agent_id)
+
+    def _maybe_drain_team_queue(self) -> None:
+        """Start the next queued #equipo task when no run/dispatch is active."""
+        self._drain_queued_task()
+
+    def _maybe_drain_direct_queue(self, agent_id: str) -> None:
+        """Start the next queued 1-on-1 message for an idle agent."""
+        self._drain_queued_task(agent_id=agent_id)
 
     def cancel_active(
         self, run_id: str | None = None, clear_queue: bool = False, *, channel: str | None = None
@@ -696,13 +737,17 @@ class ChatHub:
         lead_spec_name = self.config.roles.get("lead")
         reviewer_spec_name = self.config.roles.get("reviewer") if self.config.review_enabled else None
         escalator_spec_name = self.config.roles.get("escalator")
+        lead_name = str(getattr(self.config, "lead_name", "") or DEFAULT_LEAD_NAME)
+        escalator_name = str(
+            getattr(self.config, "escalator_name", "") or DEFAULT_ESCALATOR_NAME
+        )
 
         # 1. Fixed Lead (frontier model)
         if lead_spec_name and lead_spec_name in self.config.agents:
             spec = self.config.agents[lead_spec_name]
-            lead_label = "Líder"
+            lead_label = lead_name
             if escalator_spec_name == lead_spec_name and escalator_spec_name != reviewer_spec_name:
-                lead_label = "Líder / Escalador"
+                lead_label = f"{lead_name} / {escalator_name}"
             self.agents["lead"] = LiveAgent(
                 agent_id="lead",
                 label=lead_label,
@@ -721,7 +766,7 @@ class ChatHub:
         if reviewer_spec_name and reviewer_spec_name in self.config.agents:
             spec = self.config.agents[reviewer_spec_name]
             rev_label = (
-                "Revisor / Escalador"
+                f"Revisor / {escalator_name}"
                 if escalator_spec_name == reviewer_spec_name
                 else "Revisor"
             )
@@ -748,7 +793,7 @@ class ChatHub:
             spec = self.config.agents[escalator_spec_name]
             self.agents["escalator"] = LiveAgent(
                 agent_id="escalator",
-                label="Escalador",
+                label=escalator_name,
                 role="escalator",
                 spec_name=escalator_spec_name,
                 adapter=spec.adapter,
@@ -775,6 +820,13 @@ class ChatHub:
                 branch=branch,
                 worktree=str(self.repo_root),
             )
+
+        # Individual per-agent names win over the role-level display names.
+        for raw_agent_id, raw_name in (getattr(self.config, "agent_names", {}) or {}).items():
+            agent_id = str(raw_agent_id).strip()
+            display_name = _normalize_display_name(raw_name)
+            if agent_id and display_name and agent_id in self.agents:
+                self.agents[agent_id].label = display_name
 
     def _save_persisted_chat(self) -> None:
         with self._lock:
@@ -1083,6 +1135,58 @@ class ChatHub:
         self._save_persisted_chat()
         return msg
 
+    def _cache_task_update(self, *, run_id: str, task_id: str, **fields: Any) -> None:
+        """Remember per-task status details so the final run summary can list every task."""
+        if not run_id or not task_id:
+            return
+        with self._lock:
+            entry = self._task_updates_by_run.setdefault(run_id, {}).setdefault(task_id, {})
+            entry["id"] = task_id
+            for key, value in fields.items():
+                if key == "files_changed":
+                    paths = [str(p).strip() for p in (value or []) if str(p).strip()]
+                    if paths:
+                        current = list(entry.get("files_changed") or [])
+                        for path in paths:
+                            if path not in current:
+                                current.append(path)
+                        entry["files_changed"] = current
+                elif value is not None and value != "":
+                    entry[key] = value
+
+    def _prepare_user_message(
+        self,
+        content: str,
+        attachments: list[dict[str, Any]] | None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Strip user text, resolve uploads, and reject wholly empty messages."""
+        resolved_attachments = resolve_attachments(self.repo_root, attachments)
+        text = content.strip()
+        if not text and not resolved_attachments:
+            raise ValueError("El mensaje no puede estar vacío.")
+        return text, resolved_attachments
+
+    def _append_user_message(
+        self,
+        *,
+        channel: str,
+        content: str,
+        attachments: list[dict[str, Any]],
+        mentions: list[str] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append one user-authored chat message to its channel."""
+        return self._append_message(
+            channel=channel,
+            sender_id="user",
+            sender_label="Tú",
+            sender_role="user",
+            content=content,
+            mentions=mentions,
+            attachments=attachments,
+            meta=meta,
+        )
+
     def _append_attachment_section(
         self,
         prompt: str,
@@ -1138,6 +1242,7 @@ class ChatHub:
         attachments: list[dict[str, Any]] | None = None,
     ) -> str:
         attachments = list(attachments or [])
+        team_name = self.get_team_names()["team"]
         roster_lines = [
             f"- @{aid} ({ag.label}, rol={ag.role}, estado={ag.status})"
             for aid, ag in self.agents.items()
@@ -1155,9 +1260,9 @@ class ChatHub:
             snapshot = collect_repo_snapshot(workdir, scope_files=agent.scope_files[:6], max_total_bytes=10_000)
 
         role_instruction = (
-            "Eres el líder coordinador en #equipo. Sé breve para ahorrar tokens; si procede delegar, menciona @<id>."
+            f"Eres el líder coordinador en #{team_name}. Sé breve para ahorrar tokens; si procede delegar, menciona @<id>."
             if (mode == "lead" and agent.role == "lead")
-            else f"Eres @{agent.agent_id} ({agent.label}, rol={agent.role}) respondiendo en #equipo."
+            else f"Eres @{agent.agent_id} ({agent.label}, rol={agent.role}) respondiendo en #{team_name}."
         )
 
         prompt = (
@@ -1180,6 +1285,7 @@ class ChatHub:
     ) -> str:
         """Build a token-minimal Lead router prompt: chat vs cheap scout vs parallel dynamic workers."""
         attachments = list(attachments or [])
+        team_name = self.get_team_names()["team"]
         lead_rules = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
         transcript = _format_compact_transcript(self.team_messages, max_messages=6)
         compact_tree = collect_compact_tree(self.repo_root)
@@ -1220,12 +1326,12 @@ class ChatHub:
 
         prompt = (
             f"{lead_rules}\n\n"
-            f"# Coordinador en #equipo ({self.repo_root.name})\n"
+            f"# Coordinador en #{team_name} ({self.repo_root.name})\n"
             f"Pool dinámico de workers baratos: `{worker_model or worker_spec_name or 'worker'}` "
             f"(hasta {self.config.max_parallel} en paralelo — crea los workers que sean óptimos).\n"
             "IMPORTANTE: NO abras ni leas archivos grandes tú mismo; decide directamente con el árbol compacto:\n"
             '- `"mode": "chat"`: saludos, aclaraciones, preguntas breves o seguimientos que ya puedas responder '
-            "con el historial reciente de #equipo o el árbol compacto (sin lanzar scout innecesario).\n"
+            f"con el historial reciente de #{team_name} o el árbol compacto (sin lanzar scout innecesario).\n"
             f"{scout_option}"
             '- `"mode": "execute"`: cualquier petición de crear/modificar/arreglar/refactorizar código. '
             "Crea tantos workers dinámicos independientes como convenga (con `worker_role` y `scope_files` disjuntos) "
@@ -1233,6 +1339,10 @@ class ChatHub:
             f"# Historial reciente\n{transcript}\n\n"
             f"# Mensaje actual del usuario\n{_attachment_user_text(user_content, attachments)}\n\n"
             f"{compact_tree}{scout_block}\n\n"
+            "# Guía de respuesta\n"
+            "`reply` must be 1-3 plain Spanish sentences that say what will be done and what the user "
+            "will get, with no internal jargon.\n"
+            "`plan_summary` must be one sentence understandable by a non-technical user.\n\n"
             "# Salida (SOLO JSON válido)\n"
             'Chat:\n```json\n{"mode": "chat", "reply": "Respuesta breve en español"}\n```\n'
             f"{scout_schema}"
@@ -1286,6 +1396,101 @@ class ChatHub:
         prompt = "\n\n".join(parts) + "\n"
         return self._append_attachment_section(prompt, attachments)
 
+    def _emit_agent_activity(
+        self, agent_id: str, state: str, detail: str | None = None
+    ) -> None:
+        """Broadcast an activity transition using the agent's visible name and role."""
+        with self._lock:
+            agent = self.agents.get(agent_id)
+            if agent is None:
+                return
+            label, role = agent.label, agent.role
+        emit_agent_activity(label, role, state, detail)
+
+    def _make_stream_forwarder(
+        self,
+        agent_id: str,
+        turn_id: str,
+        stream_reasoning: list[str],
+        stream_tools: list[dict[str, Any]],
+        *,
+        agent: LiveAgent | None = None,
+        capture_session: bool = False,
+        log_activity: bool = False,
+        activity_started: bool = False,
+    ) -> Callable[[dict[str, Any]], None]:
+        """Build an adapter callback that forwards streamed reasoning/tools/usage."""
+
+        activity_working = activity_started
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            nonlocal activity_working
+            etype = ev.get("type")
+            if capture_session and etype == "session" and ev.get("session_id"):
+                current = agent or self.agents.get(agent_id)
+                if current is not None:
+                    with self._lock:
+                        current.session_id = str(ev["session_id"])
+            elif etype == "reasoning_delta" and ev.get("delta"):
+                delta = str(ev["delta"])
+                stream_reasoning.append(delta)
+                self.bus.emit(
+                    "agent_reasoning",
+                    {"agent_id": agent_id, "turn_id": turn_id, "delta": delta},
+                )
+            elif etype == "text_delta" and ev.get("delta"):
+                if not activity_working:
+                    activity_working = True
+                    self._emit_agent_activity(
+                        agent_id, "working", "Escribiendo respuesta..."
+                    )
+            elif etype == "tool" and isinstance(ev.get("tool"), dict):
+                action = format_tool_action(ev["tool"])
+                entry = {
+                    **ev["tool"],
+                    "timestamp": utc_now_iso(),
+                    "summary": action["past"],
+                    "active_summary": action["active"],
+                    "kind": action["kind"],
+                    "target": action["target"],
+                    "ok": action["ok"],
+                }
+                stream_tools.append(entry)
+                current = agent or self.agents.get(agent_id)
+                if current is not None:
+                    with self._lock:
+                        current.tool_log.append(entry)
+                        current.tool_log = current.tool_log[-100:]
+                        if log_activity:
+                            current.activity_log.append(
+                                {
+                                    "id": uuid.uuid4().hex[:8],
+                                    "timestamp": entry["timestamp"],
+                                    "kind": action["kind"],
+                                    "summary": action["past"],
+                                    "target": action["target"],
+                                    "ok": action["ok"],
+                                    "output": str(entry.get("output") or "")[:600],
+                                    "error": entry.get("error"),
+                                }
+                            )
+                            current.activity_log = current.activity_log[-60:]
+                if not activity_working:
+                    activity_working = True
+                    self._emit_agent_activity(
+                        agent_id, "working", action.get("active") or action["past"]
+                    )
+                self.set_agent_status(agent_id, "running_tool", action["active"])
+                self.bus.emit("agent_tool", {"agent_id": agent_id, "turn_id": turn_id, **entry})
+            elif etype == "usage" and isinstance(ev.get("usage"), dict):
+                current = agent or self.agents.get(agent_id)
+                if current is not None:
+                    with self._lock:
+                        current.usage = dict(ev["usage"])
+                    self.set_agent_status(agent_id, current.status, current.status_detail)
+
+        return _on_event
+
     def _invoke_agent_turn(
         self,
         agent_id: str,
@@ -1330,11 +1535,14 @@ class ChatHub:
                 },
             )
             self.set_agent_status(agent_id, "thinking", "Procesando mensaje...")
+            self._emit_agent_activity(agent_id, "thinking", "Procesando mensaje...")
 
             stream_reasoning: list[str] = []
             stream_tools: list[dict[str, Any]] = []
+            activity_working = False
 
             def _on_event(ev: dict[str, Any]) -> None:
+                nonlocal activity_working
                 etype = ev.get("type")
                 if etype == "session" and ev.get("session_id"):
                     with self._lock:
@@ -1365,6 +1573,11 @@ class ChatHub:
                         agent.last_activity_at = tool_entry["timestamp"]
                         if action.get("plan_steps"):
                             agent.plan_steps = list(action["plan_steps"])
+                    if not activity_working:
+                        activity_working = True
+                        self._emit_agent_activity(
+                            agent_id, "working", action.get("active") or action["past"]
+                        )
                     self.set_agent_status(
                         agent_id,
                         "running_tool",
@@ -1377,6 +1590,11 @@ class ChatHub:
                         agent.last_activity_at = utc_now_iso()
                     self.bus.emit("agent_plan", {"agent_id": agent_id, "steps": agent.plan_steps})
                 elif etype == "text_delta" and ev.get("delta"):
+                    if not activity_working:
+                        activity_working = True
+                        self._emit_agent_activity(
+                            agent_id, "working", "Escribiendo respuesta..."
+                        )
                     self.set_agent_status(agent_id, "working", "Escribiendo respuesta...")
                     self.bus.emit(
                         "agent_text",
@@ -1432,23 +1650,30 @@ class ChatHub:
                 if attachments
                 else []
             )
-            with self._cancellable(channel, cancel_event) as cancel_ev:
-                req = AgentRequest(
-                    role="chat",
-                    prompt=prompt,
-                    prompt_file=prompt_file,
-                    workdir=workdir,
-                    task_id=agent_id,
-                    attempt=1,
-                    allow_file_edits=False,
-                    session_id=agent.session_id or None,
-                    messages=http_messages,
-                    on_event=_on_event,
-                    cancel_event=cancel_ev,
-                    attachments=image_attachments,
-                )
-                resp = adapter.invoke(req)
-
+            try:
+                with self._cancellable(channel, cancel_event) as cancel_ev:
+                    req = AgentRequest(
+                        role="chat",
+                        prompt=prompt,
+                        prompt_file=prompt_file,
+                        workdir=workdir,
+                        task_id=agent_id,
+                        attempt=1,
+                        allow_file_edits=False,
+                        session_id=agent.session_id or None,
+                        messages=http_messages,
+                        on_event=_on_event,
+                        cancel_event=cancel_ev,
+                        attachments=image_attachments,
+                    )
+                    resp = adapter.invoke(req)
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                self._emit_agent_activity(agent_id, "error", detail)
+                self.set_agent_status(agent_id, "failed", detail)
+                return self._append_message(channel=channel, sender_id=agent_id, sender_label=agent.label,
+                                            sender_role=agent.role, content=f"⚠️ Error al ejecutar `{spec.name}`: {detail}",
+                                            reasoning="".join(stream_reasoning), tools=stream_tools, usage=agent.usage)
             final_reasoning = resp.reasoning or "".join(stream_reasoning)
             final_tools = resp.tools or stream_tools
             if resp.session_id:
@@ -1472,8 +1697,11 @@ class ChatHub:
                 if spec.adapter == "http":
                     with self._lock:
                         agent.http_history.append({"role": "assistant", "content": reply_text})
+                self._emit_agent_activity(agent_id, "done", "Respuesta completada")
                 self.set_agent_status(agent_id, "idle", "Listo")
             else:
+                detail = resp.stderr or resp.summary or "Error"
+                self._emit_agent_activity(agent_id, "error", detail)
                 reply_text = f"⚠️ Error al ejecutar `{spec.name}`: {resp.stderr or resp.summary}"
                 self.set_agent_status(agent_id, "failed", resp.summary or "Error")
 
@@ -1524,9 +1752,7 @@ class ChatHub:
         finally:
             if queue_item is not None:
                 self._mark_queue_message(queue_item, "sent")
-            with self._queue_lock:
-                self._active_direct_agents.discard(agent_id)
-            self._maybe_drain_direct_queue(agent_id)
+            self._release_dispatch_lane(agent_id=agent_id)
 
     def _require_team_config(self) -> None:
         if self.config_required:
@@ -1542,28 +1768,18 @@ class ChatHub:
     ) -> dict[str, Any]:
         """Post a user message to an agent's 1-on-1 chat and trigger its reply."""
         self._require_team_config()
-        resolved_attachments = resolve_attachments(self.repo_root, attachments)
-        content = content.strip()
-        if not content and not resolved_attachments:
-            raise ValueError("El mensaje no puede estar vacío.")
+        content, resolved_attachments = self._prepare_user_message(content, attachments)
         if agent_id not in self.agents:
             raise KeyError(f"Agente desconocido: {agent_id}")
 
         channel = f"agent:{agent_id}"
 
-        def _append_user_message(meta: dict[str, Any] | None = None) -> dict[str, Any]:
-            return self._append_message(
+        if not async_exec:
+            user_msg = self._append_user_message(
                 channel=channel,
-                sender_id="user",
-                sender_label="Tú",
-                sender_role="user",
                 content=content,
                 attachments=resolved_attachments,
-                meta=meta,
             )
-
-        if not async_exec:
-            user_msg = _append_user_message()
             self._perform_direct_turn(agent_id, content, resolved_attachments)
             return user_msg
 
@@ -1579,14 +1795,21 @@ class ChatHub:
                     attachments=resolved_attachments,
                     agent_id=agent_id,
                 )
-                user_msg = _append_user_message(
-                    {"queued": True, "queue_id": queued.id, "queue_status": "queued"}
+                user_msg = self._append_user_message(
+                    channel=channel,
+                    content=content,
+                    attachments=resolved_attachments,
+                    meta={"queued": True, "queue_id": queued.id, "queue_status": "queued"},
                 )
                 queued.message_id = user_msg["id"]
             else:
                 self._active_direct_agents.add(agent_id)
                 try:
-                    user_msg = _append_user_message()
+                    user_msg = self._append_user_message(
+                        channel=channel,
+                        content=content,
+                        attachments=resolved_attachments,
+                    )
                 except Exception:
                     self._active_direct_agents.discard(agent_id)
                     raise
@@ -1638,6 +1861,10 @@ class ChatHub:
             status="working",
             status_detail="Explorando código (worker barato)...",
         )
+        self._emit_agent_activity(scout_aid, "thinking", "Analizando exploración...")
+        self._emit_agent_activity(
+            scout_aid, "working", "Explorando código (worker barato)..."
+        )
 
         role_prompt = load_role_prompt("scout", self.repo_root, self.config.roles_dir)
         compact_tree = collect_compact_tree(self.repo_root)
@@ -1657,71 +1884,40 @@ class ChatHub:
 
         stream_tools: list[dict[str, Any]] = []
         stream_reasoning: list[str] = []
+        _on_event = self._make_stream_forwarder(
+            scout_aid,
+            turn_id,
+            stream_reasoning,
+            stream_tools,
+            log_activity=True,
+            activity_started=True,
+        )
 
-        def _on_event(ev: dict[str, Any]) -> None:
-            etype = ev.get("type")
-            if etype == "reasoning_delta" and ev.get("delta"):
-                delta = str(ev["delta"])
-                stream_reasoning.append(delta)
-                self.bus.emit("agent_reasoning", {"agent_id": scout_aid, "turn_id": turn_id, "delta": delta})
-            elif etype == "tool" and isinstance(ev.get("tool"), dict):
-                action = format_tool_action(ev["tool"])
-                entry = {
-                    **ev["tool"],
-                    "timestamp": utc_now_iso(),
-                    "summary": action["past"],
-                    "active_summary": action["active"],
-                    "kind": action["kind"],
-                    "target": action["target"],
-                    "ok": action["ok"],
-                }
-                stream_tools.append(entry)
-                ag = self.agents.get(scout_aid)
-                if ag is not None:
-                    with self._lock:
-                        ag.tool_log.append(entry)
-                        ag.tool_log = ag.tool_log[-100:]
-                        ag.activity_log.append(
-                            {
-                                "id": uuid.uuid4().hex[:8],
-                                "timestamp": entry["timestamp"],
-                                "kind": action["kind"],
-                                "summary": action["past"],
-                                "target": action["target"],
-                                "ok": action["ok"],
-                                "output": str(entry.get("output") or "")[:600],
-                                "error": entry.get("error"),
-                            }
-                        )
-                        ag.activity_log = ag.activity_log[-60:]
-                self.set_agent_status(scout_aid, "running_tool", action["active"])
-                self.bus.emit("agent_tool", {"agent_id": scout_aid, "turn_id": turn_id, **entry})
-            elif etype == "usage" and isinstance(ev.get("usage"), dict):
-                ag = self.agents.get(scout_aid)
-                if ag:
-                    with self._lock:
-                        ag.usage = dict(ev["usage"])
-                    self.set_agent_status(scout_aid, ag.status, ag.status_detail)
-
-        with self._cancellable("team", cancel_event) as cancel_ev:
-            resp = adapter.invoke(
-                AgentRequest(
-                    role="scout",
-                    prompt=prompt,
-                    prompt_file=prompt_file,
-                    workdir=self.repo_root,
-                    task_id="scout",
-                    attempt=1,
-                    allow_file_edits=False,
-                    on_event=_on_event,
-                    cancel_event=cancel_ev,
-                    attachments=(
-                        build_image_data_uris(self.repo_root, attachments)
-                        if attachments
-                        else []
-                    ),
+        try:
+            with self._cancellable("team", cancel_event) as cancel_ev:
+                resp = adapter.invoke(
+                    AgentRequest(
+                        role="scout",
+                        prompt=prompt,
+                        prompt_file=prompt_file,
+                        workdir=self.repo_root,
+                        task_id="scout",
+                        attempt=1,
+                        allow_file_edits=False,
+                        on_event=_on_event,
+                        cancel_event=cancel_ev,
+                        attachments=(
+                            build_image_data_uris(self.repo_root, attachments)
+                            if attachments
+                            else []
+                        ),
+                    )
                 )
-            )
+        except Exception as exc:
+            detail = str(exc).strip() or exc.__class__.__name__
+            self._emit_agent_activity(scout_aid, "error", detail)
+            self.set_agent_status(scout_aid, "failed", detail)
+            raise
         final_reasoning = resp.reasoning or "".join(stream_reasoning)
         final_tools = resp.tools or stream_tools
         if cancel_ev.is_set() or resp.exit_code == -2:
@@ -1729,6 +1925,7 @@ class ChatHub:
             return "", dict(resp.usage or {})
         if resp.ok:
             summary = resp.output.strip() or "(Scout sin hallazgos)"
+            self._emit_agent_activity(scout_aid, "done", "Exploración completada")
             self.set_agent_status(scout_aid, "completed", "Exploración completada")
             self._append_message(
                 channel="team",
@@ -1742,6 +1939,9 @@ class ChatHub:
             )
             return summary[:2_400], dict(resp.usage or {})
 
+        self._emit_agent_activity(
+            scout_aid, "error", resp.summary or "Error en scout"
+        )
         self.set_agent_status(scout_aid, "failed", resp.summary or "Error en scout")
         return "", dict(resp.usage or {})
 
@@ -1789,40 +1989,20 @@ class ChatHub:
             with self._lock:
                 agent.context_brief = prompt[:12_000]
             self.set_agent_status(lead_id, "thinking", "Analizando petición y planificando...")
+            self._emit_agent_activity(
+                lead_id, "thinking", "Analizando petición y planificando..."
+            )
 
             stream_reasoning: list[str] = []
             stream_tools: list[dict[str, Any]] = []
-
-            def _on_event(ev: dict[str, Any]) -> None:
-                etype = ev.get("type")
-                if etype == "session" and ev.get("session_id"):
-                    with self._lock:
-                        agent.session_id = str(ev["session_id"])
-                elif etype == "reasoning_delta" and ev.get("delta"):
-                    delta = str(ev["delta"])
-                    stream_reasoning.append(delta)
-                    self.bus.emit("agent_reasoning", {"agent_id": lead_id, "turn_id": turn_id, "delta": delta})
-                elif etype == "tool" and isinstance(ev.get("tool"), dict):
-                    action = format_tool_action(ev["tool"])
-                    entry = {
-                        **ev["tool"],
-                        "timestamp": utc_now_iso(),
-                        "summary": action["past"],
-                        "active_summary": action["active"],
-                        "kind": action["kind"],
-                        "target": action["target"],
-                        "ok": action["ok"],
-                    }
-                    stream_tools.append(entry)
-                    with self._lock:
-                        agent.tool_log.append(entry)
-                        agent.tool_log = agent.tool_log[-100:]
-                    self.set_agent_status(lead_id, "running_tool", action["active"])
-                    self.bus.emit("agent_tool", {"agent_id": lead_id, "turn_id": turn_id, **entry})
-                elif etype == "usage" and isinstance(ev.get("usage"), dict):
-                    with self._lock:
-                        agent.usage = dict(ev["usage"])
-                    self.set_agent_status(lead_id, agent.status, agent.status_detail)
+            _on_event = self._make_stream_forwarder(
+                lead_id,
+                turn_id,
+                stream_reasoning,
+                stream_tools,
+                agent=agent,
+                capture_session=True,
+            )
 
             image_attachments = (
                 build_image_data_uris(self.repo_root, attachments)
@@ -1830,33 +2010,40 @@ class ChatHub:
                 else []
             )
             prior_session_id = agent.session_id or None
-            with self._cancellable("team", cancel_event) as cancel_ev:
-                req = AgentRequest(
-                    role="team_router",
-                    prompt=prompt,
-                    prompt_file=prompt_file,
-                    workdir=self.repo_root,
-                    task_id=lead_id,
-                    attempt=1,
-                    allow_file_edits=False,
-                    allow_tools=False,
-                    session_id=prior_session_id,
-                    on_event=_on_event,
-                    cancel_event=cancel_ev,
-                    attachments=image_attachments,
-                )
-                resp = adapter.invoke(req)
-                if (
-                    not resp.ok
-                    and prior_session_id
-                    and resp.exit_code != -2
-                    and not cancel_ev.is_set()
-                ):
-                    with self._lock:
-                        agent.session_id = ""
-                    retry_req = replace(req, session_id=None)
-                    resp = adapter.invoke(retry_req)
-
+            try:
+                with self._cancellable("team", cancel_event) as cancel_ev:
+                    req = AgentRequest(
+                        role="team_router",
+                        prompt=prompt,
+                        prompt_file=prompt_file,
+                        workdir=self.repo_root,
+                        task_id=lead_id,
+                        attempt=1,
+                        allow_file_edits=False,
+                        allow_tools=False,
+                        session_id=prior_session_id,
+                        on_event=_on_event,
+                        cancel_event=cancel_ev,
+                        attachments=image_attachments,
+                    )
+                    resp = adapter.invoke(req)
+                    if (
+                        not resp.ok
+                        and prior_session_id
+                        and resp.exit_code != -2
+                        and not cancel_ev.is_set()
+                    ):
+                        with self._lock:
+                            agent.session_id = ""
+                        retry_req = replace(req, session_id=None)
+                        resp = adapter.invoke(retry_req)
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                self._emit_agent_activity(lead_id, "error", detail)
+                self.set_agent_status(lead_id, "failed", detail)
+                self._append_message(channel="team", sender_id=lead_id, sender_label=agent.label,
+                                     sender_role=agent.role, content=f"⚠️ Error al consultar a `{spec.name}`: {detail}")
+                return
             if resp.session_id:
                 with self._lock:
                     agent.session_id = resp.session_id
@@ -1884,6 +2071,8 @@ class ChatHub:
                 )
                 return
             if not resp.ok:
+                detail = resp.stderr or resp.summary or "Error"
+                self._emit_agent_activity(lead_id, "error", detail)
                 self.set_agent_status(lead_id, "failed", resp.summary or "Error")
                 self._append_message(
                     channel="team",
@@ -1894,6 +2083,7 @@ class ChatHub:
                 )
                 return
 
+            self._emit_agent_activity(lead_id, "done", "Respuesta completada")
             self.set_agent_status(lead_id, "idle", "Listo")
 
             # Parse structured router decision with graceful fallback to plain chat
@@ -1937,20 +2127,62 @@ class ChatHub:
                     review_mode_choice = plan_meta.get("review_mode")
                     validate_dag(tasks)
                     plan_to_execute = (plan_summary, tasks)
-                    intro = str(parsed.get("reply") or plan_summary or "Lanzando workers en worktrees paralelos.").strip()
-                    task_lines = "\n".join(
-                        f"- `{t.id}`" + (f" ({t.worker_role})" if t.worker_role else "") + f": {t.title}"
-                        for t in tasks
+                    plan_summary_text = str(plan_summary or "").strip()
+                    reply_text = str(parsed.get("reply") or "").strip()
+                    plan_headline = plan_summary_text or reply_text or "Plan de trabajo"
+                    detail_text = reply_text or plan_summary_text or "Reparto el trabajo en tareas paralelas."
+                    review_mode_label = str(
+                        review_mode_choice or getattr(self.config, "review_mode", "") or "final"
+                    ).strip() or "final"
+
+                    def _md_cell(value: Any) -> str:
+                        text = " ".join(str(value or "").split())
+                        return text.replace("|", "\\|")
+
+                    table_rows: list[str] = []
+                    for idx, task in enumerate(tasks, start=1):
+                        verify_cmds = [str(cmd).strip() for cmd in task.verify_cmds if str(cmd).strip()]
+                        verify_cell = f"`{verify_cmds[0]}`" if verify_cmds else "revisión"
+                        table_rows.append(
+                            f"| {idx} | {_md_cell(task.title)} (`{task.id}`) | "
+                            f"{_md_cell(task.worker_role or 'worker')} | {_md_cell(verify_cell)} |"
+                        )
+                    plan_content = (
+                        f"**📋 Plan:** {plan_headline}\n\n"
+                        f"{detail_text}\n\n"
+                        "| # | Tarea | Quién | Se verifica con |\n"
+                        "|---|---|---|---|\n"
+                        + "\n".join(table_rows)
+                        + f"\n\n_Revisión: {review_mode_label}. Te aviso aquí cuando termine._"
                     )
+                    plan_meta = {
+                        "kind": "plan",
+                        "run_id": str(self.active_run_id or ""),
+                        "plan_summary": plan_summary_text or plan_headline,
+                        "review_mode": review_mode_label,
+                        "tasks": [
+                            {
+                                "id": task.id,
+                                "title": task.title,
+                                "worker_role": task.worker_role,
+                                "effort": task.effort,
+                                "depends_on": list(task.depends_on),
+                                "verify_cmds": list(task.verify_cmds),
+                            }
+                            for task in tasks
+                        ],
+                    }
+                    self._pending_plan = dict(plan_meta)
                     self._append_message(
                         channel="team",
                         sender_id=lead_id,
                         sender_label=agent.label,
                         sender_role=agent.role,
-                        content=f"{intro}\n\n{task_lines}",
+                        content=plan_content,
                         reasoning=final_reasoning,
                         tools=final_tools,
                         usage=agent.usage,
+                        meta=plan_meta,
                     )
                 except (OutputParseError, DAGError):
                     plan_to_execute = None
@@ -2013,12 +2245,15 @@ class ChatHub:
                     parent_cancel_event=cancel_event,
                 )
             except Exception as exc:
+                with self._lock:
+                    self._pending_plan = None
                 self._append_message(
                     channel="team",
                     sender_id="system",
                     sender_label="Sistema",
                     sender_role="system",
                     content=f"⚠️ No se pudieron lanzar los worktrees: {exc}",
+                    meta={"kind": "run_status", "run_id": self.active_run_id, "status": "failed"},
                 )
             return
 
@@ -2032,7 +2267,7 @@ class ChatHub:
                 for dt in delegates:
                     sub_prompt = self._build_team_prompt(
                         self.agents[dt],
-                        f"El líder (@{lead_id}) te delegó en #equipo:\n{chat_reply_msg['content']}",
+                        f"El líder (@{lead_id}) te delegó en #{self.get_team_names()['team']}:\n{chat_reply_msg['content']}",
                         mode="mention",
                         attachments=attachments,
                     )
@@ -2120,7 +2355,7 @@ class ChatHub:
                         for dt in delegates:
                             sub_prompt = self._build_team_prompt(
                                 self.agents[dt],
-                                f"El líder (@{lead_target}) te delegó en #equipo:\n{reply['content']}",
+                                f"El líder (@{lead_target}) te delegó en #{self.get_team_names()['team']}:\n{reply['content']}",
                                 mode="mention",
                                 attachments=attachments,
                             )
@@ -2181,9 +2416,7 @@ class ChatHub:
         finally:
             if queue_item is not None:
                 self._mark_queue_message(queue_item, "sent")
-            with self._queue_lock:
-                self._team_dispatch_active = False
-            self._maybe_drain_team_queue()
+            self._release_dispatch_lane()
 
     def send_team_message(
         self,
@@ -2196,27 +2429,17 @@ class ChatHub:
     ) -> dict[str, Any]:
         """Post a message to `#equipo`; queue it when another task is still active."""
         self._require_team_config()
-        resolved_attachments = resolve_attachments(self.repo_root, attachments)
-        content = content.strip()
-        if not content and not resolved_attachments:
-            raise ValueError("El mensaje no puede estar vacío.")
+        content, resolved_attachments = self._prepare_user_message(content, attachments)
 
         _lead_id, _mode, targets = self._prepare_team_routing(content)
 
-        def _append_user_message(meta: dict[str, Any] | None = None) -> dict[str, Any]:
-            return self._append_message(
-                channel="team",
-                sender_id="user",
-                sender_label="Tú",
-                sender_role="user",
-                content=content,
-                mentions=targets,
-                attachments=resolved_attachments,
-                meta=meta,
-            )
-
         if not async_exec:
-            user_msg = _append_user_message()
+            user_msg = self._append_user_message(
+                channel="team",
+                content=content,
+                attachments=resolved_attachments,
+                mentions=targets,
+            )
             self._perform_team_dispatch(
                 content,
                 resolved_attachments,
@@ -2237,14 +2460,23 @@ class ChatHub:
                     allow_delegation=allow_delegation,
                     auto_execute=auto_execute,
                 )
-                user_msg = _append_user_message(
-                    {"queued": True, "queue_id": queued.id, "queue_status": "queued"}
+                user_msg = self._append_user_message(
+                    channel="team",
+                    content=content,
+                    attachments=resolved_attachments,
+                    mentions=targets,
+                    meta={"queued": True, "queue_id": queued.id, "queue_status": "queued"},
                 )
                 queued.message_id = user_msg["id"]
             else:
                 self._team_dispatch_active = True
                 try:
-                    user_msg = _append_user_message()
+                    user_msg = self._append_user_message(
+                        channel="team",
+                        content=content,
+                        attachments=resolved_attachments,
+                        mentions=targets,
+                    )
                 except Exception:
                     self._team_dispatch_active = False
                     raise
@@ -2265,6 +2497,7 @@ class ChatHub:
     def handle_orchestrator_event(self, event_type: str, payload: dict[str, Any]) -> None:
         """Receive live lifecycle events emitted by Orchestrator/TaskExecutor."""
         if event_type == "run_initialized":
+            run_id = str(payload.get("run_id", ""))
             with self._lock:
                 self._clear_task_agents()
                 self.active_run_id = str(payload.get("run_id", ""))
@@ -2283,12 +2516,18 @@ class ChatHub:
                     "started_at": utc_now_iso(),
                     "task_order": [],
                 }
+                self._task_updates_by_run[run_id] = {}
+                self._delivery_notes_by_run[run_id] = []
+                if self._pending_plan is not None:
+                    self._plans_by_run[run_id] = self._pending_plan
+                    self._pending_plan = None
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
-                content=f"Worktrees aislados preparados en `{payload.get('integration_branch')}` — arrancando tareas en paralelo.",
+                content=f"Worktrees aislados preparados en `{payload.get('integration_branch') or '-'}`.",
+                meta={"kind": "run_status", "run_id": run_id, "status": "planning"},
             )
             self.bus.emit("run_status", payload)
             self._emit_run_progress(force=True)
@@ -2360,6 +2599,16 @@ class ChatHub:
             with self._lock:
                 if self._live_run_meta is not None and tid not in self._live_run_meta.get("task_order", []):
                     self._live_run_meta.setdefault("task_order", []).append(tid)
+                self._cache_task_update(
+                    run_id=self.active_run_id,
+                    task_id=tid,
+                    title=str(
+                        payload.get("title")
+                        or (self.agents[aid].task_title if aid in self.agents else "")
+                        or tid
+                    ),
+                    worker_role=wrole,
+                )
             self._emit_run_progress(force=True)
             return
 
@@ -2401,6 +2650,22 @@ class ChatHub:
                 has_verify=payload.get("has_verify") if "has_verify" in payload else None,
                 per_task_review=payload.get("per_task_review") if "per_task_review" in payload else None,
             )
+            status_name = str(payload.get("status", "working"))
+            if aid.startswith("task:") and status_name in ("completed", "failed", "cancelled", "blocked"):
+                file_stats = payload.get("file_stats") if isinstance(payload.get("file_stats"), dict) else {}
+                files_changed = [
+                    str(item.get("path")).strip()
+                    for item in file_stats.get("files", [])
+                    if isinstance(item, dict) and str(item.get("path", "")).strip()
+                ]
+                self._cache_task_update(
+                    run_id=self.active_run_id,
+                    task_id=aid[5:],
+                    outcome="done" if status_name == "completed" else status_name,
+                    attempt=int(payload["attempt"]) if payload.get("attempt") is not None else None,
+                    summary=str(payload.get("detail", "")),
+                    files_changed=files_changed,
+                )
             self._emit_run_progress(force=True)
             return
 
@@ -2581,6 +2846,93 @@ class ChatHub:
         if event_type == "team_note":
             sender_id = str(payload.get("sender_id", "system"))
             ag = self.agents.get(sender_id)
+            task_id = str(payload.get("task_id") or "").strip()
+            outcome = str(payload.get("outcome") or "").strip().lower()
+            if task_id and outcome:
+                run_id = str(payload.get("run_id") or self.active_run_id or "")
+                attempt: int | None = None
+                if payload.get("attempt") is not None:
+                    try:
+                        attempt = int(payload["attempt"])
+                    except (TypeError, ValueError):
+                        attempt = None
+                if attempt is None and ag is not None:
+                    attempt = int(ag.attempt or 0) or None
+                summary = str(payload.get("summary") or "").strip()
+                sha = str(payload.get("sha") or payload.get("commit_sha") or "").strip()
+                raw_files = payload.get("files_changed")
+                files_changed = (
+                    [str(item).strip() for item in raw_files if str(item).strip()]
+                    if isinstance(raw_files, list)
+                    else []
+                )
+                known = self._task_updates_by_run.get(run_id, {}).get(task_id, {})
+                task_title = str(payload.get("task_title") or payload.get("title") or "").strip()
+                if not task_title and ag is not None:
+                    task_title = ag.task_title
+                if not task_title:
+                    task_title = str(known.get("title") or "").strip()
+                task_title = task_title or task_id
+                worker_role = str(payload.get("worker_role") or "").strip()
+                if not worker_role and ag is not None and "·" in ag.label:
+                    worker_role = ag.label.split("·", 1)[0].strip()
+                if not worker_role:
+                    worker_role = str(known.get("worker_role") or "").strip()
+                worker_role = worker_role or "worker"
+
+                if outcome == "done":
+                    content = (
+                        f"✅ `{task_id}` ({worker_role}) — {task_title}: "
+                        f"completada en intento {attempt if attempt is not None else 0}"
+                    )
+                    if summary:
+                        content += f" · {summary}"
+                elif outcome == "failed":
+                    content = (
+                        f"❌ `{task_id}` ({worker_role}) — {task_title}: "
+                        f"falló tras {attempt if attempt is not None else 0} intento(s)"
+                    )
+                    if summary:
+                        content += f" · {summary}"
+                elif outcome == "escalated":
+                    content = f"⏫ `{task_id}`: escalada al escalador"
+                elif outcome == "started":
+                    content = f"▶️ `{task_id}` ({worker_role}) — {task_title}: empezando"
+                else:
+                    content = str(payload.get("content", ""))
+
+                self._cache_task_update(
+                    run_id=run_id,
+                    task_id=task_id,
+                    title=task_title,
+                    worker_role=worker_role,
+                    outcome=outcome,
+                    attempt=attempt,
+                    summary=summary,
+                    sha=sha,
+                    files_changed=files_changed,
+                )
+                self._append_message(
+                    channel="team",
+                    sender_id=sender_id,
+                    sender_label=ag.label if ag else str(payload.get("sender_label", "Sistema")),
+                    sender_role=ag.role if ag else str(payload.get("sender_role", "system")),
+                    content=content,
+                    reasoning=str(payload.get("reasoning", "")),
+                    tools=payload.get("tools"),
+                    usage=payload.get("usage"),
+                    meta={
+                        "kind": "task_update",
+                        "run_id": run_id,
+                        "task_id": task_id,
+                        "outcome": outcome,
+                        "attempt": attempt,
+                        "sha": sha,
+                        "summary": summary,
+                        "files_changed": files_changed,
+                    },
+                )
+                return
             self._append_message(
                 channel="team",
                 sender_id=sender_id,
@@ -2590,6 +2942,10 @@ class ChatHub:
                 reasoning=str(payload.get("reasoning", "")),
                 tools=payload.get("tools"),
                 usage=payload.get("usage"),
+                meta={
+                    "kind": "team_note",
+                    "run_id": str(payload.get("run_id") or self.active_run_id or ""),
+                },
             )
             return
 
@@ -2652,47 +3008,304 @@ class ChatHub:
                     f"Los cambios siguen en {integration}; puedes fusionarlos o publicarlos manualmente."
                 )
 
+            with self._lock:
+                notes = self._delivery_notes_by_run.setdefault(run_id, [])
+                if note not in notes:
+                    notes.append(note)
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
                 content=note,
+                meta={"kind": "run_status", "run_id": run_id, "event": event_type},
             )
             return
 
         if event_type == "run_finished":
             self.active_run_id = str(payload.get("run_id", self.active_run_id))
+            run_id = self.active_run_id
             finished_run = None
             try:
                 finished_run = self.store.load_state(self.active_run_id)
                 self.active_run = finished_run
             except FileNotFoundError:
                 pass
-            status_val = str(payload.get("status", ""))
+            status_val = str(payload.get("status", "")) or "failed"
             with self._lock:
                 self._duration_stats = None  # force fresh historical median on next run
                 if self._live_run_meta is not None:
                     self._live_run_meta["status"] = status_val or "completed"
                     self._live_run_meta["phase"] = status_val or "completed"
-            tok_summary = _format_token_breakdown(payload.get("token_usage"))
-            tok_suffix = f"\nTokens — {tok_summary}" if tok_summary else ""
-            if status_val == "completed":
-                note = (
-                    f"Cambios listos en `{payload.get('integration_branch', '-')}`.{tok_suffix}"
-                )
+                plan_info = dict(self._plans_by_run.get(run_id) or {})
+                cached_tasks = {
+                    tid: dict(info)
+                    for tid, info in self._task_updates_by_run.get(run_id, {}).items()
+                }
+                delivery_notes = list(self._delivery_notes_by_run.get(run_id, []))
+
+            branch = str(payload.get("integration_branch") or "").strip()
+            if not branch and self.active_run is not None:
+                branch = str(self.active_run.integration_branch or "").strip()
+            branch = branch or "-"
+
+            plan_summary = str(plan_info.get("plan_summary") or "").strip()
+            if not plan_summary:
+                plan_summary = str((self._live_run_meta or {}).get("goal") or "").strip()
+            if not plan_summary:
+                plan_summary = "Objetivo completado" if status_val == "completed" else "La ejecución no pudo completarse"
+
+            if self.active_run is not None:
+                for tid, ts in self.active_run.tasks.items():
+                    info = cached_tasks.setdefault(tid, {"id": tid})
+                    info.setdefault("title", ts.spec.title or tid)
+                    if not info.get("worker_role"):
+                        info["worker_role"] = ts.spec.worker_role
+                    if ts.status == "completed":
+                        info["outcome"] = "done"
+                    elif ts.status in ("failed", "cancelled", "blocked"):
+                        info["outcome"] = ts.status
+                    if ts.commit_sha and not info.get("sha"):
+                        info["sha"] = ts.commit_sha
+                    if ts.last_error and not info.get("summary"):
+                        info["summary"] = ts.last_error
+
+            task_lines: list[str] = []
+            files_changed: list[str] = []
+            saw_failure = False
+            for tid, info in cached_tasks.items():
+                outcome = str(info.get("outcome") or "").strip().lower()
+                done = outcome in ("done", "completed")
+                if outcome in ("failed", "cancelled", "blocked"):
+                    saw_failure = True
+                marker = "✅" if done else "❌"
+                title = str(info.get("title") or tid).strip() or tid
+                task_lines.append(f"- {marker} `{tid}` — {title}")
+                for path in info.get("files_changed") or []:
+                    path_text = str(path).strip()
+                    if path_text and path_text not in files_changed:
+                        files_changed.append(path_text)
+            if not task_lines:
+                task_lines.append("- Sin tareas registradas.")
+
+            if files_changed:
+                shown = ", ".join(f"`{path}`" for path in files_changed[:12])
+                if len(files_changed) > 12:
+                    shown += f" y {len(files_changed) - 12} más"
+                files_line = shown
             else:
-                note = (
-                    f"El trabajo en worktrees terminó con estado **`{status_val}`** "
-                    f"(`{payload.get('integration_branch', '-')}`).{tok_suffix}"
+                files_line = f"ver rama `{branch}`"
+
+            verification_ok = status_val == "completed" and not saw_failure
+            verification_line = "superada" if verification_ok else "fallida"
+            error_text = str(payload.get("error") or "").strip()
+            if not verification_ok and error_text:
+                verification_line += f" · {error_text[:240]}"
+
+            final_review = payload.get("final_review")
+            if not isinstance(final_review, dict) and self.active_run is not None:
+                final_review = self.active_run.final_review
+            review_line = ""
+            if isinstance(final_review, dict):
+                review_ok = bool(final_review.get("approved"))
+                review_summary = str(final_review.get("summary") or "").strip()
+                review_line = f"**Revisión final:** {'aprobada' if review_ok else 'requiere cambios'}"
+                if review_summary:
+                    review_line += f" — {review_summary}"
+
+            # Auto-apply the integration branch when the run is safe to deliver.
+            # ``self.config`` is the TeamConfig the hub already holds; tolerate a
+            # nested ``team`` section and a missing ``auto_apply`` attribute.
+            auto_apply_enabled = True
+            for config_section in (getattr(self.config, "team", None), self.config):
+                if config_section is not None and hasattr(config_section, "auto_apply"):
+                    auto_apply_enabled = bool(
+                        getattr(config_section, "auto_apply", True)
+                    )
+                    break
+
+            run_matches = (
+                self.active_run is not None
+                and getattr(self.active_run, "run_id", "") == run_id
+            )
+            already_merged = bool(str(payload.get("merged_to_branch") or "").strip())
+            if not already_merged and run_matches:
+                already_merged = bool(
+                    str(getattr(self.active_run, "merged_to_branch", "") or "").strip()
                 )
+            if not already_merged:
+                already_merged = any(
+                    "fusionados automáticamente" in note for note in delivery_notes
+                )
+            review_rejected = (
+                isinstance(final_review, dict)
+                and final_review.get("approved") is False
+            )
+            base_branch_raw = str(payload.get("base_branch") or "").strip()
+            if not base_branch_raw and run_matches:
+                base_branch_raw = str(
+                    getattr(self.active_run, "base_branch", "") or ""
+                ).strip()
+            base_branch = base_branch_raw or None
+
+            apply_attempted = False
+            apply_meta: dict[str, Any] | None = None
+            apply_next_step = ""
+            if (
+                status_val == "completed"
+                and verification_ok
+                and not review_rejected
+                and auto_apply_enabled
+                and not already_merged
+                and not self.dry_run
+                and not payload.get("dry_run")
+                and branch not in ("", "-")
+            ):
+                apply_attempted = True
+                try:
+                    apply_fn = getattr(git_ops, "apply_integration_branch", None)
+                    if apply_fn is None:
+                        raise AttributeError(
+                            "agent_team.git_ops.apply_integration_branch no está disponible"
+                        )
+                    with self._git_op_lock:
+                        apply_result = apply_fn(
+                            self.repo_root,
+                            branch,
+                            base_branch=base_branch,
+                        )
+                    if isinstance(apply_result, dict):
+                        result_ok = bool(apply_result.get("ok"))
+                        result_method = str(apply_result.get("method") or "")
+                        result_message = str(apply_result.get("message") or "").strip()
+                        result_target = str(apply_result.get("target_branch") or "")
+                        result_files = [
+                            str(path) for path in (apply_result.get("files") or [])
+                        ]
+                    else:
+                        result_ok = bool(getattr(apply_result, "ok", False))
+                        result_method = str(getattr(apply_result, "method", "") or "")
+                        result_message = str(
+                            getattr(apply_result, "message", "") or ""
+                        ).strip()
+                        result_target = str(
+                            getattr(apply_result, "target_branch", "") or ""
+                        )
+                        result_files = [
+                            str(path)
+                            for path in (getattr(apply_result, "files", []) or [])
+                        ]
+                    apply_meta = {
+                        "ok": result_ok,
+                        "method": result_method,
+                        "target_branch": result_target,
+                        "files": result_files,
+                    }
+                    if result_ok:
+                        apply_next_step = (
+                            f"✅ {result_message}" if result_message else "✅ Cambios aplicados."
+                        )
+                        normalized_files = [
+                            path.replace("\\", "/").removeprefix("./")
+                            for path in result_files
+                        ]
+                        if any(
+                            path == "src/agent_team"
+                            or path.startswith("src/agent_team/")
+                            or "/src/agent_team/" in path
+                            for path in normalized_files
+                        ):
+                            apply_next_step += (
+                                " Reinicia `agent-team ui` para usar la nueva versión."
+                            )
+                    else:
+                        detail = result_message or "motivo desconocido"
+                        apply_next_step = (
+                            f"⚠️ No apliqué los cambios automáticamente: {detail}. "
+                            f"Para aplicarlos: `git merge {branch}`"
+                        )
+                except Exception as exc:
+                    detail = str(exc).strip() or exc.__class__.__name__
+                    apply_meta = {
+                        "ok": False,
+                        "method": "error",
+                        "target_branch": "",
+                        "files": [],
+                    }
+                    apply_next_step = (
+                        f"⚠️ No apliqué los cambios automáticamente: {detail}. "
+                        f"Para aplicarlos: `git merge {branch}`"
+                    )
+
+            headline = (
+                f"🏁 **Terminado** — {plan_summary}"
+                if status_val == "completed"
+                else f"⚠️ **Terminado con problemas** ({status_val})"
+            )
+            lines = [headline, "", "**Tareas:**", *task_lines, "", f"**Archivos cambiados:** {files_line}"]
+            lines.append(f"**Verificación:** {verification_line}")
+            if review_line:
+                lines.append(review_line)
+            if status_val == "completed":
+                lines.append(f"Cambios listos en `{branch}`.")
+            else:
+                lines.append(
+                    f"El trabajo en worktrees terminó con estado **`{status_val}`** (`{branch}`)."
+                )
+            tok_summary = _format_token_breakdown(payload.get("token_usage"))
+            lines.append(f"Tokens — {tok_summary or 'sin datos'}")
+            if apply_attempted and apply_next_step:
+                next_step = apply_next_step
+            elif status_val == "completed":
+                pr_url = str(getattr(self.active_run, "pr_url", "") or "").strip() if self.active_run else ""
+                if pr_url:
+                    next_step = f"Revisa y fusiona el PR: {pr_url}"
+                elif delivery_notes:
+                    next_step = " ".join(delivery_notes)
+                else:
+                    next_step = (
+                        f"Fusiona la rama `{branch}` en tu rama actual o abre un PR desde ella."
+                    )
+            else:
+                next_step = " ".join(delivery_notes)
+                retry = f"Revisa el error y reintenta con `agent-team resume {run_id}`."
+                next_step = f"{next_step} {retry}".strip() if next_step else retry
+            lines.extend(["", f"**Siguiente paso:** {next_step}"])
+
+            summary_meta: dict[str, Any] = {
+                "kind": "run_summary",
+                "run_id": run_id,
+                "status": status_val,
+                "plan_summary": plan_summary,
+                "review_mode": str(payload.get("review_mode") or plan_info.get("review_mode") or ""),
+                "tasks": [
+                    {
+                        "id": tid,
+                        "title": str(info.get("title") or tid),
+                        "outcome": str(info.get("outcome") or ""),
+                        "attempt": info.get("attempt"),
+                        "sha": str(info.get("sha") or ""),
+                        "summary": str(info.get("summary") or ""),
+                        "files_changed": list(info.get("files_changed") or []),
+                    }
+                    for tid, info in cached_tasks.items()
+                ],
+                "files_changed": files_changed,
+                "verification": verification_ok,
+                "final_review": final_review if isinstance(final_review, dict) else None,
+                "delivery": delivery_notes,
+            }
+            if apply_meta is not None:
+                summary_meta["apply"] = apply_meta
+            if finished_run is not None:
+                summary_meta["run_summary"] = self._finished_run_card(finished_run)
             self._append_message(
                 channel="team",
                 sender_id="system",
                 sender_label="Sistema",
                 sender_role="system",
-                content=note,
-                meta={"run_summary": self._finished_run_card(finished_run)} if finished_run else None,
+                content="\n".join(lines),
+                meta=summary_meta,
             )
             self.bus.emit("run_status", payload)
             self._emit_run_progress(force=True)
@@ -2728,15 +3341,22 @@ class ChatHub:
 
         from agent_team.presets import Orchestrator  # local import avoids circular dependency
 
-        cfg = build_mock_config(preset=preset or self.config.preset) if (dry_run or self.dry_run) else self.config
-        if dry_run or self.dry_run:
+        run_is_dry = dry_run or self.dry_run
+        cfg = build_mock_config(preset=preset or self.config.preset) if run_is_dry else self.config
+        if run_is_dry:
             # A dry run must never apply its integration branch to the user's active branch.
             cfg.auto_merge_target = False
+
+        def _on_event(event_type: str, event_payload: dict[str, Any]) -> None:
+            if run_is_dry and event_type == "run_finished":
+                event_payload = {**event_payload, "dry_run": True}
+            self.handle_orchestrator_event(event_type, event_payload)
+
         orch = Orchestrator(
             repo_root=self.repo_root,
             config=cfg,
             log=lambda _msg: None,
-            on_event=self.handle_orchestrator_event,
+            on_event=_on_event,
             cancel_event=cancel_ev,
         )
 
@@ -3175,15 +3795,51 @@ class ChatHub:
     def _serialize_tier_spec(spec: AgentSpec | None, agent_name: str = "") -> dict[str, Any]:
         return team_config_ops.serialize_tier_spec(spec, agent_name)
 
+    def _copy_team_names(self, target: TeamConfig, *sources: TeamConfig) -> None:
+        """Carry display-name attributes onto a rebuilt config when available."""
+        for attr in ("team_name", "lead_name", "escalator_name", "agent_names"):
+            for source in sources:
+                if hasattr(source, attr):
+                    value = getattr(source, attr)
+                    if attr == "agent_names":
+                        value = dict(value or {})
+                    setattr(target, attr, value)
+                    break
+
+    def get_team_names(self) -> dict[str, Any]:
+        """Return the configurable display names for the team, lead, and escalator."""
+        with self._lock:
+            names: dict[str, Any] = {
+                "team": str(
+                    getattr(self.config, "team_name", "") or DEFAULT_TEAM_NAME
+                ),
+                "lead": str(
+                    getattr(self.config, "lead_name", "") or DEFAULT_LEAD_NAME
+                ),
+                "escalator": str(
+                    getattr(self.config, "escalator_name", "") or DEFAULT_ESCALATOR_NAME
+                ),
+            }
+            agent_names = {
+                str(agent_id).strip(): str(name).strip()
+                for agent_id, name in (getattr(self.config, "agent_names", {}) or {}).items()
+                if str(agent_id).strip() and str(name).strip()
+            }
+            if agent_names:
+                names["agents"] = agent_names
+            return names
+
     def get_models_config_view(self) -> dict[str, Any]:
         """Return active 3-tier model configuration, policies, save targets, and providers."""
         with self._lock:
-            return team_config_ops.build_models_config_view(
+            view = team_config_ops.build_models_config_view(
                 cfg=self.config,
                 repo_root=self.repo_root,
                 config_path=self.config_path,
                 dry_run=self.dry_run,
             )
+            view["team_names"] = self.get_team_names()
+            return view
 
     def _build_tier_agent(
         self,
@@ -3204,6 +3860,7 @@ class ChatHub:
         with self._lock:
             if self._run_in_progress:
                 return
+            previous_cfg = self.config
             self.config = TeamConfig(
                 preset=source_cfg.preset,
                 base_ref=self.config.base_ref,
@@ -3234,6 +3891,7 @@ class ChatHub:
                 },
                 opencode_relay=dict(source_cfg.opencode_relay),
             )
+            self._copy_team_names(self.config, source_cfg, previous_cfg)
             if config_path is not None:
                 self.config_path = config_path
                 self.config_required = False
@@ -3393,6 +4051,7 @@ class ChatHub:
                 agents=new_agents,
                 opencode_relay=dict(cur.opencode_relay),
             )
+            self._copy_team_names(new_cfg, cur)
 
             save_scope = str(payload.get("save_scope", "memory")).strip().lower()
             saved_path = ""
@@ -3542,6 +4201,136 @@ class ChatHub:
             "state": self.snapshot(),
         }
 
+    def update_team_names(
+        self,
+        team: str | None = None,
+        lead: str | None = None,
+        escalator: str | None = None,
+        save_scope: str = "project",
+    ) -> dict[str, Any]:
+        """Rename team/lead/escalator display labels, update members, and persist."""
+        names = self.get_team_names()
+        if team is not None:
+            names["team"] = _normalize_display_name(team) or names["team"]
+        if lead is not None:
+            names["lead"] = _normalize_display_name(lead) or names["lead"]
+        if escalator is not None:
+            names["escalator"] = _normalize_display_name(escalator) or names["escalator"]
+
+        scope = str(save_scope or "memory").strip().lower()
+        if scope not in ("memory", "project", "global"):
+            raise ValueError(f"save_scope inválido: {scope!r}")
+
+        updated_members: list[str] = []
+        with self._lock:
+            self.config.team_name = names["team"]
+            self.config.lead_name = names["lead"]
+            self.config.escalator_name = names["escalator"]
+
+            roles = self.config.roles
+            lead_spec = roles.get("lead")
+            reviewer_spec = roles.get("reviewer") if self.config.review_enabled else None
+            escalator_spec = roles.get("escalator")
+
+            lead_agent = self.agents.get("lead")
+            if lead_agent is not None:
+                shares_escalator = bool(
+                    escalator_spec
+                    and escalator_spec == lead_spec
+                    and escalator_spec != reviewer_spec
+                )
+                lead_agent.label = (
+                    f"{names['lead']} / {names['escalator']}"
+                    if shares_escalator
+                    else names["lead"]
+                )
+                updated_members.append("lead")
+
+            escalator_agent = self.agents.get("escalator")
+            if escalator_agent is not None:
+                escalator_agent.label = names["escalator"]
+                updated_members.append("escalator")
+
+            reviewer_agent = self.agents.get("reviewer")
+            if (
+                reviewer_agent is not None
+                and escalator_spec
+                and escalator_spec == reviewer_spec
+            ):
+                reviewer_agent.label = f"Revisor / {names['escalator']}"
+                updated_members.append("reviewer")
+
+            if scope == "project":
+                target = (self.repo_root / ".agent-team" / "team.toml").resolve()
+                save_config(self.config, target)
+                self.config_path = target
+            elif scope == "global":
+                target = global_config_path()
+                save_config(self.config, target)
+                self.config_path = target
+
+        for member_id in updated_members:
+            agent = self.agents.get(member_id)
+            if agent is not None:
+                self.bus.emit("agent_registered", agent.to_public_dict())
+        self.bus.emit("team_names_updated", dict(names))
+        return dict(names)
+
+    def update_agent_names(
+        self,
+        names: dict[str, str],
+        save_scope: str = "memory",
+    ) -> dict[str, Any]:
+        """Rename individual agents by id, update live labels, and persist by scope."""
+        if not isinstance(names, dict):
+            raise ValueError("Los nombres de agentes deben ser un objeto {agent_id: nombre}.")
+
+        scope = str(save_scope or "memory").strip().lower()
+        if scope not in ("memory", "project", "global"):
+            raise ValueError(f"save_scope inválido: {scope!r}")
+
+        updated_members: list[str] = []
+        with self._lock:
+            agent_names = {
+                str(agent_id).strip(): str(name).strip()
+                for agent_id, name in (getattr(self.config, "agent_names", {}) or {}).items()
+                if str(agent_id).strip() and str(name).strip()
+            }
+
+            for raw_agent_id, raw_name in names.items():
+                agent_id = str(raw_agent_id or "").strip()
+                if not agent_id:
+                    raise ValueError("El identificador de agente no puede estar vacío.")
+                display_name = _normalize_display_name(raw_name)
+                if not display_name:
+                    continue
+                agent_names[agent_id] = display_name
+                agent = self.agents.get(agent_id)
+                if agent is not None:
+                    agent.label = display_name
+                    updated_members.append(agent_id)
+
+            self.config.agent_names = agent_names
+
+            if scope == "project":
+                target = (self.repo_root / ".agent-team" / "team.toml").resolve()
+                save_config(self.config, target)
+                self.config_path = target
+            elif scope == "global":
+                target = global_config_path()
+                save_config(self.config, target)
+                self.config_path = target
+
+            names_view = self.get_team_names()
+            names_view["agents"] = dict(agent_names)
+
+        for member_id in updated_members:
+            agent = self.agents.get(member_id)
+            if agent is not None:
+                self.bus.emit("agent_registered", agent.to_public_dict())
+        self.bus.emit("team_names_updated", dict(names_view))
+        return dict(names_view)
+
     def snapshot(self) -> dict[str, Any]:
         """Return full serializable state for initial UI load (`GET /api/state`)."""
         with self._lock:
@@ -3569,6 +4358,7 @@ class ChatHub:
                 "preset": self.config.preset,
                 "dry_run": self.dry_run,
                 "config_required": self.config_required,
+                "team_names": self.get_team_names(),
                 "run_in_progress": self._run_in_progress,
                 **self._execution_state_locked(),
                 "git_status": git_ops.git_status(self.repo_root),

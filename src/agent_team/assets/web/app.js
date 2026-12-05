@@ -18,7 +18,11 @@
     splitTaskLabel,
     agentMatches,
     renderMarkdown,
+    renderInline,
     renderDiffLines,
+    messageKind,
+    taskChipClass,
+    planProgress,
     EFFORT_LABELS,
     ALL_EFFORTS,
     CHEVRON_UD_SVG,
@@ -28,7 +32,24 @@
     ARROW_LEFT_SVG,
     iconForProvider,
     effortFromSpec,
+    displayNameFor: helperDisplayNameFor,
+    DEFAULT_TEAM_NAMES: helperDefaultTeamNames,
   } = window.AgentTeamUI;
+
+  const DEFAULT_TEAM_NAMES =
+    helperDefaultTeamNames && typeof helperDefaultTeamNames === "object"
+      ? helperDefaultTeamNames
+      : { team: "equipo", lead: "Líder", escalator: "Escalador" };
+  const displayNameFor =
+    typeof helperDisplayNameFor === "function"
+      ? helperDisplayNameFor
+      : (agentId, names) => {
+          const key = String(agentId || "").trim();
+          const source = names && typeof names === "object" ? names : DEFAULT_TEAM_NAMES;
+          if (key === "lead") return String(source.lead || DEFAULT_TEAM_NAMES.lead);
+          if (key === "escalator") return String(source.escalator || DEFAULT_TEAM_NAMES.escalator);
+          return null;
+        };
 
   const NEAR_BOTTOM_PX = 80;
   const COMPOSER_MAX_HEIGHT = 180;
@@ -37,6 +58,13 @@
   const MAX_ATTACHMENTS = 10;
   const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
   const DEFAULT_VOICE_LANG = "es-ES";
+  const AGENT_ACTIVITY_REMOVE_MS = 1200;
+  const AGENT_ACTIVITY_TEXT = {
+    thinking: (name) => `${name} está pensando…`,
+    working: (name) => `${name} está trabajando…`,
+    done: (name) => `${name} terminó`,
+    error: (name) => `${name} tuvo un error`,
+  };
 
   const state = {
     repoName: "",
@@ -52,8 +80,14 @@
     runStripExpanded: false,
     agents: {},
     workerTemplate: null,
+    teamNames: { ...DEFAULT_TEAM_NAMES },
+    teamNamesLoaded: false,
     teamMessages: [],
     activeChannel: "team", // "team" | "worker_template" | "agent:<id>"
+    contextTarget: null, // { type: "team" } | { type: "agent", agentId }
+    contextMenuAnchor: null,
+    renameTarget: null,
+    renameOpener: null,
     unreadByChannel: { team: 0 },
     liveStreams: {}, // `${channel}::${agentId}` -> { text }
     liveReasoningByAgent: {}, // agentId -> string
@@ -96,8 +130,10 @@
     localProjectPath: document.getElementById("localProjectPath"),
     openProjectFromGithubBtn: document.getElementById("openProjectFromGithubBtn"),
     usageRingsBar: document.getElementById("usageRingsBar"),
+    settingsBtn: document.getElementById("settingsBtn"),
     usageHoverPopover: document.getElementById("usageHoverPopover"),
     teamChannelBtn: document.getElementById("teamChannelBtn"),
+    teamChannelName: document.getElementById("teamChannelName"),
     teamUnread: document.getElementById("teamUnread"),
     agentSearchInput: document.getElementById("agentSearchInput"),
     baseAgentsList: document.getElementById("baseAgentsList"),
@@ -105,6 +141,11 @@
     taskAgentsCount: document.getElementById("taskAgentsCount"),
     workerTemplateBtn: document.getElementById("workerTemplateBtn"),
     workerTemplateSub: document.getElementById("workerTemplateSub"),
+    agentContextMenu: document.getElementById("agentContextMenu"),
+    renameOverlay: document.getElementById("renameOverlay"),
+    renameForm: document.getElementById("renameForm"),
+    renameInput: document.getElementById("renameInput"),
+    renameCancel: document.getElementById("renameCancel"),
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
     resumeRunBtn: document.getElementById("resumeRunBtn"),
@@ -134,6 +175,7 @@
     scrollToBottomBtn: document.getElementById("scrollToBottomBtn"),
     composerWrap: document.getElementById("composerWrap"),
     chatPane: document.querySelector(".chat-pane"),
+    agentActivity: document.getElementById("agent-activity"),
     mentionPopover: document.getElementById("mentionPopover"),
     composerForm: document.getElementById("composerForm"),
     teamConfigNotice: document.getElementById("teamConfigNotice"),
@@ -164,6 +206,7 @@
     cancelGithubRepoModalBtn: document.getElementById("cancelGithubRepoModalBtn"),
     modelAccountPopover: document.getElementById("modelAccountPopover"),
     popoverTargetBar: document.getElementById("popoverTargetBar"),
+    leadTargetTab: document.getElementById("leadTargetTab"),
     openbotPopoverMount: document.getElementById("openbotPopoverMount"),
     diffModal: document.getElementById("diffModal"),
     diffModalTitle: document.getElementById("diffModalTitle"),
@@ -290,6 +333,218 @@
     }
   }
 
+  // ---------------------------------------------------------------- Team names
+  function unwrapTeamNames(source) {
+    const payload = source && typeof source === "object" ? source : {};
+    if (payload.team_names && typeof payload.team_names === "object") return payload.team_names;
+    if (payload.names && typeof payload.names === "object") return payload.names;
+    if (payload.state && typeof payload.state === "object") {
+      if (payload.state.team_names && typeof payload.state.team_names === "object") {
+        return payload.state.team_names;
+      }
+      if (payload.state.names && typeof payload.state.names === "object") {
+        return payload.state.names;
+      }
+    }
+    return payload;
+  }
+
+  function normalizeTeamNames(source) {
+    const payload = unwrapTeamNames(source);
+    const current = state.teamNames || DEFAULT_TEAM_NAMES;
+    const pick = (raw, fallback) => {
+      if (typeof raw !== "string") return fallback;
+      const value = raw.trim().slice(0, 40);
+      return value || fallback;
+    };
+    return {
+      team: pick(payload.team ?? payload.team_name, current.team || DEFAULT_TEAM_NAMES.team),
+      lead: pick(payload.lead ?? payload.lead_name, current.lead || DEFAULT_TEAM_NAMES.lead),
+      escalator: pick(
+        payload.escalator ?? payload.escalator_name,
+        current.escalator || DEFAULT_TEAM_NAMES.escalator
+      ),
+    };
+  }
+
+  function syncTeamNamesControls() {
+    const names = state.teamNames || DEFAULT_TEAM_NAMES;
+    if (els.teamChannelName) els.teamChannelName.textContent = names.team;
+    if (els.leadTargetTab) els.leadTargetTab.textContent = names.lead;
+  }
+
+  function applyTeamNames(source) {
+    state.teamNames = normalizeTeamNames(source);
+    state.teamNamesLoaded = true;
+    syncTeamNamesControls();
+    renderSidebar();
+    renderMessages();
+  }
+
+  async function loadTeamNames() {
+    try {
+      const res = await fetch("/api/team/names");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      applyTeamNames(data);
+    } catch (_err) {
+      if (!state.teamNamesLoaded) applyTeamNames(DEFAULT_TEAM_NAMES);
+    }
+  }
+
+  // ---------------------------------------------------------------- Context menu & rename
+  const CONTEXT_MENU_MARGIN = 8;
+  let renameErrorEl = null;
+
+  function ensureRenameError() {
+    if (renameErrorEl && document.body.contains(renameErrorEl)) return renameErrorEl;
+    if (!els.renameForm) return null;
+    renameErrorEl = document.createElement("p");
+    renameErrorEl.id = "renameError";
+    renameErrorEl.className = "rename-error form-error hidden";
+    renameErrorEl.setAttribute("role", "alert");
+    els.renameForm.insertBefore(renameErrorEl, els.renameForm.firstChild);
+    return renameErrorEl;
+  }
+
+  function currentNameForTarget(target) {
+    if (!target) return "";
+    if (target.type === "team") {
+      return String((state.teamNames && state.teamNames.team) || DEFAULT_TEAM_NAMES.team);
+    }
+    const agent = state.agents[target.agentId];
+    if (agent) return cleanAgentTitle(agent);
+    return String(target.agentId || "");
+  }
+
+  function focusIfConnected(el) {
+    if (el && document.contains(el) && typeof el.focus === "function") {
+      el.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function openAgentContextMenu(target, x, y, anchorEl) {
+    if (!els.agentContextMenu || !target) return;
+    closeAgentContextMenu(false);
+    state.contextTarget = target;
+    state.contextMenuAnchor = anchorEl || null;
+    const menu = els.agentContextMenu;
+    menu.hidden = false;
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    const rect = menu.getBoundingClientRect();
+    const margin = CONTEXT_MENU_MARGIN;
+    const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+    const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+    menu.style.left = `${Math.min(Math.max(margin, x), maxLeft)}px`;
+    menu.style.top = `${Math.min(Math.max(margin, y), maxTop)}px`;
+    const firstItem = menu.querySelector(".context-menu-item");
+    if (firstItem) firstItem.focus();
+  }
+
+  function closeAgentContextMenu(restoreFocus) {
+    const wasOpen = Boolean(els.agentContextMenu && !els.agentContextMenu.hidden);
+    if (els.agentContextMenu) els.agentContextMenu.hidden = true;
+    state.contextTarget = null;
+    const anchor = state.contextMenuAnchor;
+    state.contextMenuAnchor = null;
+    if (restoreFocus && wasOpen) focusIfConnected(anchor);
+  }
+
+  function openRenameDialog(target, openerEl) {
+    if (!els.renameOverlay || !els.renameInput || !target) return;
+    state.renameTarget = target;
+    state.renameOpener = openerEl || null;
+    const errorEl = ensureRenameError();
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    els.renameInput.value = currentNameForTarget(target);
+    els.renameInput.removeAttribute("aria-invalid");
+    els.renameOverlay.hidden = false;
+    window.requestAnimationFrame(() => {
+      els.renameInput.focus();
+      els.renameInput.select();
+    });
+  }
+
+  function closeRenameDialog(restoreFocus) {
+    const wasOpen = Boolean(els.renameOverlay && !els.renameOverlay.hidden);
+    if (els.renameOverlay) els.renameOverlay.hidden = true;
+    state.renameTarget = null;
+    const opener = state.renameOpener;
+    state.renameOpener = null;
+    if (restoreFocus && wasOpen && !focusIfConnected(opener)) {
+      focusIfConnected(els.teamChannelBtn);
+    }
+  }
+
+  async function submitRename(ev) {
+    ev.preventDefault();
+    if (!els.renameInput) return;
+    const target = state.renameTarget;
+    if (!target) return;
+    const value = String(els.renameInput.value || "").trim().slice(0, 40);
+    const errorEl = ensureRenameError();
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    els.renameInput.removeAttribute("aria-invalid");
+    if (!value) {
+      if (errorEl) {
+        errorEl.textContent = "El nombre no puede estar vacío.";
+        errorEl.classList.remove("hidden");
+      }
+      els.renameInput.setAttribute("aria-invalid", "true");
+      els.renameInput.focus();
+      return;
+    }
+
+    const payload = { save_scope: "project" };
+    if (target.type === "team") payload.team = value;
+    else if (target.agentId === "lead") payload.lead = value;
+    else if (target.agentId === "escalator") payload.escalator = value;
+    else payload.agents = { [target.agentId]: value };
+
+    const submitBtn = els.renameForm ? els.renameForm.querySelector('button[type="submit"]') : null;
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/team/names", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      applyTeamNames(data);
+      closeRenameDialog(true);
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (errorEl) {
+        errorEl.textContent = message;
+        errorEl.classList.remove("hidden");
+      }
+      els.renameInput.setAttribute("aria-invalid", "true");
+      toast(message, "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
+  function handleContextMenuAction(ev) {
+    const item = ev.target.closest('[data-action="rename"]');
+    if (!item) return;
+    const target = state.contextTarget;
+    const anchor = state.contextMenuAnchor;
+    closeAgentContextMenu(false);
+    if (!target) return;
+    openRenameDialog(target, anchor);
+  }
+
   // ---------------------------------------------------------------- Drawer
   function syncSidebarAvailability() {
     if (!els.sidebar || !els.toggleSidebarBtn) return;
@@ -341,7 +596,8 @@
 
   function cleanAgentTitle(ag) {
     if (!ag) return "";
-    if (ag.agent_id === "lead") return "Líder";
+    const displayName = displayNameFor(ag.agent_id, state.teamNames);
+    if (displayName) return displayName;
     if (ag.agent_id === "reviewer") return "Revisor";
     const raw = String(ag.label || ag.agent_id || "");
     if (isTaskAgent(ag)) return raw.replace(/^worker\s*·\s*/i, "").trim() || raw;
@@ -414,7 +670,7 @@
     }
 
     return `
-      <button class="channel-row ${active ? "active" : ""}" data-channel="${esc(channel)}" type="button" ${active ? 'aria-current="page"' : ""} title="${esc(fullTitle)}${modelShort ? ` · ${esc(modelShort)}` : ""}">
+      <button class="channel-row ${active ? "active" : ""}" data-channel="${esc(channel)}" data-agent-id="${esc(ag.agent_id)}" type="button" aria-haspopup="menu" ${active ? 'aria-current="page"' : ""} title="${esc(fullTitle)}${modelShort ? ` · ${esc(modelShort)}` : ""}">
         ${iconHtml}
         <span class="channel-main">
           ${labelHtml}
@@ -428,6 +684,7 @@
   function renderSidebar() {
     const unreadTeam = state.unreadByChannel.team || 0;
     const isTeamActive = state.activeChannel === "team";
+    if (els.teamChannelName) els.teamChannelName.textContent = state.teamNames.team;
     els.teamChannelBtn.classList.toggle("active", isTeamActive);
     if (isTeamActive) els.teamChannelBtn.setAttribute("aria-current", "page");
     else els.teamChannelBtn.removeAttribute("aria-current");
@@ -486,6 +743,16 @@
       container.innerHTML = list.map(renderAgentRow).join("");
       container.querySelectorAll(".channel-row").forEach((btn) => {
         btn.addEventListener("click", () => selectChannel(btn.dataset.channel));
+        if (!btn.dataset.agentId) return;
+        btn.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          openAgentContextMenu(
+            { type: "agent", agentId: btn.dataset.agentId },
+            ev.clientX,
+            ev.clientY,
+            btn
+          );
+        });
       });
     };
 
@@ -531,7 +798,7 @@
     return { short, detail: parts.join(" · ") };
   }
 
-  function renderRunSummaryCard(summary) {
+  function renderDetailedRunSummaryCard(summary) {
     const run = state.runs.find((r) => r.run_id === summary.run_id);
     const status = { completed: "Ejecución completada", cancelled: "Ejecución cancelada",
       failed: "Ejecución fallida", interrupted: "Ejecución interrumpida" }[summary.status] || "Resultado de ejecución";
@@ -565,8 +832,128 @@
     </article>`;
   }
 
-  function renderMessageRow(msg) {
-    if (msg.meta?.run_summary) return renderRunSummaryCard(msg.meta.run_summary);
+  function splitPlanContent(content) {
+    const source = String(content || "");
+    const lines = source.split(/\r?\n/);
+    if (!lines.length) return { summary: "", body: source };
+    const first = lines[0].trim();
+    const match = first.match(/^(?:\*\*)?📋\s*Plan(?:\*\*)?:?\s*(.*)$/i);
+    if (!match) return { summary: "", body: source };
+    let summary = String(match[1] || "").trim();
+    if (summary.endsWith("**")) summary = summary.slice(0, -2).trim();
+    // The typed card header already repeats "📋 Plan" + summary, so drop the
+    // echoed headline line while keeping the reply and task table intact.
+    lines.shift();
+    return { summary, body: lines.join("\n").replace(/^\s*\n/, "") };
+  }
+
+  function planTaskId(task) {
+    if (!task || typeof task !== "object") return "";
+    return String(task.id || task.task_id || "").trim();
+  }
+
+  function planTaskOutcome(planMsg, taskId, allMessages, planIndex) {
+    if (!taskId) return "";
+    const meta = planMsg.meta && typeof planMsg.meta === "object" ? planMsg.meta : {};
+    const planRunId = String(meta.run_id || "").trim();
+    const messages = Array.isArray(allMessages) ? allMessages : [];
+    let outcome = "";
+    for (let idx = planIndex + 1; idx < messages.length; idx += 1) {
+      const candidate = messages[idx];
+      const kind = messageKind(candidate);
+      if (kind === "plan") break; // a new plan starts a new run history segment
+      if (kind !== "task_update") continue;
+      const cMeta = candidate && candidate.meta && typeof candidate.meta === "object" ? candidate.meta : {};
+      if (String(cMeta.task_id || "").trim() !== taskId) continue;
+      const updateRunId = String(cMeta.run_id || "").trim();
+      if (planRunId && updateRunId && planRunId !== updateRunId) continue;
+      const next = String(cMeta.outcome || "").trim().toLowerCase();
+      if (next) outcome = next;
+    }
+    return outcome;
+  }
+
+  function renderPlanCard(msg, allMessages, msgIndex) {
+    const meta = msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+    const split = splitPlanContent(msg.content);
+    const summary = String(meta.plan_summary || "").trim() || split.summary;
+    const bodyHtml = String(split.body || "").trim() ? renderMarkdown(split.body) : "";
+    const tasks = Array.isArray(meta.tasks) ? meta.tasks.filter((task) => task && typeof task === "object") : [];
+    const outcomes = tasks.map((task) => planTaskOutcome(msg, planTaskId(task), allMessages, msgIndex));
+    const progress = planProgress(outcomes);
+    const statusLabels = { pending: "pendiente", running: "en curso", done: "completada", failed: "con error" };
+
+    const chipsHtml = tasks
+      .map((task, idx) => {
+        const taskId = planTaskId(task);
+        const chipClass = taskChipClass(outcomes[idx]);
+        const statusKey = chipClass.replace("task-chip--", "");
+        const label = String(task.title || task.worker_role || taskId || "Tarea").trim();
+        const role = String(task.worker_role || "").trim();
+        const title = [taskId, role].filter(Boolean).join(" · ") || label;
+        return `<span class="task-chip ${chipClass}" data-task-id="${esc(taskId)}" title="${esc(title)}" aria-label="${esc(`${taskId || label}: ${statusLabels[statusKey] || statusKey}`)}"><span class="task-chip-dot" aria-hidden="true"></span><span class="task-chip-label">${esc(label)}</span></span>`;
+      })
+      .join("");
+
+    const progressClass =
+      progress.total > 0 && progress.done === progress.total ? "plan-progress is-complete" : "plan-progress";
+
+    return `
+      <article class="msg-card msg-card--plan" data-run-id="${esc(meta.run_id || "")}">
+        <header class="msg-card-head">
+          <span class="msg-card-title">📋 Plan</span>
+          <span class="${progressClass}">${progress.done}/${progress.total} completadas</span>
+        </header>
+        ${summary ? `<p class="msg-card-summary">${esc(summary)}</p>` : ""}
+        ${chipsHtml ? `<div class="plan-tasks">${chipsHtml}</div>` : ""}
+        ${bodyHtml ? `<div class="msg-body msg-card-body">${bodyHtml}</div>` : ""}
+      </article>`;
+  }
+
+  function renderTaskUpdateRow(msg, msgIndex) {
+    const meta = msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+    const summary = String(meta.summary || "").trim();
+    const contentHtml = String(msg.content || "").trim() ? renderInline(esc(msg.content)) : "";
+    const detailsHtml = summary
+      ? `
+        <details class="msg-details msg-details--compact" data-detail-key="task-update-${esc(msg.id || msgIndex)}">
+          <summary><span class="details-chev" aria-hidden="true">${CHEVRON_RIGHT_SVG}</span><span>Detalle</span></summary>
+          <div class="msg-details-content">${esc(summary)}</div>
+        </details>`
+      : "";
+    return `
+      <article class="msg-row msg-row--compact" data-task-id="${esc(meta.task_id || "")}" data-outcome="${esc(meta.outcome || "")}">
+        <div class="msg-compact-line">${contentHtml}</div>
+        ${detailsHtml}
+      </article>`;
+  }
+
+  function renderRunSummaryCard(msg) {
+    const content = String(msg.content || "").trim();
+    const isOk = content.startsWith("🏁");
+    return `
+      <article class="msg-card msg-card--summary ${isOk ? "is-ok" : "is-warn"}">
+        <div class="msg-body msg-card-body">${content ? renderMarkdown(content) : ""}</div>
+        ${msg.meta?.run_summary ? renderDetailedRunSummaryCard(msg.meta.run_summary) : ""}
+      </article>`;
+  }
+
+  function renderRunStatusLine(msg) {
+    const contentHtml = String(msg.content || "").trim() ? renderInline(esc(msg.content)) : "";
+    return `
+      <article class="msg-row system msg-row--status">
+        <div class="msg-body">${contentHtml}</div>
+      </article>`;
+  }
+
+  function renderMessageRow(msg, allMessages = [], msgIndex = -1) {
+    if (msg.meta?.run_summary && !msg.content) return renderDetailedRunSummaryCard(msg.meta.run_summary);
+    const kind = messageKind(msg);
+    if (kind === "plan") return renderPlanCard(msg, allMessages, msgIndex);
+    if (kind === "task_update") return renderTaskUpdateRow(msg, msgIndex);
+    if (kind === "run_summary") return renderRunSummaryCard(msg);
+    if (kind === "run_status") return renderRunStatusLine(msg);
+
     const roleCls = msg.sender_role === "user" ? "user" : msg.sender_role === "system" ? "system" : "agent";
     const queueStatus = state.queueMessageStatuses.get(msg.id) ?? msg.meta?.queue_status ?? (msg.meta?.queued
       ? (state.pendingQueue.some((item) => item.id === msg.meta.queue_id) ? "queued" : "")
@@ -1004,6 +1391,7 @@
     els.composerWrap.classList.toggle("hidden", isTemplate);
     els.memberConfigBar.classList.toggle("hidden", isTeam);
     renderRunStrip();
+    syncAgentActivityVisibility();
 
     if (isTemplate) {
       els.chatTitle.textContent = "Plantilla workers";
@@ -1020,12 +1408,13 @@
     state.forceScroll = false;
     const prevTop = streamEl.scrollTop;
 
+    const teamChannelTitle = `# ${state.teamNames.team}`;
     let allMsgs = [];
-    let emptyHeading = "# equipo";
+    let emptyHeading = teamChannelTitle;
     let activeAgent = null;
 
     if (isTeam) {
-      els.chatTitle.textContent = "# equipo";
+      els.chatTitle.textContent = teamChannelTitle;
       els.composerInput.placeholder = "Escribe al equipo…";
       els.agentDiffBtn.classList.add("hidden");
       allMsgs = state.teamMessages;
@@ -1043,7 +1432,7 @@
     if (!isTeam && activeAgent && hasWorkerProgress(activeAgent)) {
       parts.push(renderWorkerProgressBlock(activeAgent, openDetailsSet));
     }
-    parts.push(...allMsgs.map(renderMessageRow));
+    parts.push(...allMsgs.map((msg, idx) => renderMessageRow(msg, allMsgs, idx)));
 
     Object.entries(state.liveStreams).forEach(([key, live]) => {
       if (!key.startsWith(`${state.activeChannel}::`)) return;
@@ -1077,6 +1466,96 @@
     streamEl.scrollTop = stick ? streamEl.scrollHeight : prevTop;
     updateScrollButton();
     updateComposerControls();
+  }
+
+  // ---------------------------------------------------------------- Live agent activity
+  const agentActivityTimers = {}; // agentId -> removal timeout id
+
+  function agentActivityRow(agentId) {
+    if (!els.agentActivity) return null;
+    return (
+      Array.from(els.agentActivity.querySelectorAll(".agent-activity-item")).find(
+        (row) => row.dataset.agent === agentId
+      ) || null
+    );
+  }
+
+  function syncAgentActivityVisibility() {
+    const container = els.agentActivity;
+    if (!container) return;
+    const paneHidden = state.activeChannel === "worker_template";
+    const hasRows = Boolean(container.querySelector(".agent-activity-item"));
+    container.classList.toggle("hidden", paneHidden || !hasRows);
+  }
+
+  function clearAgentActivity() {
+    Object.keys(agentActivityTimers).forEach((agentId) => {
+      window.clearTimeout(agentActivityTimers[agentId]);
+      delete agentActivityTimers[agentId];
+    });
+    if (els.agentActivity) els.agentActivity.innerHTML = "";
+    syncAgentActivityVisibility();
+  }
+
+  function agentActivityLabel(agentId, role) {
+    const ag = state.agents[agentId];
+    if (ag) {
+      const title = cleanAgentTitle(ag);
+      if (title) return title;
+    }
+    return displayNameFor(agentId, state.teamNames) || agentId || String(role || "Agente");
+  }
+
+  function applyAgentActivity(payload) {
+    const container = els.agentActivity;
+    if (!container) return;
+    const p = payload && typeof payload === "object" ? payload : {};
+    const agentId = String(p.agent || p.agent_id || "").trim();
+    const activityState = String(p.state || "").trim().toLowerCase();
+    if (
+      !agentId ||
+      !Object.prototype.hasOwnProperty.call(AGENT_ACTIVITY_TEXT, activityState)
+    ) {
+      return;
+    }
+
+    let row = agentActivityRow(agentId);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "agent-activity-item";
+      row.dataset.agent = agentId;
+      const dot = document.createElement("span");
+      dot.className = "agent-activity-dot";
+      row.appendChild(dot);
+      const label = document.createElement("span");
+      label.className = "agent-activity-label";
+      row.appendChild(label);
+      container.appendChild(row);
+    }
+
+    row.dataset.state = activityState;
+    row.classList.toggle("is-error", activityState === "error");
+    row.classList.toggle("is-done", activityState === "done");
+    const detail = String(p.detail || "").trim();
+    row.title = detail;
+    const label = row.querySelector(".agent-activity-label");
+    if (label) label.textContent = AGENT_ACTIVITY_TEXT[activityState](agentActivityLabel(agentId, p.role));
+
+    if (agentActivityTimers[agentId]) {
+      window.clearTimeout(agentActivityTimers[agentId]);
+      delete agentActivityTimers[agentId];
+    }
+
+    syncAgentActivityVisibility();
+
+    if (activityState === "done" || activityState === "error") {
+      agentActivityTimers[agentId] = window.setTimeout(() => {
+        delete agentActivityTimers[agentId];
+        const current = agentActivityRow(agentId);
+        if (current) current.remove();
+        syncAgentActivityVisibility();
+      }, AGENT_ACTIVITY_REMOVE_MS);
+    }
   }
 
   // ---------------------------------------------------------------- On-demand Diff modal & Worktree actions
@@ -1187,6 +1666,31 @@
     }
   }
 
+  function svgAttrNumber(el, name) {
+    if (!el || typeof el.getAttribute !== "function") return null;
+    const raw = el.getAttribute(name);
+    if (raw == null || raw === "") return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  // Recompute the depletion offset from the freshly rendered circle instead of
+  // assuming a fixed radius. Single rings use r=15.5 while dual OpenCode rings
+  // use r=16 / r=12.2, so reusing a stale cached radius would leave the arc
+  // visually out of sync with its percentage after an SSE usage_update. The
+  // ratio comes from the fresh dasharray/dashoffset pair.
+  function usageArcDashOffset(freshArc) {
+    const radius = svgAttrNumber(freshArc, "r");
+    const freshOffset = svgAttrNumber(freshArc, "stroke-dashoffset");
+    const freshDash = svgAttrNumber(freshArc, "stroke-dasharray");
+    if (radius == null || radius <= 0 || freshOffset == null) return freshOffset;
+    const circumference = 2 * Math.PI * radius;
+    if (freshDash == null || freshDash <= 0) return freshOffset;
+    const remainingRatio = Math.min(1, Math.max(0, 1 - freshOffset / freshDash));
+    const offset = circumference * (1 - remainingRatio);
+    return Math.round(offset * 100) / 100;
+  }
+
   function patchUsageRingButton(button, freshButton) {
     if (!button || !freshButton) return false;
     const oldTracks = button.querySelectorAll(".usage-ring-track");
@@ -1207,10 +1711,14 @@
     oldTracks.forEach((track, index) => copySvgAttributes(track, newTracks[index]));
     oldArcs.forEach((arc, index) => {
       const freshArc = newArcs[index];
+      const offset = usageArcDashOffset(freshArc);
+      // Copy class/opacity/r/dasharray first so level-* updates and the live
+      // circle radius are already in place before the offset transitions.
       copySvgAttributes(arc, freshArc, new Set(["stroke-dashoffset"]));
       // Set the offset last so the browser keeps the previous computed value and
       // animates the CSS transition instead of snapping to the new depletion.
-      arc.setAttribute("stroke-dashoffset", freshArc.getAttribute("stroke-dashoffset") || "0");
+      const nextOffset = offset == null ? freshArc.getAttribute("stroke-dashoffset") : String(offset);
+      arc.setAttribute("stroke-dashoffset", nextOffset || "0");
     });
     return true;
   }
@@ -1381,6 +1889,11 @@
     Object.values(incomingAgents).forEach((ag) => { ag._etaSnapshotMs = nowMs; });
     state.agents = incomingAgents;
     state.workerTemplate = data.worker_template || null;
+    const incomingTeamNames = data.team_names || data.names;
+    if (incomingTeamNames && typeof incomingTeamNames === "object") {
+      state.teamNames = normalizeTeamNames(incomingTeamNames);
+      state.teamNamesLoaded = true;
+    }
     state.teamMessages = data.team_messages || [];
     state.pendingQueue = Array.isArray(data.pending_queue) ? data.pending_queue : [];
     if (!state.unreadByChannel.team) state.unreadByChannel.team = 0;
@@ -1395,6 +1908,7 @@
       if (!state.agents[aid]) state.activeChannel = "team";
     }
 
+    syncTeamNamesControls();
     renderSidebar();
     renderMessages();
     renderQueueTray();
@@ -2428,6 +2942,10 @@
     });
 
     handle("agent_activity", (p) => {
+      // Two payload shapes share this event name: the per-agent bubble
+      // (`agent`/`role`/`state`/`detail`/`ts`) and the activity-log entry
+      // (`agent_id`/`entry`) consumed by the worker progress block.
+      if (p && p.state) applyAgentActivity(p);
       const ag = state.agents[p.agent_id];
       if (!ag || !p.entry) return;
       ag.activity_log = ag.activity_log || [];
@@ -2554,6 +3072,10 @@
 
     handle("run_status", (p) => {
       const status = String(p.status || "").toLowerCase();
+      if (["done", "completed", "cancelled", "failed", "error", "idle"].includes(status)) {
+        clearAgentActivity();
+      }
+      updateComposerControls();
       if (!p.action) {
         if (status === "completed") toast("Cambios listos en worktrees", "success");
         else if (status === "cancelled") toast("Ejecución cancelada", "warning");
@@ -2567,6 +3089,10 @@
     handle("run_auto_merge_failed", handleRunAutoMergeFailed);
     handle("run_auto_pushed", handleRunAutoPushed);
     handle("run_auto_push_failed", handleRunAutoPushFailed);
+
+    handle("team_names_updated", (p) => {
+      applyTeamNames(p);
+    });
 
     handle("config_updated", () => {
       modelsState.configView = null;
@@ -2586,6 +3112,7 @@
       state.runStripExpanded = false;
       state.activeChannel = "team";
       state.unreadByChannel = { team: 0 };
+      clearAgentActivity();
       fetchState().catch(() => {}).then(() => connectSSE());
     });
   }
@@ -2599,6 +3126,7 @@
     state.runStripExpanded = false;
     state.activeChannel = "team";
     state.unreadByChannel = { team: 0 };
+    clearAgentActivity();
     if (nextState) {
       applyState(nextState);
     } else {
@@ -4004,15 +4532,22 @@
 
   function positionPopover(anchorEl) {
     if (!anchorEl || !els.modelAccountPopover) return;
+    const margin = 12;
+    const gap = 8;
     const rect = anchorEl.getBoundingClientRect();
-    const popW = Math.min(392, window.innerWidth - 24);
+    const popW = Math.min(392, window.innerWidth - margin * 2);
     let left = rect.left;
-    if (left + popW > window.innerWidth - 12) {
-      left = Math.max(12, rect.right - popW);
+    if (left + popW > window.innerWidth - margin) {
+      left = Math.max(margin, rect.right - popW);
     }
-    const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 480));
+    const popH = els.modelAccountPopover.offsetHeight || 480;
+    let top = rect.bottom + gap;
+    if (top + popH > window.innerHeight - margin) {
+      const above = rect.top - popH - gap;
+      top = above >= margin ? above : Math.max(margin, window.innerHeight - popH - margin);
+    }
     els.modelAccountPopover.style.left = `${Math.round(left)}px`;
-    els.modelAccountPopover.style.top = `${Math.round(Math.max(12, top))}px`;
+    els.modelAccountPopover.style.top = `${Math.round(Math.max(margin, top))}px`;
   }
 
   function syncPopoverTargetTabs() {
@@ -4032,10 +4567,10 @@
         anchorEl === els.memberModelPickerBtn ? "true" : "false"
       );
     }
-    if (els.usageRingsBar) {
-      els.usageRingsBar.querySelectorAll(".usage-ring-btn").forEach((button) => {
-        button.setAttribute("aria-expanded", anchorEl === button ? "true" : "false");
-      });
+    if (els.settingsBtn) {
+      const isSettingsAnchor = anchorEl === els.settingsBtn;
+      els.settingsBtn.setAttribute("aria-expanded", isSettingsAnchor ? "true" : "false");
+      els.settingsBtn.classList.toggle("is-open", isSettingsAnchor);
     }
   }
 
@@ -4128,7 +4663,7 @@
   async function hydrateActiveConfigSurface(force = false) {
     const channel = state.activeChannel;
     if (channel === "team") {
-      modelsState.loadedChannel = "team";
+      modelsState.loadedChannel = channel;
       return;
     }
     if (!force && modelsState.loadedChannel === channel) return;
@@ -4275,8 +4810,13 @@
   on(els.usageRingsBar, "click", (ev) => {
     const button = usageRingFromEventTarget(ev.target);
     if (!button) return;
+    cancelUsageHoverHide();
+    showUsageHoverPopover(button);
+  });
+
+  on(els.settingsBtn, "click", () => {
     hideUsageHoverPopover();
-    openModelPopover(button, defaultModelTargetId(), true);
+    openModelPopover(els.settingsBtn, defaultModelTargetId(), true);
   });
 
   on(els.usageHoverPopover, "mouseenter", cancelUsageHoverHide);
@@ -4296,6 +4836,23 @@
   on(els.memberRevPolicySelect, "change", applyReviewerInlinePolicy);
   on(els.workerTemplateForm, "submit", submitWorkerTemplatePolicies);
 
+  on(els.teamChannelBtn, "contextmenu", (ev) => {
+    ev.preventDefault();
+    openAgentContextMenu({ type: "team" }, ev.clientX, ev.clientY, els.teamChannelBtn);
+  });
+  on(els.agentContextMenu, "click", handleContextMenuAction);
+  on(els.renameForm, "submit", submitRename);
+  on(els.renameCancel, "click", () => closeRenameDialog(true));
+  on(els.renameOverlay, "mousedown", (ev) => {
+    if (ev.target === els.renameOverlay) closeRenameDialog(true);
+  });
+
+  on(document, "mousedown", (ev) => {
+    if (!els.agentContextMenu || els.agentContextMenu.hidden) return;
+    if (els.agentContextMenu.contains(ev.target)) return;
+    closeAgentContextMenu(false);
+  });
+
   on(document, "mousedown", (ev) => {
     const target = ev.target;
     if (
@@ -4308,6 +4865,7 @@
     if (!popoverState.open) return;
     if (
       els.modelAccountPopover.contains(target) ||
+      (els.settingsBtn && els.settingsBtn.contains(target)) ||
       (els.usageRingsBar && els.usageRingsBar.contains(target)) ||
       els.memberModelPickerBtn.contains(target) ||
       els.configureTeamBtn?.contains(target)
@@ -4328,6 +4886,8 @@
 
   on(document, "keydown", (ev) => {
     if (ev.key !== "Escape") return;
+    closeAgentContextMenu(true);
+    closeRenameDialog(true);
     hideMentionPopover();
     closeComposerAddMenu();
     closeLightbox();
@@ -4362,6 +4922,8 @@
   });
 
   initMultimodalComposer();
+
+  loadTeamNames();
 
   fetchState()
     .catch((err) => { console.error(err); toast("No se pudo cargar el estado inicial", "error"); })

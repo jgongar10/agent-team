@@ -6,6 +6,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,7 +24,6 @@ from agent_team.models import (
 from agent_team.prompts import (
     OutputParseError,
     build_reviewer_brief,
-    build_worker_brief,
     collect_repo_snapshot,
     load_role_prompt,
     parse_review_result,
@@ -80,6 +80,245 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
             seen.add(item)
             result.append(item)
     return result
+
+
+def _string_items(value: Any) -> list[str]:
+    """Normalize an optional list-like task field into a list of non-empty strings."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    items: list[str] = []
+    try:
+        iterator = iter(value)
+    except TypeError:
+        iterator = iter([value])
+    for item in iterator:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if text:
+            items.append(text)
+    return items
+
+
+def _first_meaningful_line(text: Any, max_chars: int = 200) -> str:
+    """Return the first non-empty, non-decorative line of `text`, capped at `max_chars`."""
+    limit = max(0, int(max_chars))
+    if limit == 0:
+        return ""
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or not any(char.isalnum() for char in line):
+            continue
+        return line[:limit]
+    return ""
+
+
+def _files_from_diff(diff_text: str) -> list[str]:
+    """Extract unique relative paths from an already-computed unified diff."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for raw_line in str(diff_text or "").splitlines():
+        line = raw_line.rstrip()
+        candidate = ""
+        if line.startswith("+++ b/"):
+            candidate = line[len("+++ b/") :]
+        elif line.startswith("diff --git "):
+            payload = line[len("diff --git ") :]
+            marker = payload.rfind(" b/")
+            if marker >= 0:
+                candidate = payload[marker + len(" b/") :]
+        candidate = candidate.strip()
+        if not candidate or candidate == "/dev/null" or candidate in seen:
+            continue
+        seen.add(candidate)
+        paths.append(candidate)
+    return paths
+
+
+def _task_note_fields(
+    *,
+    task_id: str,
+    task_title: str,
+    worker_role: str,
+    outcome: str,
+    attempt: int,
+    sha: str = "",
+    summary: str = "",
+    files_changed: list[str] | None = None,
+    verify_passed: bool | None = None,
+) -> dict[str, Any]:
+    """Build the structured identity/outcome fields shared by scheduler team notes."""
+    return {
+        "task_id": str(task_id),
+        "task_title": str(task_title or ""),
+        "worker_role": str(worker_role or ""),
+        "outcome": str(outcome),
+        "attempt": int(attempt),
+        "sha": str(sha or ""),
+        "summary": _first_meaningful_line(summary),
+        "files_changed": list(files_changed or []),
+        "verify_passed": verify_passed,
+    }
+
+
+def render_task_prompt(
+    role_text: str,
+    task,
+    *,
+    feedback: str = "",
+    escalation_context: str = "",
+) -> str:
+    """Render a role prompt and the complete task contract for a worker/escalator attempt."""
+    task_id = str(getattr(task, "id", "") or "").strip()
+    title = str(getattr(task, "title", "") or "").strip()
+    worker_role = str(getattr(task, "worker_role", "") or "").strip()
+    effort = str(getattr(task, "effort", "") or "").strip()
+    description = str(getattr(task, "description", "") or "").strip()
+    depends_on = _string_items(getattr(task, "depends_on", None))
+    scope_files = _string_items(getattr(task, "scope_files", None))
+    acceptance_criteria = _string_items(getattr(task, "acceptance_criteria", None))
+    verify_cmds = _string_items(getattr(task, "verify_cmds", None))
+
+    contract: list[str] = []
+    if task_id:
+        contract.append(f"- id: {task_id}")
+    if title:
+        contract.append(f"- title: {title}")
+    if worker_role:
+        contract.append(f"- worker_role: {worker_role}")
+    if effort:
+        contract.append(f"- effort: {effort}")
+    if description:
+        contract.append(f"- description: {description}")
+    if depends_on:
+        contract.append(f"- depends_on: {', '.join(depends_on)}")
+    if scope_files:
+        contract.append("- scope_files:")
+        contract.extend(f"  - {path}" for path in scope_files)
+    if acceptance_criteria:
+        contract.append("- acceptance_criteria:")
+        contract.extend(f"  - {criterion}" for criterion in acceptance_criteria)
+    if verify_cmds:
+        contract.append("- verify_cmds:")
+        contract.extend(f"  - `{cmd}`" for cmd in verify_cmds)
+
+    parts: list[str] = []
+    role = str(role_text or "")
+    if role.strip():
+        parts.append(role)
+    contract_section = "## Task contract"
+    if contract:
+        contract_section += "\n" + "\n".join(contract)
+    parts.append(contract_section)
+    feedback_text = str(feedback or "").strip()
+    if feedback_text:
+        parts.append(f"## Feedback\n{feedback_text}")
+    escalation_text = str(escalation_context or "")
+    if escalation_text.strip():
+        parts.append(escalation_text)
+    return "\n\n".join(parts)
+
+
+def _truncate_keep_tail(text: str, max_chars: int) -> str:
+    limit = max(0, int(max_chars))
+    if len(text) <= limit:
+        return text
+    dropped = len(text) - limit
+    tail = text[-limit:] if limit else ""
+    marker = f"[... truncated {dropped} chars ...]"
+    return f"{marker}\n{tail}" if tail else marker
+
+
+def render_escalation_context(
+    verifier_output: str,
+    diff: str,
+    max_chars: int = 8000,
+) -> str:
+    """Render a failed attempt's verifier output and diff for an escalating agent."""
+    verifier = str(verifier_output or "")
+    diff_text = str(diff or "")
+    if not verifier.strip() and not diff_text.strip():
+        return ""
+
+    sections: list[str] = []
+    if verifier.strip():
+        sections.append(
+            "## Previous attempt: verifier output\n"
+            f"```\n{_truncate_keep_tail(verifier, max_chars)}\n```"
+        )
+    if diff_text.strip():
+        sections.append(
+            "## Previous attempt: diff\n"
+            f"```diff\n{_truncate_keep_tail(diff_text, max_chars)}\n```"
+        )
+    return "\n\n".join(sections)
+
+
+def _render_attempt_prompt(
+    *,
+    role_prompt: str,
+    goal: str,
+    task: TaskSpec,
+    verify_cmds: list[str],
+    spec_markdown: str = "",
+    feedback: str = "",
+    previous_diff: str = "",
+    escalation_context: str = "",
+    include_http_file_protocol: bool = False,
+    repo_snapshot: str = "",
+) -> str:
+    """Assemble the full worker/escalator brief around the shared task contract."""
+    prompt_task = task
+    if list(verify_cmds) != list(task.verify_cmds):
+        prompt_task = replace(task, verify_cmds=list(verify_cmds))
+
+    parts = [
+        render_task_prompt(
+            role_prompt,
+            prompt_task,
+            feedback=feedback,
+            escalation_context=escalation_context,
+        )
+    ]
+    if goal.strip():
+        parts.append(f"# Overall Goal\n{goal}")
+    if spec_markdown.strip():
+        parts.append(f"# Technical Specification\n{spec_markdown.strip()}")
+    if previous_diff.strip() and not escalation_context.strip():
+        parts.append(f"# Current Worktree Diff\n```diff\n{previous_diff[:8000]}\n```")
+    if repo_snapshot.strip():
+        parts.append(repo_snapshot)
+
+    if include_http_file_protocol:
+        parts.append(
+            "# Required File Edit Output Format (HTTP Mode)\n"
+            "You cannot invoke local shell tools directly in this mode. Return ONLY a JSON object "
+            "describing the exact file mutations to apply inside the worktree:\n"
+            "```json\n"
+            "{\n"
+            '  "summary": "Brief description of changes made",\n'
+            '  "files": [\n'
+            "    {\n"
+            '      "path": "relative/path/to/file.py",\n'
+            '      "action": "write",\n'
+            '      "content": "complete new file contents"\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "```\n"
+            "Valid actions are `write` (create/overwrite file) and `delete` (remove file). "
+            "All paths MUST be relative to the repository root."
+        )
+    else:
+        parts.append(
+            "# Execution Instructions\n"
+            "Apply the required code changes directly in the current working directory. "
+            "Do not modify unrelated files or push git branches. At the end, provide a brief summary of what changed."
+        )
+
+    return "\n\n".join(parts) + "\n"
 
 
 class TaskExecutor:
@@ -180,6 +419,11 @@ class TaskExecutor:
         )
 
         previous_feedback = task_state.attempts[-1].feedback if task_state.attempts else ""
+        previous_verifier_output = ""
+        if task_state.attempts and task_state.attempts[-1].status == "verify_failed":
+            previous_verifier_output = task_state.attempts[-1].feedback.removeprefix(
+                "Verification failed:\n"
+            )
         start_attempt = len(task_state.attempts) + 1
 
         for attempt in range(start_attempt, self.config.max_attempts + 1):
@@ -222,14 +466,20 @@ class TaskExecutor:
                 if adapter.uses_http_file_protocol
                 else ""
             )
-            brief = build_worker_brief(
+            escalation_context = (
+                render_escalation_context(previous_verifier_output, prev_diff)
+                if role == "escalator"
+                else ""
+            )
+            brief = _render_attempt_prompt(
                 role_prompt=role_prompt,
                 goal=self.state.goal,
                 task=task_spec,
                 verify_cmds=verify_cmds,
                 spec_markdown=self.state.spec_markdown,
-                previous_feedback=previous_feedback,
+                feedback=previous_feedback,
                 previous_diff=prev_diff,
+                escalation_context=escalation_context,
                 include_http_file_protocol=adapter.uses_http_file_protocol,
                 repo_snapshot=snapshot,
             )
@@ -256,12 +506,39 @@ class TaskExecutor:
                     "brief": brief,
                 },
             )
+            self._emit(
+                "team_note",
+                {
+                    "sender_id": task_aid,
+                    "kind": "task_started",
+                    "content": "",
+                    **_task_note_fields(
+                        task_id=task_id,
+                        task_title=task_spec.title,
+                        worker_role=task_spec.worker_role,
+                        outcome="started",
+                        attempt=attempt,
+                    ),
+                },
+            )
             if role == "escalator" and attempt == self.config.escalate_after + 1:
+                last_attempt = task_state.attempts[-1] if task_state.attempts else None
                 self._emit(
                     "team_note",
                     {
                         "sender_id": task_aid,
                         "content": f"Escalando `{task_id}` a `{agent_spec.name}` tras {self.config.escalate_after} intento(s) fallido(s).",
+                        **_task_note_fields(
+                            task_id=task_id,
+                            task_title=task_spec.title,
+                            worker_role=task_spec.worker_role,
+                            outcome="escalated",
+                            attempt=attempt,
+                            sha=task_state.commit_sha,
+                            summary=last_attempt.summary if last_attempt else "",
+                            files_changed=_files_from_diff(prev_diff),
+                            verify_passed=last_attempt.verify_passed if last_attempt else None,
+                        ),
                     },
                 )
             req = AgentRequest(
@@ -324,6 +601,7 @@ class TaskExecutor:
                 task_state.attempts.append(record)
                 task_state.last_error = feedback
                 previous_feedback = feedback
+                previous_verifier_output = ""
                 self.store.save_state(self.state)
                 self._emit(
                     "task_attempt",
@@ -365,6 +643,7 @@ class TaskExecutor:
                     task_state.attempts.append(record)
                     task_state.last_error = scope_feedback
                     previous_feedback = scope_feedback
+                    previous_verifier_output = ""
                     self.store.save_state(self.state)
                     self._emit(
                         "task_attempt",
@@ -449,6 +728,12 @@ class TaskExecutor:
                 f"{task_id}-attempt-{attempt}-verify",
                 verify_res.summary + "\n\n" + verify_res.failure_report(),
             )
+            if verify_res.passed:
+                previous_verifier_output = verify_res.summary
+            else:
+                previous_verifier_output = (
+                    f"{verify_res.summary}\n\n{verify_res.failure_report()}".strip()
+                )
 
             if not verify_res.passed:
                 feedback = f"Verification failed:\n{verify_res.failure_report()}"
@@ -715,6 +1000,17 @@ class TaskExecutor:
                     "reasoning": resp.reasoning,
                     "tools": resp.tools,
                     "usage": resp.usage,
+                    **_task_note_fields(
+                        task_id=task_id,
+                        task_title=task_spec.title,
+                        worker_role=task_spec.worker_role,
+                        outcome="done",
+                        attempt=attempt,
+                        sha=commit_sha,
+                        summary=resp.summary,
+                        files_changed=_files_from_diff(diff_text),
+                        verify_passed=True,
+                    ),
                 },
             )
             self.log(f"[{task_id}] Completed on attempt {attempt} ({commit_sha[:8]}).")
@@ -734,11 +1030,23 @@ class TaskExecutor:
                 "duration_seconds": total_dur,
             },
         )
+        last_attempt = task_state.attempts[-1] if task_state.attempts else None
         self._emit(
             "team_note",
             {
                 "sender_id": task_aid,
                 "content": f"Tarea `{task_id}` falló tras {self.config.max_attempts} intento(s): {task_state.last_error[:240]}",
+                **_task_note_fields(
+                    task_id=task_id,
+                    task_title=task_spec.title,
+                    worker_role=task_spec.worker_role,
+                    outcome="failed",
+                    attempt=last_attempt.attempt if last_attempt else self.config.max_attempts,
+                    sha=task_state.commit_sha,
+                    summary=last_attempt.summary if last_attempt else task_state.last_error,
+                    files_changed=[],
+                    verify_passed=last_attempt.verify_passed if last_attempt else None,
+                ),
             },
         )
         self.log(f"[{task_id}] Exhausted {self.config.max_attempts} attempt(s) -> FAILED.")

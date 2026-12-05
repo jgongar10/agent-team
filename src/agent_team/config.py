@@ -251,6 +251,24 @@ def find_config_path(repo_root: Path, explicit: str | Path | None = None) -> Pat
     )
 
 
+MAX_DISPLAY_NAME_LENGTH = 40
+
+
+def normalize_display_name(value: Any, default: str) -> str:
+    """Normalize a user-facing display name, falling back to `default` when empty.
+
+    Strips surrounding whitespace and leading '#'/'@' mention markers, collapses
+    any inner whitespace (including newlines) to single spaces, and truncates to
+    40 characters.
+    """
+    text = "" if value is None else str(value)
+    text = text.strip().lstrip("#@").strip()
+    text = " ".join(text.split())
+    if len(text) > MAX_DISPLAY_NAME_LENGTH:
+        text = text[:MAX_DISPLAY_NAME_LENGTH]
+    return text or default
+
+
 def load_config(config_path: Path) -> TeamConfig:
     """Parse and validate a team.toml file."""
     try:
@@ -264,6 +282,21 @@ def load_config(config_path: Path) -> TeamConfig:
     roles_sec = data.get("roles", {})
     tournament_sec = data.get("tournament", {})
     agents_sec = data.get("agents", {})
+    names_sec = data.get("names", {})
+    if names_sec and not isinstance(names_sec, dict):
+        raise ConfigError(f"[names] in {config_path} must be a TOML table.")
+    raw_agent_names = names_sec.get("agents", {})
+    if raw_agent_names and not isinstance(raw_agent_names, dict):
+        raise ConfigError(f"[names.agents] in {config_path} must be a TOML table.")
+    agent_names: dict[str, str] = {}
+    if isinstance(raw_agent_names, dict):
+        for agent_id, raw_name in raw_agent_names.items():
+            key = str(agent_id).strip()
+            if not key:
+                continue
+            name = normalize_display_name(raw_name, "")
+            if name:
+                agent_names[key] = name
     raw_relay_sec = data.get("opencode_relay", {})
     if raw_relay_sec and not isinstance(raw_relay_sec, dict):
         raise ConfigError(f"[opencode_relay] in {config_path} must be a TOML table.")
@@ -321,8 +354,19 @@ def load_config(config_path: Path) -> TeamConfig:
         if cand not in agents:
             raise ConfigError(f"[tournament].candidates references unknown agent '{cand}'.")
 
+    # auto_apply is the canonical name; auto_merge_target is its legacy alias.
+    # New key wins when both are present, otherwise fall back to the old one.
+    if "auto_apply" in team_sec:
+        auto_apply = bool(team_sec["auto_apply"])
+    else:
+        auto_apply = bool(team_sec.get("auto_merge_target", True))
+
     return TeamConfig(
         preset=preset,
+        team_name=normalize_display_name(names_sec.get("team"), TeamConfig.team_name),
+        lead_name=normalize_display_name(names_sec.get("lead"), TeamConfig.lead_name),
+        escalator_name=normalize_display_name(names_sec.get("escalator"), TeamConfig.escalator_name),
+        agent_names=agent_names,
         base_ref=str(team_sec.get("base_ref", "HEAD")),
         max_parallel=max_parallel,
         max_attempts=max_attempts,
@@ -331,7 +375,8 @@ def load_config(config_path: Path) -> TeamConfig:
         review_mode=review_mode,
         scout_enabled=bool(team_sec.get("scout_enabled", True)),
         auto_merge_integration=bool(team_sec.get("auto_merge_integration", True)),
-        auto_merge_target=bool(team_sec.get("auto_merge_target", True)),
+        auto_merge_target=auto_apply,
+        auto_apply=auto_apply,
         auto_push=bool(team_sec.get("auto_push", False)),
         push_remote=str(team_sec.get("push_remote", "origin")).strip() or "origin",
         auto_merge_squash=bool(team_sec.get("auto_merge_squash", False)),
@@ -382,6 +427,7 @@ def render_config_toml(config: TeamConfig) -> str:
         f"review_mode = {_toml_str(config.review_mode)}",
         f"scout_enabled = {_toml_bool(config.scout_enabled)}",
         f"auto_merge_integration = {_toml_bool(config.auto_merge_integration)}",
+        f"auto_apply = {_toml_bool(config.auto_apply)}",
         f"auto_merge_target = {_toml_bool(config.auto_merge_target)}",
         f"auto_push = {_toml_bool(config.auto_push)}",
         f"push_remote = {_toml_str(config.push_remote)}",
@@ -389,13 +435,54 @@ def render_config_toml(config: TeamConfig) -> str:
         f"enforce_scope = {_toml_bool(config.enforce_scope)}",
         f"cleanup_worktrees = {_toml_bool(config.cleanup_worktrees)}",
         f"fail_fast = {_toml_bool(config.fail_fast)}",
-        "",
-        "[verify]",
-        f"commands = {_toml_list(config.verify_cmds)}",
-        f"timeout_seconds = {config.verify_timeout_seconds}",
-        "",
-        "[roles]",
     ]
+
+    name_defaults = {
+        "team": TeamConfig.team_name,
+        "lead": TeamConfig.lead_name,
+        "escalator": TeamConfig.escalator_name,
+    }
+    name_values = {
+        "team": normalize_display_name(config.team_name, name_defaults["team"]),
+        "lead": normalize_display_name(config.lead_name, name_defaults["lead"]),
+        "escalator": normalize_display_name(config.escalator_name, name_defaults["escalator"]),
+    }
+    changed_names = {
+        key: value for key, value in name_values.items() if value != name_defaults[key]
+    }
+    agent_name_values: dict[str, str] = {}
+    for raw_agent_id, raw_agent_name in (getattr(config, "agent_names", {}) or {}).items():
+        agent_id = str(raw_agent_id).strip()
+        if not agent_id:
+            continue
+        agent_name = normalize_display_name(raw_agent_name, "")
+        if agent_name:
+            agent_name_values[agent_id] = agent_name
+    if changed_names or agent_name_values:
+        lines.extend(["", "[names]"])
+        for key in ("team", "lead", "escalator"):
+            if key in changed_names:
+                lines.append(f"{key} = {_toml_str(changed_names[key])}")
+        if agent_name_values:
+            lines.extend(["", "[names.agents]"])
+            for agent_id in sorted(agent_name_values):
+                safe_key = (
+                    agent_id
+                    if all(ch.isalnum() or ch in ("_", "-") for ch in agent_id)
+                    else _toml_str(agent_id)
+                )
+                lines.append(f"{safe_key} = {_toml_str(agent_name_values[agent_id])}")
+
+    lines.extend(
+        [
+            "",
+            "[verify]",
+            f"commands = {_toml_list(config.verify_cmds)}",
+            f"timeout_seconds = {config.verify_timeout_seconds}",
+            "",
+            "[roles]",
+        ]
+    )
     ordered_roles = ("lead", "spec", "worker", "escalator", "reviewer", "judge")
     for role in ordered_roles:
         if role in config.roles:

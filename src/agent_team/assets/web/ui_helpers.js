@@ -12,6 +12,65 @@
 
   const esc = escapeHtml;
 
+  const DEFAULT_TEAM_NAMES = {
+    team: "equipo",
+    lead: "Líder",
+    escalator: "Escalador",
+  };
+
+  function displayNameFor(agentId, names) {
+    const source = names && typeof names === "object" ? names : DEFAULT_TEAM_NAMES;
+    const key = String(agentId || "").trim();
+    if (key === "lead") return String(source.lead || DEFAULT_TEAM_NAMES.lead);
+    if (key === "escalator") return String(source.escalator || DEFAULT_TEAM_NAMES.escalator);
+    return null;
+  }
+
+  function messageKind(msg) {
+    const meta = msg && typeof msg === "object" ? msg.meta : null;
+    if (!meta || typeof meta !== "object") return "";
+    return String(meta.kind || "").trim().toLowerCase();
+  }
+
+  function taskStatusKey(outcome) {
+    let raw = outcome;
+    if (raw && typeof raw === "object") {
+      raw = raw.outcome ?? raw.status ?? raw.state ?? raw.chipClass ?? raw.className ?? "";
+    }
+    const key = String(raw ?? "").trim().toLowerCase();
+    if (key === "done" || key === "completed" || key.includes("task-chip--done")) return "done";
+    if (key === "failed" || key === "error" || key.includes("task-chip--failed")) return "failed";
+    if (
+      key === "started" ||
+      key === "running" ||
+      key === "escalated" ||
+      key === "in_progress" ||
+      key === "working" ||
+      key.includes("task-chip--running")
+    ) {
+      return "running";
+    }
+    return "pending";
+  }
+
+  function taskChipClass(outcome) {
+    return `task-chip--${taskStatusKey(outcome)}`;
+  }
+
+  function planProgress(tasksState) {
+    let entries = [];
+    if (Array.isArray(tasksState)) entries = tasksState;
+    else if (tasksState && typeof tasksState === "object") entries = Object.values(tasksState);
+    let done = 0;
+    let total = 0;
+    for (const entry of entries) {
+      if (entry == null) continue;
+      total += 1;
+      if (taskStatusKey(entry) === "done") done += 1;
+    }
+    return { done, total };
+  }
+
   function formatTime(iso) {
     if (!iso) return "";
     const d = new Date(iso);
@@ -227,6 +286,30 @@
     return text.replace(/\u0000I(\d+)\u0000/g, (_m, idx) => stash[Number(idx)] || "");
   }
 
+  function isTableSeparatorLine(line) {
+    const compact = String(line || "").trim().replace(/^\|/, "").replace(/\|$/, "");
+    if (!compact.includes("-")) return false;
+    const cells = compact.split("|");
+    return cells.length > 0 && cells.every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
+  }
+
+  function renderTableBlock(rows) {
+    const splitRow = (row) =>
+      String(row || "")
+        .trim()
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((cell) => cell.trim());
+    const header = splitRow(rows[0]);
+    const body = rows.slice(2).map(splitRow);
+    const headHtml = header.map((cell) => `<th>${renderInline(esc(cell))}</th>`).join("");
+    const bodyHtml = body
+      .map((row) => `<tr>${row.map((cell) => `<td>${renderInline(esc(cell))}</td>`).join("")}</tr>`)
+      .join("");
+    return `<div class="msg-table-wrap"><table class="msg-table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`;
+  }
+
   function renderMarkdown(raw) {
     const source = String(raw ?? "");
     if (!source.trim()) return "<p></p>";
@@ -239,7 +322,18 @@
         return `\u0000CB${idx}\u0000`;
       }
     );
-    const lines = esc(withPlaceholders).split(/\r?\n/);
+    const tableBlocks = [];
+    const withTables = withPlaceholders.replace(
+      /(?:^[ \t]*\|.*\|[ \t]*(?:\r?\n|$)){2,}/gm,
+      (block) => {
+        const rows = block.replace(/\r?\n$/, "").split(/\r?\n/);
+        if (rows.length < 2 || !isTableSeparatorLine(rows[1])) return block;
+        const idx = tableBlocks.length;
+        tableBlocks.push(rows);
+        return `\u0000TB${idx}\u0000`;
+      }
+    );
+    const lines = esc(withTables).split(/\r?\n/);
     const html = [];
     let paragraph = [];
     let list = null;
@@ -266,6 +360,8 @@
       if (!trimmed) { flushAll(); continue; }
       const cb = trimmed.match(/^\u0000CB(\d+)\u0000$/);
       if (cb) { flushAll(); html.push(renderCodeBlock(codeBlocks[Number(cb[1])])); continue; }
+      const tb = trimmed.match(/^\u0000TB(\d+)\u0000$/);
+      if (tb) { flushAll(); html.push(renderTableBlock(tableBlocks[Number(tb[1])])); continue; }
       const h = trimmed.match(/^(#{1,4})\s+(.*)$/);
       if (h) { flushAll(); html.push(`<h${h[1].length}>${renderInline(h[2])}</h${h[1].length}>`); continue; }
       const ul = line.match(/^\s*[-*+]\s+(.*)$/);
@@ -306,15 +402,13 @@
       .join("");
   }
 
+  let providerIconUid = 0;
+
   const PROVIDER_ICONS = {
     claude:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="12" y1="3" x2="12" y2="21"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/><line x1="18.4" y1="5.6" x2="5.6" y2="18.4"/><line x1="7.5" y1="3.8" x2="16.5" y2="20.2"/><line x1="20.2" y1="7.5" x2="3.8" y2="16.5"/></svg>',
     codex:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1"/><path d="M12 3.2a4.3 4.3 0 0 1 4.1 3l2.9 1.7a4.3 4.3 0 0 1 1.4 5.8l-1.5 2.6a4.3 4.3 0 0 1-5.8 1.5l-1.1-.6"/><path d="M12 20.8a4.3 4.3 0 0 1-4.1-3L5 16.1a4.3 4.3 0 0 1-1.4-5.8l1.5-2.6a4.3 4.3 0 0 1 5.8-1.5l1.1.6"/><path d="M9.3 8.9l5.4-3.1M14.7 15.1l-5.4 3.1M9.3 15.1V8.9M14.7 8.9v6.2"/></svg>',
-    opencode:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="5" y="4" width="14" height="16" rx="2"/><rect x="9.2" y="8.5" width="5.6" height="6.8" rx="0.8" fill="currentColor" stroke="none"/></svg>',
-    gemini:
-      '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2c.5 4.8 4.4 8.7 9.2 9.2-4.8.5-8.7 4.4-9.2 9.2-.5-4.8-4.4-8.7-9.2-9.2 4.8-.5 8.7-4.4 9.2-9.2z"/></svg>',
     ollama:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3L12 3z"/><path d="M12 12l7.5-4.7M12 12v9M12 12L4.5 7.3"/></svg>',
     openrouter:
@@ -347,7 +441,8 @@
 
   function iconForProvider(iconOrPreset) {
     const k = String(iconOrPreset || "").toLowerCase();
-    if (k === "antigravity" || k === "gemini") return PROVIDER_ICONS.gemini;
+    if (k === "antigravity" || k === "gemini") return renderGeminiIconSvg(14);
+    if (k === "opencode" || k === "open-code" || k === "open code") return renderOpenCodeIconSvg(14);
     if (k === "anthropic" || k === "claude") return PROVIDER_ICONS.claude;
     if (k === "openai" || k === "codex") return PROVIDER_ICONS.codex;
     return PROVIDER_ICONS[k] || PROVIDER_ICONS.mock;
@@ -422,28 +517,87 @@
     return String(Math.round(num));
   }
 
+  // Mirror usage_monitor._format_total_tokens so cached/legacy payloads and the
+  // live backend always render the same worker token figure.
+  function formatUsageTotalTokens(total) {
+    const raw = Number(total);
+    const value = Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+    if (value < 1000) return `${value} tokens`;
+    if (value < 999950) {
+      const text = (value / 1000).toFixed(1).replace(/0+$/, "").replace(/\.$/, "");
+      return `${text}k tokens`;
+    }
+    const text = (value / 1e6).toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+    return `${text}M tokens`;
+  }
+
   function formatSvgNumber(value) {
     return String(Math.round(Number(value) * 100) / 100);
+  }
+
+  function providerIconAttrs(px) {
+    return `width="${px}" height="${px}" aria-hidden="true" focusable="false"`;
+  }
+
+  // Official Google Gemini sparkle (2025 four-color mark), 28x28 viewBox.
+  // Each arm gets a radial wash anchored at its tip; a final blue wash keeps
+  // the centre and right arm blue, matching Google's four-colour icon.
+  const GEMINI_SPARKLE_PATH =
+    "M14 28C14 26.0633 13.6267 24.2433 12.88 22.54C12.1567 20.8367 11.165 19.355 9.905 18.095C8.645 16.835 7.16333 15.8433 5.46 15.12C3.75667 14.3733 1.93667 14 0 14C1.93667 14 3.75667 13.6383 5.46 12.915C7.16333 12.1683 8.645 11.165 9.905 9.905C11.165 8.645 12.1567 7.16333 12.88 5.46C13.6267 3.75667 14 1.93667 14 0C14 1.93667 14.3617 3.75667 15.085 5.46C15.8317 7.16333 16.835 8.645 18.095 9.905C19.355 11.165 20.8367 12.1683 22.54 12.915C24.2433 13.6383 26.0633 14 28 14C26.0633 14 24.2433 14.3733 22.54 15.12C20.8367 15.8433 19.355 16.835 18.095 18.095C16.835 19.355 15.8317 20.8367 15.085 22.54C14.3617 24.2433 14 26.0633 14 28Z";
+
+  // Official opencode.ai brand mark, canonical 4:5 portrait geometry. The
+  // hollow frame surrounds a recessed lower block; the upper slot stays open.
+  const OPENCODE_FRAME_PATH = "M24 8H8V32H24V8ZM32 40H0V0H32V40Z";
+  const OPENCODE_INNER_PATH = "M24 32H8V16H24V32Z";
+
+  function geminiArmGradient(id, cx, cy, radius, color) {
+    return (
+      `<radialGradient id="${id}" gradientUnits="userSpaceOnUse" cx="${cx}" cy="${cy}" r="${radius}">` +
+      `<stop stop-color="${color}"/><stop offset=".6" stop-color="${color}"/><stop offset="1" stop-color="${color}" stop-opacity="0"/>` +
+      `</radialGradient>`
+    );
+  }
+
+  function renderGeminiIconSvg(px) {
+    const uid = ++providerIconUid;
+    const redId = `gemini-gradient-${uid}-red`;
+    const yellowId = `gemini-gradient-${uid}-yellow`;
+    const greenId = `gemini-gradient-${uid}-green`;
+    const blueId = `gemini-gradient-${uid}-blue`;
+    return (
+      `<svg ${providerIconAttrs(px)} viewBox="0 0 28 28" fill="none" preserveAspectRatio="xMidYMid meet" class="provider-icon-svg provider-icon-gemini" shape-rendering="geometricPrecision">` +
+      `<defs>` +
+      geminiArmGradient(redId, 14, 0, 13, "#FA4442") +
+      geminiArmGradient(yellowId, 0, 14, 13, "#F9BD12") +
+      geminiArmGradient(greenId, 14, 28, 13, "#09BA61") +
+      geminiArmGradient(blueId, 28, 14, 18, "#3186FF") +
+      `</defs>` +
+      `<path d="${GEMINI_SPARKLE_PATH}" fill="#3186FF"/>` +
+      `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${redId})"/>` +
+      `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${yellowId})"/>` +
+      `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${greenId})"/>` +
+      `<path d="${GEMINI_SPARKLE_PATH}" fill="url(#${blueId})"/>` +
+      `</svg>`
+    );
+  }
+
+  function renderOpenCodeIconSvg(px) {
+    return `<svg ${providerIconAttrs(px)} viewBox="0 0 32 40" fill="none" preserveAspectRatio="xMidYMid meet" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><path d="${OPENCODE_FRAME_PATH}" fill="#EEEEEE"/><path d="${OPENCODE_INNER_PATH}" fill="#4B4B4B"/></svg>`;
   }
 
   function renderProviderIconSvg(icon, size = 14) {
     const numeric = Number(size);
     const px = Number.isFinite(numeric) && numeric > 0 ? Math.round(numeric * 10) / 10 : 14;
     const key = String(icon || "").trim().toLowerCase();
-    const common = `width="${px}" height="${px}" aria-hidden="true" focusable="false"`;
 
-    if (key === "gemini" || key === "antigravity") {
-      return `<svg ${common} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-gemini"><path d="M12 1.8c.55 5.55 4.65 9.65 10.2 10.2-5.55.55-9.65 4.65-10.2 10.2-.55-5.55-4.65-9.65-10.2-10.2C7.35 11.45 11.45 7.35 12 1.8Z" fill="#9b72cb"/></svg>`;
-    }
-    if (key === "opencode" || key === "open-code" || key === "open code") {
-      return `<svg ${common} viewBox="0 0 24 24" fill="none" class="provider-icon-svg provider-icon-opencode" shape-rendering="geometricPrecision"><rect x="3.4" y="2.4" width="17.2" height="19.2" rx="2.6" stroke="#e4e4e7" stroke-width="1.9"/><rect x="8.1" y="7" width="7.8" height="10" rx="1.1" fill="#71717a"/><rect x="10.15" y="9.35" width="3.7" height="5.3" rx="0.6" fill="#e4e4e7"/></svg>`;
-    }
+    if (key === "gemini" || key === "antigravity") return renderGeminiIconSvg(px);
+    if (key === "opencode" || key === "open-code" || key === "open code") return renderOpenCodeIconSvg(px);
     if (key === "gauge" || key === "usage" || key === "dial") {
-      return `<svg ${common} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="provider-icon-svg provider-icon-gauge"><path d="M4.2 18.2a8.9 8.9 0 1 1 15.6 0"/><path d="M12 13.6l3.6-3.6"/><circle cx="12" cy="14.2" r="1.3" fill="currentColor" stroke="none"/></svg>`;
+      return `<svg ${providerIconAttrs(px)} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="provider-icon-svg provider-icon-gauge"><path d="M4.2 18.2a8.9 8.9 0 1 1 15.6 0"/><path d="M12 13.6l3.6-3.6"/><circle cx="12" cy="14.2" r="1.3" fill="currentColor" stroke="none"/></svg>`;
     }
 
     const base = iconForProvider(key);
-    return base.replace("<svg ", `<svg ${common} `);
+    return base.replace("<svg ", `<svg ${providerIconAttrs(px)} `);
   }
 
   function usageAccountIcon(account) {
@@ -451,6 +605,28 @@
     if (icon) return icon;
     const provider = String((account && account.provider) || "").trim().toLowerCase();
     return provider === "opencode" ? "opencode" : "gemini";
+  }
+
+  function usageAccountIsGemini(account) {
+    const acc = account && typeof account === "object" ? account : {};
+    const provider = String(acc.provider || "").trim().toLowerCase();
+    return provider === "antigravity" || usageAccountIcon(acc) === "gemini";
+  }
+
+  function isFiveHourUsageRing(ring) {
+    const entry = ring && typeof ring === "object" ? ring : {};
+    const id = String(entry.id || "").trim().toLowerCase();
+    if (id === "5h" || id.startsWith("5h_")) return true;
+    const label = String(entry.label || entry.raw_window || "").trim().toLowerCase();
+    return /^(?:5|five)[\s-]*(?:h|hr|hrs|hour|hours|horas?)\b/.test(label);
+  }
+
+  function preferredGeminiUsageRing(rings) {
+    const list = Array.isArray(rings) ? rings : [];
+    for (const ring of list) {
+      if (ring && typeof ring === "object" && isFiveHourUsageRing(ring)) return ring;
+    }
+    return list.length ? list[0] : null;
   }
 
   function usageProviderLabel(provider) {
@@ -501,19 +677,34 @@
   function renderUsageRingSvg(account) {
     const acc = account && typeof account === "object" ? account : {};
     const rings = Array.isArray(acc.rings) ? acc.rings : [];
-    const dual = rings.length >= 2;
+    // Gemini always mirrors OpenCode's single-ring, large-icon geometry. Cached
+    // snapshots from older backends may still carry two rings; collapse them to
+    // the five-hour window (the short-term limit users watch most) instead of
+    // shrinking the icon, falling back to the first window when it is absent.
+    const gemini = usageAccountIsGemini(acc);
+    const icon = usageAccountIcon(acc);
+    const opencode = !gemini && icon === "opencode";
+    const dual = !gemini && rings.length >= 2;
     const specs = dual
       ? [
-          { ring: rings[0], radius: 15.5, strokeWidth: 2.6 },
-          { ring: rings[1], radius: 11.5, strokeWidth: 2.6 },
+          { ring: rings[0], radius: 16, strokeWidth: 2.4 },
+          { ring: rings[1], radius: 12.2, strokeWidth: 2.4 },
         ]
-      : [{ ring: rings[0] || null, radius: 14.5, strokeWidth: 2.8 }];
-    const iconSize = dual ? 12 : 14;
+      : [
+          {
+            ring: gemini ? preferredGeminiUsageRing(rings) : rings[0] || null,
+            radius: 15.5,
+            strokeWidth: 2.4,
+          },
+        ];
+    // A filled square frame reads heavier than the concave Gemini sparkle in
+    // the same box, so OpenCode gets a smaller box inside the identical ring.
+    const iconSize = dual ? 16 : opencode ? 14 : 18;
     const iconOffset = (36 - iconSize) / 2;
     const circles = specs
       .map((spec) => usageRingCircle(spec.ring, spec.radius, spec.strokeWidth))
       .join("");
-    return `<svg class="usage-ring-svg" width="32" height="32" viewBox="0 0 36 36" fill="none" aria-hidden="true" focusable="false">${circles}<g transform="translate(${iconOffset} ${iconOffset})">${renderProviderIconSvg(usageAccountIcon(acc), iconSize)}</g></svg>`;
+    return `<svg class="usage-ring-svg" width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true" focusable="false" shape-rendering="geometricPrecision">${circles}<g transform="translate(${iconOffset} ${iconOffset})">${renderProviderIconSvg(icon, iconSize)}</g></svg>`;
   }
 
   function usageRingAriaLabel(account) {
@@ -563,6 +754,21 @@
     return String(grp.name || grp.title || grp.label || grp.group || "").trim() || "Uso";
   }
 
+  // Antigravity reports the combined quota group as "Claude and GPT models"
+  // (older cached snapshots may still say "Claude and GPT" or "Claude & GPT").
+  // The UI now presents that account only as Claude, so collapse every such
+  // combined label here rather than relying on the backend snapshot format.
+  function formatUsageGroupLabel(rawGroup) {
+    const raw = String(rawGroup ?? "").trim().replace(/\s+/g, " ");
+    if (!raw) return "";
+    const key = raw.toLowerCase();
+    if (key.replace(/[-_\s]+/g, " ") === "opencode relay") return "opencode-relay";
+    const mentionsClaude = /\bclaude\b/.test(key) || /\banthropic\b/.test(key);
+    const mentionsGpt = key.includes("gpt") || /\bopenai\b/.test(key) || /\bcodex\b/.test(key);
+    if (mentionsClaude && mentionsGpt) return "Claude";
+    return raw;
+  }
+
   function usageWindowStatus(account, win) {
     const w = win && typeof win === "object" ? win : {};
     const acc = account && typeof account === "object" ? account : {};
@@ -606,47 +812,112 @@
     return `En vivo: ${parts.join(" · ")}`;
   }
 
+  function opencodeWorkerTokensText(groups, live) {
+    const windows = [];
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const rawWindow of usageGroupWindows(group)) {
+        const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
+        const label = String(win.label || win.raw_window || win.window || "");
+        windows.push({ win, tokenLabel: /tokens?/i.test(label) });
+      }
+    }
+    // Token-labelled windows always win over unrelated legacy rows.
+    windows.sort((a, b) => Number(b.tokenLabel) - Number(a.tokenLabel));
+
+    for (const entry of windows) {
+      const text = String(entry.win.value_text ?? "").trim();
+      if (text) return text;
+    }
+    for (const entry of windows) {
+      const rawTotal = entry.win.total_tokens;
+      if (rawTotal == null || rawTotal === "") continue;
+      const total = Number(rawTotal);
+      if (Number.isFinite(total)) return formatUsageTotalTokens(total);
+    }
+
+    const liveInfo = live && typeof live === "object" ? live : {};
+    const rawWorker = liveInfo.worker_tokens;
+    if (rawWorker != null && rawWorker !== "") {
+      const worker = Number(rawWorker);
+      if (Number.isFinite(worker)) return formatUsageTotalTokens(worker);
+    }
+    const summed = ["input_tokens", "output_tokens", "thinking_tokens"].reduce((sum, key) => {
+      const value = Number(liveInfo[key]);
+      return sum + (Number.isFinite(value) ? value : 0);
+    }, 0);
+    return formatUsageTotalTokens(summed);
+  }
+
   function renderUsagePopoverHtml(account) {
     const acc = account && typeof account === "object" ? account : {};
     const icon = usageAccountIcon(acc);
-    const title = usageAccountTitle(acc);
+    const isOpenCode = String(acc.provider || "").trim().toLowerCase() === "opencode" || icon === "opencode";
+    let title = usageAccountTitle(acc);
+    if (isOpenCode) {
+      // Cached account labels may still carry the legacy "Principal" role
+      // suffix; OpenCode is presented with a single clean heading.
+      title = title.replace(/\s*·\s*Principal\s*$/i, "").trim();
+      if (!title || /^principal$/i.test(title)) title = "OpenCode";
+    }
     const groups = Array.isArray(acc.groups) ? acc.groups : [];
-    const rows = [];
+    let body;
 
-    for (const group of groups) {
-      const windows = usageGroupWindows(group);
-      const items = [];
-      for (const rawWindow of windows) {
-        const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
-        const label = formatUsageWindowLabel(win.label || win.raw_window || win.window || "");
-        const pct = usagePercent(win.remaining);
-        const level = normalizeUsageLevel(win.level, pct);
-        const pctText = pct == null ? usageWindowStatus(acc, win) : `${formatUsagePercent(pct)} % restante`;
-        const width = pct == null ? 0 : pct;
-        const reset = formatUsageResetLabel(win.resets_at || win.reset || "");
-        items.push(
-          `<div class="usage-popover-row"><span class="usage-popover-window">${esc(label)}</span><div class="usage-bar-track"><div class="usage-bar-fill level-${level}" style="width: ${formatUsagePercent(width)}%"></div></div><span class="usage-popover-pct level-${level}">${esc(pctText)}</span><span class="usage-popover-reset">${esc(reset)}</span></div>`
+    if (isOpenCode) {
+      // OpenCode always exposes a single aggregated worker-token metric. Older
+      // cached payloads may still carry Sesión/Peticiones rows (or omit the
+      // metric entirely); ignore them and never fall back to the connection
+      // status ("Conectada"), which is not a token count.
+      const tokensText = opencodeWorkerTokensText(groups, acc.live);
+      body =
+        `<div class="usage-popover-group"><div class="usage-popover-group-title">opencode-relay</div>` +
+        `<div class="usage-popover-metric-row"><span class="usage-popover-window">Tokens workers</span>` +
+        `<span class="usage-popover-metric-val">${esc(tokensText)}</span></div></div>`;
+    } else {
+      const rows = [];
+      for (const group of groups) {
+        const windows = usageGroupWindows(group);
+        const items = [];
+        for (const rawWindow of windows) {
+          const win = rawWindow && typeof rawWindow === "object" ? rawWindow : { label: rawWindow };
+          const label = formatUsageWindowLabel(win.label || win.raw_window || win.window || "");
+          // Metric-only windows (for example the total worker tokens of the
+          // opencode-relay) carry a text value and no quota, so they must not
+          // render an empty progress bar.
+          if (win.metric_only === true || (win.remaining == null && win.value_text)) {
+            const valueText = String(win.value_text ?? "").trim() || usageWindowStatus(acc, win);
+            items.push(
+              `<div class="usage-popover-metric-row"><span class="usage-popover-window">${esc(label)}</span><span class="usage-popover-metric-val">${esc(valueText)}</span></div>`
+            );
+            continue;
+          }
+          const pct = usagePercent(win.remaining);
+          const level = normalizeUsageLevel(win.level, pct);
+          const pctText = pct == null ? usageWindowStatus(acc, win) : `${formatUsagePercent(pct)} % restante`;
+          const width = pct == null ? 0 : pct;
+          const reset = formatUsageResetLabel(win.resets_at || win.reset || "");
+          items.push(
+            `<div class="usage-popover-row"><span class="usage-popover-window">${esc(label)}</span><div class="usage-bar-track"><div class="usage-bar-fill level-${level}" style="width: ${formatUsagePercent(width)}%"></div></div><span class="usage-popover-pct level-${level}">${esc(pctText)}</span><span class="usage-popover-reset">${esc(reset)}</span></div>`
+          );
+        }
+        rows.push(
+          `<div class="usage-popover-group"><div class="usage-popover-group-title">${esc(formatUsageGroupLabel(usageGroupTitle(group)))}</div>${items.join("")}</div>`
         );
       }
-      rows.push(
-        `<div class="usage-popover-group"><div class="usage-popover-group-title">${esc(usageGroupTitle(group))}</div>${items.join("")}</div>`
-      );
+      body = rows.length
+        ? rows.join("")
+        : `<div class="usage-popover-empty">${esc(acc.detail || acc.status_label || "Sin datos de uso disponibles.")}</div>`;
     }
 
-    const body = rows.length
-      ? rows.join("")
-      : `<div class="usage-popover-empty">${esc(acc.detail || acc.status_label || "Sin datos de uso disponibles.")}</div>`;
-
     let live = "";
-    if (hasUsageLiveInfo(acc.live)) {
-      live =
-        `<div class="usage-popover-live">${esc(usageLiveSummary(acc.live))}</div>` +
-        '<div class="usage-popover-hint">Clic para gestionar cuentas</div>';
+    // OpenCode shows the relay panel with the aggregated worker tokens only;
+    // the request/breakdown footer would duplicate that information.
+    if (!isOpenCode && hasUsageLiveInfo(acc.live)) {
+      live = `<div class="usage-popover-live">${esc(usageLiveSummary(acc.live))}</div>`;
     }
 
     return (
       `<div class="usage-popover-head">${renderProviderIconSvg("gauge", 14)}<span>Uso</span></div>` +
-      `<div class="usage-popover-account">${renderProviderIconSvg(icon, 16)}<span class="usage-popover-account-title">${esc(title)}</span></div>` +
+      `<div class="usage-popover-account"><span class="usage-popover-account-icon">${renderProviderIconSvg(icon, 18)}</span><span class="usage-popover-account-title" title="${esc(title)}">${esc(title)}</span></div>` +
       body +
       live
     );
@@ -760,6 +1031,11 @@
   const api = {
     escapeHtml,
     esc,
+    DEFAULT_TEAM_NAMES,
+    displayNameFor,
+    messageKind,
+    taskChipClass,
+    planProgress,
     formatTime,
     formatUnread,
     statusLabel,
@@ -789,6 +1065,8 @@
     iconForProvider,
     usageLevelFromRemaining,
     formatUsageWindowLabel,
+    formatUsageGroupLabel,
+    formatUsageTotalTokens,
     formatUsageResetLabel,
     renderProviderIconSvg,
     renderUsageRingSvg,
