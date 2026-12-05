@@ -18,7 +18,11 @@
     splitTaskLabel,
     agentMatches,
     renderMarkdown,
+    renderInline,
     renderDiffLines,
+    messageKind,
+    taskChipClass,
+    planProgress,
     EFFORT_LABELS,
     ALL_EFFORTS,
     CHEVRON_UD_SVG,
@@ -506,7 +510,126 @@
     return { short, detail: parts.join(" · ") };
   }
 
-  function renderMessageRow(msg) {
+  function splitPlanContent(content) {
+    const source = String(content || "");
+    const lines = source.split(/\r?\n/);
+    if (!lines.length) return { summary: "", body: source };
+    const first = lines[0].trim();
+    const match = first.match(/^(?:\*\*)?📋\s*Plan(?:\*\*)?:?\s*(.*)$/i);
+    if (!match) return { summary: "", body: source };
+    let summary = String(match[1] || "").trim();
+    if (summary.endsWith("**")) summary = summary.slice(0, -2).trim();
+    // The typed card header already repeats "📋 Plan" + summary, so drop the
+    // echoed headline line while keeping the reply and task table intact.
+    lines.shift();
+    return { summary, body: lines.join("\n").replace(/^\s*\n/, "") };
+  }
+
+  function planTaskId(task) {
+    if (!task || typeof task !== "object") return "";
+    return String(task.id || task.task_id || "").trim();
+  }
+
+  function planTaskOutcome(planMsg, taskId, allMessages, planIndex) {
+    if (!taskId) return "";
+    const meta = planMsg.meta && typeof planMsg.meta === "object" ? planMsg.meta : {};
+    const planRunId = String(meta.run_id || "").trim();
+    const messages = Array.isArray(allMessages) ? allMessages : [];
+    let outcome = "";
+    for (let idx = planIndex + 1; idx < messages.length; idx += 1) {
+      const candidate = messages[idx];
+      const kind = messageKind(candidate);
+      if (kind === "plan") break; // a new plan starts a new run history segment
+      if (kind !== "task_update") continue;
+      const cMeta = candidate && candidate.meta && typeof candidate.meta === "object" ? candidate.meta : {};
+      if (String(cMeta.task_id || "").trim() !== taskId) continue;
+      const updateRunId = String(cMeta.run_id || "").trim();
+      if (planRunId && updateRunId && planRunId !== updateRunId) continue;
+      const next = String(cMeta.outcome || "").trim().toLowerCase();
+      if (next) outcome = next;
+    }
+    return outcome;
+  }
+
+  function renderPlanCard(msg, allMessages, msgIndex) {
+    const meta = msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+    const split = splitPlanContent(msg.content);
+    const summary = String(meta.plan_summary || "").trim() || split.summary;
+    const bodyHtml = String(split.body || "").trim() ? renderMarkdown(split.body) : "";
+    const tasks = Array.isArray(meta.tasks) ? meta.tasks.filter((task) => task && typeof task === "object") : [];
+    const outcomes = tasks.map((task) => planTaskOutcome(msg, planTaskId(task), allMessages, msgIndex));
+    const progress = planProgress(outcomes);
+    const statusLabels = { pending: "pendiente", running: "en curso", done: "completada", failed: "con error" };
+
+    const chipsHtml = tasks
+      .map((task, idx) => {
+        const taskId = planTaskId(task);
+        const chipClass = taskChipClass(outcomes[idx]);
+        const statusKey = chipClass.replace("task-chip--", "");
+        const label = String(task.title || task.worker_role || taskId || "Tarea").trim();
+        const role = String(task.worker_role || "").trim();
+        const title = [taskId, role].filter(Boolean).join(" · ") || label;
+        return `<span class="task-chip ${chipClass}" data-task-id="${esc(taskId)}" title="${esc(title)}" aria-label="${esc(`${taskId || label}: ${statusLabels[statusKey] || statusKey}`)}"><span class="task-chip-dot" aria-hidden="true"></span><span class="task-chip-label">${esc(label)}</span></span>`;
+      })
+      .join("");
+
+    const progressClass =
+      progress.total > 0 && progress.done === progress.total ? "plan-progress is-complete" : "plan-progress";
+
+    return `
+      <article class="msg-card msg-card--plan" data-run-id="${esc(meta.run_id || "")}">
+        <header class="msg-card-head">
+          <span class="msg-card-title">📋 Plan</span>
+          <span class="${progressClass}">${progress.done}/${progress.total} completadas</span>
+        </header>
+        ${summary ? `<p class="msg-card-summary">${esc(summary)}</p>` : ""}
+        ${chipsHtml ? `<div class="plan-tasks">${chipsHtml}</div>` : ""}
+        ${bodyHtml ? `<div class="msg-body msg-card-body">${bodyHtml}</div>` : ""}
+      </article>`;
+  }
+
+  function renderTaskUpdateRow(msg, msgIndex) {
+    const meta = msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+    const summary = String(meta.summary || "").trim();
+    const contentHtml = String(msg.content || "").trim() ? renderInline(esc(msg.content)) : "";
+    const detailsHtml = summary
+      ? `
+        <details class="msg-details msg-details--compact" data-detail-key="task-update-${esc(msg.id || msgIndex)}">
+          <summary><span class="details-chev" aria-hidden="true">${CHEVRON_RIGHT_SVG}</span><span>Detalle</span></summary>
+          <div class="msg-details-content">${esc(summary)}</div>
+        </details>`
+      : "";
+    return `
+      <article class="msg-row msg-row--compact" data-task-id="${esc(meta.task_id || "")}" data-outcome="${esc(meta.outcome || "")}">
+        <div class="msg-compact-line">${contentHtml}</div>
+        ${detailsHtml}
+      </article>`;
+  }
+
+  function renderRunSummaryCard(msg) {
+    const content = String(msg.content || "").trim();
+    const isOk = content.startsWith("🏁");
+    return `
+      <article class="msg-card msg-card--summary ${isOk ? "is-ok" : "is-warn"}">
+        <div class="msg-body msg-card-body">${content ? renderMarkdown(content) : ""}</div>
+      </article>`;
+  }
+
+  function renderRunStatusLine(msg) {
+    const contentHtml = String(msg.content || "").trim() ? renderInline(esc(msg.content)) : "";
+    return `
+      <article class="msg-row system msg-row--status">
+        <div class="msg-body">${contentHtml}</div>
+      </article>`;
+  }
+
+  function renderMessageRow(msg, allMessages = [], msgIndex = -1) {
+    const kind = messageKind(msg);
+    if (kind === "plan") return renderPlanCard(msg, allMessages, msgIndex);
+    if (kind === "task_update") return renderTaskUpdateRow(msg, msgIndex);
+    if (kind === "run_summary") return renderRunSummaryCard(msg);
+    if (kind === "run_status") return renderRunStatusLine(msg);
+
     const roleCls = msg.sender_role === "user" ? "user" : msg.sender_role === "system" ? "system" : "agent";
     const tok = formatUsageSummary(msg.usage);
     const contentHtml = String(msg.content || "").trim() ? renderMarkdown(msg.content) : "";
@@ -976,7 +1099,7 @@
     if (!isTeam && activeAgent && hasWorkerProgress(activeAgent)) {
       parts.push(renderWorkerProgressBlock(activeAgent, openDetailsSet));
     }
-    parts.push(...allMsgs.map(renderMessageRow));
+    parts.push(...allMsgs.map((msg, idx) => renderMessageRow(msg, allMsgs, idx)));
 
     Object.entries(state.liveStreams).forEach(([key, live]) => {
       if (!key.startsWith(`${state.activeChannel}::`)) return;
