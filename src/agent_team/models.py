@@ -59,6 +59,10 @@ class TeamConfig:
     scout_enabled: bool = True
     auto_merge_integration: bool = True
     auto_merge_target: bool = True
+    # Canonical auto-apply switch. Attribute path: config.auto_apply
+    # (team.toml: [team].auto_apply). Legacy alias of auto_merge_target; both
+    # attributes always mirror each other for backwards compatibility.
+    auto_apply: bool = True
     auto_push: bool = False
     push_remote: str = "origin"
     auto_merge_squash: bool = False
@@ -74,6 +78,28 @@ class TeamConfig:
     tournament_candidates: list[str] = field(default_factory=list)
     agents: dict[str, AgentSpec] = field(default_factory=dict)
     opencode_relay: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # Reconcile auto_apply with the legacy auto_merge_target name. If a
+        # caller only sets one of them (e.g. TeamConfig(auto_merge_target=False)),
+        # the safe "disabled" value wins so opt-outs are never silently lost.
+        if self.auto_apply != self.auto_merge_target:
+            flag = bool(self.auto_apply and self.auto_merge_target)
+            object.__setattr__(self, "auto_apply", flag)
+            object.__setattr__(self, "auto_merge_target", flag)
+        object.__setattr__(self, "_auto_apply_alias_ready", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("auto_apply", "auto_merge_target"):
+            value = bool(value)
+        object.__setattr__(self, name, value)
+        if not getattr(self, "_auto_apply_alias_ready", False):
+            return
+        # Keep the canonical setting and its legacy alias in sync at runtime.
+        if name == "auto_apply":
+            object.__setattr__(self, "auto_merge_target", value)
+        elif name == "auto_merge_target":
+            object.__setattr__(self, "auto_apply", value)
 
     def agent_for_role(self, role: str) -> AgentSpec:
         """Resolve the AgentSpec bound to a logical role."""
