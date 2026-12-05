@@ -50,6 +50,10 @@ class TeamConfig:
     """Top-level configuration loaded from team.toml."""
 
     preset: str = "lead-workers"  # "lead-workers" | "pipeline" | "tournament"
+    # User-facing display names (team.toml: [names]).
+    team_name: str = "equipo"
+    lead_name: str = "Líder"
+    escalator_name: str = "Escalador"
     base_ref: str = "HEAD"
     max_parallel: int = 6
     max_attempts: int = 5

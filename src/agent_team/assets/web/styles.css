@@ -711,6 +711,45 @@ input[type="search"]::-webkit-search-cancel-button {
   justify-content: flex-end;
   padding-top: 20px;
 }
+.settings-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+}
+.settings-section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.setting-text {
+  width: 220px;
+  max-width: 55%;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+.setting-text:focus { border-color: var(--accent-border); background: var(--bg-elevated); }
+.setting-text:focus-visible { outline: 2px solid rgba(242, 242, 245, 0.72); outline-offset: 2px; }
+.setting-select {
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  cursor: pointer;
+}
+.setting-select:focus { border-color: var(--accent-border); background: var(--bg-elevated); }
+.setting-select:focus-visible { outline: 2px solid rgba(242, 242, 245, 0.72); outline-offset: 2px; }
 
 /* ==========================================================================
    Message Stream (Unboxed Centered Prose)

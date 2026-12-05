@@ -30,6 +30,13 @@ enforce_scope = true
 cleanup_worktrees = false
 fail_fast = false
 
+# Optional display names for the team, Lead and Escalator (shown in the CLI and Web UI).
+# Omit this section to keep the defaults.
+# [names]
+# team = "equipo"
+# lead = "Líder"
+# escalator = "Escalador"
+
 [verify]
 # Objective verification commands executed in each task's isolated git worktree.
 # Replace these with your project's real test / lint / typecheck commands.

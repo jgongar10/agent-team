@@ -54,8 +54,25 @@ from agent_team.scheduler import DAGError, validate_dag
 from agent_team.state import RunStore, validate_run_id
 from agent_team.task_queue import ChatTaskQueue
 
-MENTION_RE = re.compile(r"@([a-zA-Z0-9._-]+)")
+MENTION_RE = re.compile(r"@([\w.-]+)")
 BROADCAST_TOKENS = {"todos", "all", "equipo", "team"}
+
+# Defaults used until TeamConfig exposes the configurable display names.
+DEFAULT_TEAM_NAME = "equipo"
+DEFAULT_LEAD_NAME = "Líder"
+DEFAULT_ESCALATOR_NAME = "Escalador"
+
+
+def _normalize_display_name(value: str) -> str:
+    """Normalize a display name, tolerating older configs without the helper."""
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    try:
+        from agent_team.config import normalize_display_name
+    except ImportError:
+        return text
+    return str(normalize_display_name(text))
 
 
 @dataclass
@@ -130,6 +147,7 @@ def parse_team_mentions(
                 ag.role.lower(),
                 ag.spec_name.lower(),
                 aid.removeprefix("task:").lower(),
+                ag.label.lower().replace(" ", ""),
             }
             if tok in candidates and aid not in matched:
                 matched.append(aid)
@@ -643,13 +661,17 @@ class ChatHub:
         lead_spec_name = self.config.roles.get("lead")
         reviewer_spec_name = self.config.roles.get("reviewer") if self.config.review_enabled else None
         escalator_spec_name = self.config.roles.get("escalator")
+        lead_name = str(getattr(self.config, "lead_name", "") or DEFAULT_LEAD_NAME)
+        escalator_name = str(
+            getattr(self.config, "escalator_name", "") or DEFAULT_ESCALATOR_NAME
+        )
 
         # 1. Fixed Lead (frontier model)
         if lead_spec_name and lead_spec_name in self.config.agents:
             spec = self.config.agents[lead_spec_name]
-            lead_label = "Líder"
+            lead_label = lead_name
             if escalator_spec_name == lead_spec_name and escalator_spec_name != reviewer_spec_name:
-                lead_label = "Líder / Escalador"
+                lead_label = f"{lead_name} / {escalator_name}"
             self.agents["lead"] = LiveAgent(
                 agent_id="lead",
                 label=lead_label,
@@ -668,7 +690,7 @@ class ChatHub:
         if reviewer_spec_name and reviewer_spec_name in self.config.agents:
             spec = self.config.agents[reviewer_spec_name]
             rev_label = (
-                "Revisor / Escalador"
+                f"Revisor / {escalator_name}"
                 if escalator_spec_name == reviewer_spec_name
                 else "Revisor"
             )
@@ -695,7 +717,7 @@ class ChatHub:
             spec = self.config.agents[escalator_spec_name]
             self.agents["escalator"] = LiveAgent(
                 agent_id="escalator",
-                label="Escalador",
+                label=escalator_name,
                 role="escalator",
                 spec_name=escalator_spec_name,
                 adapter=spec.adapter,
@@ -1130,6 +1152,7 @@ class ChatHub:
         attachments: list[dict[str, Any]] | None = None,
     ) -> str:
         attachments = list(attachments or [])
+        team_name = self.get_team_names()["team"]
         roster_lines = [
             f"- @{aid} ({ag.label}, rol={ag.role}, estado={ag.status})"
             for aid, ag in self.agents.items()
@@ -1147,9 +1170,9 @@ class ChatHub:
             snapshot = collect_repo_snapshot(workdir, scope_files=agent.scope_files[:6], max_total_bytes=10_000)
 
         role_instruction = (
-            "Eres el líder coordinador en #equipo. Sé breve para ahorrar tokens; si procede delegar, menciona @<id>."
+            f"Eres el líder coordinador en #{team_name}. Sé breve para ahorrar tokens; si procede delegar, menciona @<id>."
             if (mode == "lead" and agent.role == "lead")
-            else f"Eres @{agent.agent_id} ({agent.label}, rol={agent.role}) respondiendo en #equipo."
+            else f"Eres @{agent.agent_id} ({agent.label}, rol={agent.role}) respondiendo en #{team_name}."
         )
 
         prompt = (
@@ -1172,6 +1195,7 @@ class ChatHub:
     ) -> str:
         """Build a token-minimal Lead router prompt: chat vs cheap scout vs parallel dynamic workers."""
         attachments = list(attachments or [])
+        team_name = self.get_team_names()["team"]
         lead_rules = load_role_prompt("lead", self.repo_root, self.config.roles_dir)
         transcript = _format_compact_transcript(self.team_messages, max_messages=6)
         compact_tree = collect_compact_tree(self.repo_root)
@@ -1212,12 +1236,12 @@ class ChatHub:
 
         prompt = (
             f"{lead_rules}\n\n"
-            f"# Coordinador en #equipo ({self.repo_root.name})\n"
+            f"# Coordinador en #{team_name} ({self.repo_root.name})\n"
             f"Pool dinámico de workers baratos: `{worker_model or worker_spec_name or 'worker'}` "
             f"(hasta {self.config.max_parallel} en paralelo — crea los workers que sean óptimos).\n"
             "IMPORTANTE: NO abras ni leas archivos grandes tú mismo; decide directamente con el árbol compacto:\n"
             '- `"mode": "chat"`: saludos, aclaraciones, preguntas breves o seguimientos que ya puedas responder '
-            "con el historial reciente de #equipo o el árbol compacto (sin lanzar scout innecesario).\n"
+            f"con el historial reciente de #{team_name} o el árbol compacto (sin lanzar scout innecesario).\n"
             f"{scout_option}"
             '- `"mode": "execute"`: cualquier petición de crear/modificar/arreglar/refactorizar código. '
             "Crea tantos workers dinámicos independientes como convenga (con `worker_role` y `scope_files` disjuntos) "
@@ -2046,7 +2070,7 @@ class ChatHub:
                 for dt in delegates:
                     sub_prompt = self._build_team_prompt(
                         self.agents[dt],
-                        f"El líder (@{lead_id}) te delegó en #equipo:\n{chat_reply_msg['content']}",
+                        f"El líder (@{lead_id}) te delegó en #{self.get_team_names()['team']}:\n{chat_reply_msg['content']}",
                         mode="mention",
                         attachments=attachments,
                     )
@@ -2130,7 +2154,7 @@ class ChatHub:
                     for dt in delegates:
                         sub_prompt = self._build_team_prompt(
                             self.agents[dt],
-                            f"El líder (@{lead_target}) te delegó en #equipo:\n{reply['content']}",
+                            f"El líder (@{lead_target}) te delegó en #{self.get_team_names()['team']}:\n{reply['content']}",
                             mode="mention",
                             attachments=attachments,
                         )
@@ -3506,15 +3530,40 @@ class ChatHub:
     def _serialize_tier_spec(spec: AgentSpec | None, agent_name: str = "") -> dict[str, Any]:
         return team_config_ops.serialize_tier_spec(spec, agent_name)
 
+    def _copy_team_names(self, target: TeamConfig, *sources: TeamConfig) -> None:
+        """Carry display-name attributes onto a rebuilt config when available."""
+        for attr in ("team_name", "lead_name", "escalator_name"):
+            for source in sources:
+                if hasattr(source, attr):
+                    setattr(target, attr, getattr(source, attr))
+                    break
+
+    def get_team_names(self) -> dict[str, str]:
+        """Return the configurable display names for the team, lead, and escalator."""
+        with self._lock:
+            return {
+                "team": str(
+                    getattr(self.config, "team_name", "") or DEFAULT_TEAM_NAME
+                ),
+                "lead": str(
+                    getattr(self.config, "lead_name", "") or DEFAULT_LEAD_NAME
+                ),
+                "escalator": str(
+                    getattr(self.config, "escalator_name", "") or DEFAULT_ESCALATOR_NAME
+                ),
+            }
+
     def get_models_config_view(self) -> dict[str, Any]:
         """Return active 3-tier model configuration, policies, save targets, and providers."""
         with self._lock:
-            return team_config_ops.build_models_config_view(
+            view = team_config_ops.build_models_config_view(
                 cfg=self.config,
                 repo_root=self.repo_root,
                 config_path=self.config_path,
                 dry_run=self.dry_run,
             )
+            view["team_names"] = self.get_team_names()
+            return view
 
     def _build_tier_agent(
         self,
@@ -3535,6 +3584,7 @@ class ChatHub:
         with self._lock:
             if self._run_in_progress:
                 return
+            previous_cfg = self.config
             self.config = TeamConfig(
                 preset=source_cfg.preset,
                 base_ref=self.config.base_ref,
@@ -3565,6 +3615,7 @@ class ChatHub:
                 },
                 opencode_relay=dict(source_cfg.opencode_relay),
             )
+            self._copy_team_names(self.config, source_cfg, previous_cfg)
             if config_path is not None:
                 self.config_path = config_path
             self.dry_run = all(ag.adapter == "mock" for ag in self.config.agents.values())
@@ -3721,6 +3772,7 @@ class ChatHub:
                 agents=new_agents,
                 opencode_relay=dict(cur.opencode_relay),
             )
+            self._copy_team_names(new_cfg, cur)
 
             save_scope = str(payload.get("save_scope", "memory")).strip().lower()
             saved_path = ""
@@ -3866,6 +3918,81 @@ class ChatHub:
             "state": self.snapshot(),
         }
 
+    def update_team_names(
+        self,
+        team: str | None = None,
+        lead: str | None = None,
+        escalator: str | None = None,
+        save_scope: str = "project",
+    ) -> dict[str, str]:
+        """Rename team/lead/escalator display labels, update members, and persist."""
+        names = self.get_team_names()
+        if team is not None:
+            names["team"] = _normalize_display_name(team) or names["team"]
+        if lead is not None:
+            names["lead"] = _normalize_display_name(lead) or names["lead"]
+        if escalator is not None:
+            names["escalator"] = _normalize_display_name(escalator) or names["escalator"]
+
+        scope = str(save_scope or "memory").strip().lower()
+        if scope not in ("memory", "project", "global"):
+            raise ValueError(f"save_scope inválido: {scope!r}")
+
+        updated_members: list[str] = []
+        with self._lock:
+            self.config.team_name = names["team"]
+            self.config.lead_name = names["lead"]
+            self.config.escalator_name = names["escalator"]
+
+            roles = self.config.roles
+            lead_spec = roles.get("lead")
+            reviewer_spec = roles.get("reviewer") if self.config.review_enabled else None
+            escalator_spec = roles.get("escalator")
+
+            lead_agent = self.agents.get("lead")
+            if lead_agent is not None:
+                shares_escalator = bool(
+                    escalator_spec
+                    and escalator_spec == lead_spec
+                    and escalator_spec != reviewer_spec
+                )
+                lead_agent.label = (
+                    f"{names['lead']} / {names['escalator']}"
+                    if shares_escalator
+                    else names["lead"]
+                )
+                updated_members.append("lead")
+
+            escalator_agent = self.agents.get("escalator")
+            if escalator_agent is not None:
+                escalator_agent.label = names["escalator"]
+                updated_members.append("escalator")
+
+            reviewer_agent = self.agents.get("reviewer")
+            if (
+                reviewer_agent is not None
+                and escalator_spec
+                and escalator_spec == reviewer_spec
+            ):
+                reviewer_agent.label = f"Revisor / {names['escalator']}"
+                updated_members.append("reviewer")
+
+            if scope == "project":
+                target = (self.repo_root / ".agent-team" / "team.toml").resolve()
+                save_config(self.config, target)
+                self.config_path = target
+            elif scope == "global":
+                target = global_config_path()
+                save_config(self.config, target)
+                self.config_path = target
+
+        for member_id in updated_members:
+            agent = self.agents.get(member_id)
+            if agent is not None:
+                self.bus.emit("agent_registered", agent.to_public_dict())
+        self.bus.emit("team_names_updated", dict(names))
+        return dict(names)
+
     def snapshot(self) -> dict[str, Any]:
         """Return full serializable state for initial UI load (`GET /api/state`)."""
         with self._lock:
@@ -3892,6 +4019,7 @@ class ChatHub:
                 "repo_root": str(self.repo_root),
                 "preset": self.config.preset,
                 "dry_run": self.dry_run,
+                "team_names": self.get_team_names(),
                 "run_in_progress": self._run_in_progress,
                 "cancellable": bool(self._run_in_progress or self._active_cancel_events),
                 "git_status": git_ops.git_status(self.repo_root),
