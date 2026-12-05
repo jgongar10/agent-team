@@ -82,7 +82,11 @@
     teamNames: { ...DEFAULT_TEAM_NAMES },
     teamNamesLoaded: false,
     teamMessages: [],
-    activeChannel: "team", // "team" | "worker_template" | "team_names" | "agent:<id>"
+    activeChannel: "team", // "team" | "worker_template" | "agent:<id>"
+    contextTarget: null, // { type: "team" } | { type: "agent", agentId }
+    contextMenuAnchor: null,
+    renameTarget: null,
+    renameOpener: null,
     unreadByChannel: { team: 0 },
     liveStreams: {}, // `${channel}::${agentId}` -> { text }
     liveReasoningByAgent: {}, // agentId -> string
@@ -124,8 +128,11 @@
     taskAgentsCount: document.getElementById("taskAgentsCount"),
     workerTemplateBtn: document.getElementById("workerTemplateBtn"),
     workerTemplateSub: document.getElementById("workerTemplateSub"),
-    teamNamesBtn: document.getElementById("teamNamesBtn"),
-    teamNamesSub: document.getElementById("teamNamesSub"),
+    agentContextMenu: document.getElementById("agentContextMenu"),
+    renameOverlay: document.getElementById("renameOverlay"),
+    renameForm: document.getElementById("renameForm"),
+    renameInput: document.getElementById("renameInput"),
+    renameCancel: document.getElementById("renameCancel"),
     taskAgentsList: document.getElementById("taskAgentsList"),
     chatTitle: document.getElementById("chatTitle"),
     resumeRunBtn: document.getElementById("resumeRunBtn"),
@@ -150,14 +157,6 @@
     wtScoutEnabled: document.getElementById("wtScoutEnabled"),
     wtError: document.getElementById("wtError"),
     wtSaveBtn: document.getElementById("wtSaveBtn"),
-    teamNamesPane: document.getElementById("teamNamesPane"),
-    teamNamesForm: document.getElementById("teamNamesForm"),
-    teamNameInput: document.getElementById("teamNameInput"),
-    leadNameInput: document.getElementById("leadNameInput"),
-    escalatorNameInput: document.getElementById("escalatorNameInput"),
-    saveScope: document.getElementById("saveScope"),
-    teamNamesError: document.getElementById("teamNamesError"),
-    teamNamesSaveBtn: document.getElementById("teamNamesSaveBtn"),
     streamContainer: document.getElementById("streamContainer"),
     messageStream: document.getElementById("messageStream"),
     scrollToBottomBtn: document.getElementById("scrollToBottomBtn"),
@@ -358,18 +357,6 @@
     const names = state.teamNames || DEFAULT_TEAM_NAMES;
     if (els.teamChannelName) els.teamChannelName.textContent = names.team;
     if (els.leadTargetTab) els.leadTargetTab.textContent = names.lead;
-    if (els.teamNamesSub) {
-      els.teamNamesSub.textContent = `${names.team} · ${names.lead} · ${names.escalator}`;
-    }
-    if (els.teamNameInput && document.activeElement !== els.teamNameInput) {
-      els.teamNameInput.value = names.team;
-    }
-    if (els.leadNameInput && document.activeElement !== els.leadNameInput) {
-      els.leadNameInput.value = names.lead;
-    }
-    if (els.escalatorNameInput && document.activeElement !== els.escalatorNameInput) {
-      els.escalatorNameInput.value = names.escalator;
-    }
   }
 
   function applyTeamNames(source) {
@@ -380,7 +367,7 @@
     renderMessages();
   }
 
-  async function fetchTeamNames() {
+  async function loadTeamNames() {
     try {
       const res = await fetch("/api/team/names");
       const data = await res.json().catch(() => ({}));
@@ -389,6 +376,159 @@
     } catch (_err) {
       if (!state.teamNamesLoaded) applyTeamNames(DEFAULT_TEAM_NAMES);
     }
+  }
+
+  // ---------------------------------------------------------------- Context menu & rename
+  const CONTEXT_MENU_MARGIN = 8;
+  let renameErrorEl = null;
+
+  function ensureRenameError() {
+    if (renameErrorEl && document.body.contains(renameErrorEl)) return renameErrorEl;
+    if (!els.renameForm) return null;
+    renameErrorEl = document.createElement("p");
+    renameErrorEl.id = "renameError";
+    renameErrorEl.className = "rename-error form-error hidden";
+    renameErrorEl.setAttribute("role", "alert");
+    els.renameForm.insertBefore(renameErrorEl, els.renameForm.firstChild);
+    return renameErrorEl;
+  }
+
+  function currentNameForTarget(target) {
+    if (!target) return "";
+    if (target.type === "team") {
+      return String((state.teamNames && state.teamNames.team) || DEFAULT_TEAM_NAMES.team);
+    }
+    const agent = state.agents[target.agentId];
+    if (agent) return cleanAgentTitle(agent);
+    return String(target.agentId || "");
+  }
+
+  function focusIfConnected(el) {
+    if (el && document.contains(el) && typeof el.focus === "function") {
+      el.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function openAgentContextMenu(target, x, y, anchorEl) {
+    if (!els.agentContextMenu || !target) return;
+    closeAgentContextMenu(false);
+    state.contextTarget = target;
+    state.contextMenuAnchor = anchorEl || null;
+    const menu = els.agentContextMenu;
+    menu.hidden = false;
+    menu.style.left = "0px";
+    menu.style.top = "0px";
+    const rect = menu.getBoundingClientRect();
+    const margin = CONTEXT_MENU_MARGIN;
+    const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+    const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+    menu.style.left = `${Math.min(Math.max(margin, x), maxLeft)}px`;
+    menu.style.top = `${Math.min(Math.max(margin, y), maxTop)}px`;
+    const firstItem = menu.querySelector(".context-menu-item");
+    if (firstItem) firstItem.focus();
+  }
+
+  function closeAgentContextMenu(restoreFocus) {
+    const wasOpen = Boolean(els.agentContextMenu && !els.agentContextMenu.hidden);
+    if (els.agentContextMenu) els.agentContextMenu.hidden = true;
+    state.contextTarget = null;
+    const anchor = state.contextMenuAnchor;
+    state.contextMenuAnchor = null;
+    if (restoreFocus && wasOpen) focusIfConnected(anchor);
+  }
+
+  function openRenameDialog(target, openerEl) {
+    if (!els.renameOverlay || !els.renameInput || !target) return;
+    state.renameTarget = target;
+    state.renameOpener = openerEl || null;
+    const errorEl = ensureRenameError();
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    els.renameInput.value = currentNameForTarget(target);
+    els.renameInput.removeAttribute("aria-invalid");
+    els.renameOverlay.hidden = false;
+    window.requestAnimationFrame(() => {
+      els.renameInput.focus();
+      els.renameInput.select();
+    });
+  }
+
+  function closeRenameDialog(restoreFocus) {
+    const wasOpen = Boolean(els.renameOverlay && !els.renameOverlay.hidden);
+    if (els.renameOverlay) els.renameOverlay.hidden = true;
+    state.renameTarget = null;
+    const opener = state.renameOpener;
+    state.renameOpener = null;
+    if (restoreFocus && wasOpen && !focusIfConnected(opener)) {
+      focusIfConnected(els.teamChannelBtn);
+    }
+  }
+
+  async function submitRename(ev) {
+    ev.preventDefault();
+    if (!els.renameInput) return;
+    const target = state.renameTarget;
+    if (!target) return;
+    const value = String(els.renameInput.value || "").trim().slice(0, 40);
+    const errorEl = ensureRenameError();
+    if (errorEl) {
+      errorEl.textContent = "";
+      errorEl.classList.add("hidden");
+    }
+    els.renameInput.removeAttribute("aria-invalid");
+    if (!value) {
+      if (errorEl) {
+        errorEl.textContent = "El nombre no puede estar vacío.";
+        errorEl.classList.remove("hidden");
+      }
+      els.renameInput.setAttribute("aria-invalid", "true");
+      els.renameInput.focus();
+      return;
+    }
+
+    const payload = { save_scope: "project" };
+    if (target.type === "team") payload.team = value;
+    else if (target.agentId === "lead") payload.lead = value;
+    else if (target.agentId === "escalator") payload.escalator = value;
+    else payload.agents = { [target.agentId]: value };
+
+    const submitBtn = els.renameForm ? els.renameForm.querySelector('button[type="submit"]') : null;
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/team/names", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      applyTeamNames(data);
+      closeRenameDialog(true);
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (errorEl) {
+        errorEl.textContent = message;
+        errorEl.classList.remove("hidden");
+      }
+      els.renameInput.setAttribute("aria-invalid", "true");
+      toast(message, "error");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
+  function handleContextMenuAction(ev) {
+    const item = ev.target.closest('[data-action="rename"]');
+    if (!item) return;
+    const target = state.contextTarget;
+    const anchor = state.contextMenuAnchor;
+    closeAgentContextMenu(false);
+    if (!target) return;
+    openRenameDialog(target, anchor);
   }
 
   // ---------------------------------------------------------------- Drawer
@@ -504,7 +644,7 @@
     }
 
     return `
-      <button class="channel-row ${active ? "active" : ""}" data-channel="${esc(channel)}" type="button" ${active ? 'aria-current="page"' : ""} title="${esc(fullTitle)}${modelShort ? ` · ${esc(modelShort)}` : ""}">
+      <button class="channel-row ${active ? "active" : ""}" data-channel="${esc(channel)}" data-agent-id="${esc(ag.agent_id)}" type="button" aria-haspopup="menu" ${active ? 'aria-current="page"' : ""} title="${esc(fullTitle)}${modelShort ? ` · ${esc(modelShort)}` : ""}">
         ${iconHtml}
         <span class="channel-main">
           ${labelHtml}
@@ -543,13 +683,6 @@
       }
     }
 
-    if (els.teamNamesBtn) {
-      const isNamesActive = state.activeChannel === "team_names";
-      els.teamNamesBtn.classList.toggle("active", isNamesActive);
-      if (isNamesActive) els.teamNamesBtn.setAttribute("aria-current", "page");
-      else els.teamNamesBtn.removeAttribute("aria-current");
-    }
-
     const query = state.agentQuery.trim().toLowerCase();
     const base = [];
     const tasks = [];
@@ -584,6 +717,16 @@
       container.innerHTML = list.map(renderAgentRow).join("");
       container.querySelectorAll(".channel-row").forEach((btn) => {
         btn.addEventListener("click", () => selectChannel(btn.dataset.channel));
+        if (!btn.dataset.agentId) return;
+        btn.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          openAgentContextMenu(
+            { type: "agent", agentId: btn.dataset.agentId },
+            ev.clientX,
+            ev.clientY,
+            btn
+          );
+        });
       });
     };
 
@@ -1172,27 +1315,18 @@
     if (!streamEl) return;
 
     const isTemplate = state.activeChannel === "worker_template";
-    const isNames = state.activeChannel === "team_names";
     const isTeam = state.activeChannel === "team";
 
     els.workerTemplatePane.classList.toggle("hidden", !isTemplate);
-    els.teamNamesPane.classList.toggle("hidden", !isNames);
-    els.streamContainer.classList.toggle("hidden", isTemplate || isNames);
-    els.composerWrap.classList.toggle("hidden", isTemplate || isNames);
-    els.memberConfigBar.classList.toggle("hidden", isTeam || isNames);
+    els.streamContainer.classList.toggle("hidden", isTemplate);
+    els.composerWrap.classList.toggle("hidden", isTemplate);
+    els.memberConfigBar.classList.toggle("hidden", isTeam);
     renderRunStrip();
     syncAgentActivityVisibility();
 
     if (isTemplate) {
       els.chatTitle.textContent = "Plantilla workers";
       els.agentDiffBtn.classList.add("hidden");
-      return;
-    }
-
-    if (isNames) {
-      els.chatTitle.textContent = "Nombres del equipo";
-      els.agentDiffBtn.classList.add("hidden");
-      syncTeamNamesControls();
       return;
     }
 
@@ -1279,7 +1413,7 @@
   function syncAgentActivityVisibility() {
     const container = els.agentActivity;
     if (!container) return;
-    const paneHidden = state.activeChannel === "worker_template" || state.activeChannel === "team_names";
+    const paneHidden = state.activeChannel === "worker_template";
     const hasRows = Boolean(container.querySelector(".agent-activity-item"));
     container.classList.toggle("hidden", paneHidden || !hasRows);
   }
@@ -4301,7 +4435,7 @@
 
   async function hydrateActiveConfigSurface(force = false) {
     const channel = state.activeChannel;
-    if (channel === "team" || channel === "team_names") {
+    if (channel === "team") {
       modelsState.loadedChannel = channel;
       return;
     }
@@ -4393,51 +4527,8 @@
     }
   }
 
-  async function submitTeamNames(ev) {
-    ev.preventDefault();
-    if (els.teamNamesError) {
-      els.teamNamesError.textContent = "";
-      els.teamNamesError.classList.add("hidden");
-    }
-    if (els.teamNamesSaveBtn) els.teamNamesSaveBtn.disabled = true;
-    try {
-      const payload = {
-        team: String(els.teamNameInput.value || "").trim(),
-        lead: String(els.leadNameInput.value || "").trim(),
-        escalator: String(els.escalatorNameInput.value || "").trim(),
-        save_scope: String(els.saveScope.value || "project"),
-      };
-      const res = await fetch("/api/team/names", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      applyTeamNames(data);
-      const scope = String(data.save_scope || payload.save_scope);
-      const scopeLabel =
-        scope === "project" ? "proyecto" : scope === "global" ? "global" : "esta sesión";
-      const savedPath = String(data.saved_path || "").trim();
-      toast(
-        savedPath
-          ? `Nombres del equipo guardados en ${savedPath}`
-          : `Nombres del equipo actualizados (${scopeLabel})`,
-        "success"
-      );
-    } catch (err) {
-      if (els.teamNamesError) {
-        els.teamNamesError.textContent = err.message || String(err);
-        els.teamNamesError.classList.remove("hidden");
-      }
-    } finally {
-      if (els.teamNamesSaveBtn) els.teamNamesSaveBtn.disabled = false;
-    }
-  }
-
   // Event wiring for OpenBot Model & Account Picker
   on(els.workerTemplateBtn, "click", () => selectChannel("worker_template"));
-  on(els.teamNamesBtn, "click", () => selectChannel("team_names"));
 
   on(els.memberModelPickerBtn, "click", () => {
     const targetId = activeConfigTargetId();
@@ -4513,7 +4604,23 @@
 
   on(els.memberRevPolicySelect, "change", applyReviewerInlinePolicy);
   on(els.workerTemplateForm, "submit", submitWorkerTemplatePolicies);
-  on(els.teamNamesForm, "submit", submitTeamNames);
+
+  on(els.teamChannelBtn, "contextmenu", (ev) => {
+    ev.preventDefault();
+    openAgentContextMenu({ type: "team" }, ev.clientX, ev.clientY, els.teamChannelBtn);
+  });
+  on(els.agentContextMenu, "click", handleContextMenuAction);
+  on(els.renameForm, "submit", submitRename);
+  on(els.renameCancel, "click", () => closeRenameDialog(true));
+  on(els.renameOverlay, "mousedown", (ev) => {
+    if (ev.target === els.renameOverlay) closeRenameDialog(true);
+  });
+
+  on(document, "mousedown", (ev) => {
+    if (!els.agentContextMenu || els.agentContextMenu.hidden) return;
+    if (els.agentContextMenu.contains(ev.target)) return;
+    closeAgentContextMenu(false);
+  });
 
   on(document, "mousedown", (ev) => {
     const target = ev.target;
@@ -4545,6 +4652,8 @@
 
   on(document, "keydown", (ev) => {
     if (ev.key !== "Escape") return;
+    closeAgentContextMenu(true);
+    closeRenameDialog(true);
     hideMentionPopover();
     closeComposerAddMenu();
     closeLightbox();
@@ -4580,7 +4689,7 @@
 
   initMultimodalComposer();
 
-  fetchTeamNames();
+  loadTeamNames();
 
   fetchState()
     .catch((err) => { console.error(err); toast("No se pudo cargar el estado inicial", "error"); })
