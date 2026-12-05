@@ -1237,6 +1237,12 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         )
         return True
 
+    def _get_team(self, path: str, query: str) -> bool:
+        if path != "/api/team/names":
+            return False
+        self._send_json(200, self.server.hub.get_team_names())
+        return True
+
     def _get_models(self, path: str, query: str) -> bool:
         if path == "/api/models/config":
             self._send_json(200, self.server.hub.get_models_config_view())
@@ -1326,6 +1332,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         for route in (
             self._get_state,
             self._get_queue,
+            self._get_team,
             self._get_models,
             self._get_accounts,
             self._get_usage,
@@ -1471,6 +1478,37 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
+    def _post_team(self, path: str, body: dict[str, Any]) -> bool:
+        if path != "/api/team/names":
+            return False
+        updates: dict[str, str] = {}
+        for field in ("team", "lead", "escalator"):
+            if field not in body:
+                continue
+            value = body[field]
+            if not isinstance(value, str):
+                self._send_json(400, {"error": f"El campo '{field}' debe ser texto."})
+                return True
+            updates[field] = value
+        raw_scope = body.get("save_scope", "project")
+        if not isinstance(raw_scope, str):
+            self._send_json(400, {"error": "save_scope debe ser texto."})
+            return True
+        save_scope = raw_scope.strip().lower()
+        if save_scope not in ("memory", "project", "global"):
+            self._send_json(400, {"error": f"save_scope inválido: {save_scope!r}."})
+            return True
+        result = self.server.hub.update_team_names(
+            team=updates.get("team"),
+            lead=updates.get("lead"),
+            escalator=updates.get("escalator"),
+            save_scope=save_scope,
+        )
+        if save_scope == "global":
+            self.server._sync_global_config_across_hubs(self.server.hub)
+        self._send_json(200, result)
+        return True
+
     def _post_models(self, path: str, body: dict[str, Any]) -> bool:
         if path != "/api/models/config":
             return False
@@ -1519,6 +1557,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self._post_cancel,
             self._post_runs,
             self._post_projects,
+            self._post_team,
             self._post_models,
             self._post_agents,
             self._post_agy,
