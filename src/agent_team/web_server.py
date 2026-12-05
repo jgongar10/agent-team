@@ -9,6 +9,7 @@ import queue
 import re
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -52,6 +53,7 @@ MAX_ATTACHMENT_JSON_BODY_BYTES = 16 * 1024 * 1024
 MAX_ATTACHMENT_MULTIPART_BODY_BYTES = MAX_ATTACHMENT_BYTES * 2 + 2_000_000
 
 LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 FORBIDDEN_JSON_CONTENT_TYPES = frozenset(
     {
         "text/plain",
@@ -403,6 +405,12 @@ class AgentTeamHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 stop()
         finally:
             super().server_close()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Ignore clients that vanished mid-response; report every other failure."""
+        if isinstance(sys.exc_info()[1], CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
 
     def _is_path_allowed(self, resolved: Path) -> bool:
         return any(_is_within_root(resolved, root) for root in self.allowed_roots)
@@ -966,13 +974,17 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self._send_security_headers()
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(raw)
+        except CLIENT_DISCONNECT_ERRORS:
+            # The browser closed or reloaded the tab before reading the response.
+            return
 
     def _read_raw_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> bytes:
         raw_length = (self.headers.get("Content-Length") or "0").strip()
@@ -1159,13 +1171,16 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
     def _serve_static_asset(self, path: str) -> None:
         filename, mime = STATIC_MIME[path]
         content = _read_web_asset(filename)
-        self.send_response(200)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self._send_security_headers()
-        self.end_headers()
-        self.wfile.write(content)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(content)
+        except CLIENT_DISCONNECT_ERRORS:
+            return
 
     def _serve_attachment(self, path: str) -> None:
         attachment_id = urllib.parse.unquote(path[len("/api/attachments/") :])
@@ -1187,17 +1202,20 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         )
         safe_name = _header_safe_filename(str(meta.get("name") or file_path.name))
         disposition = "inline" if is_inline_image else "attachment"
-        self.send_response(200)
-        self.send_header(
-            "Content-Type",
-            mime_type if is_inline_image else "application/octet-stream",
-        )
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "private, max-age=3600")
-        self.send_header("Content-Disposition", f'{disposition}; filename="{safe_name}"')
-        self._send_security_headers()
-        self.end_headers()
-        self.wfile.write(content)
+        try:
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                mime_type if is_inline_image else "application/octet-stream",
+            )
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("Content-Disposition", f'{disposition}; filename="{safe_name}"')
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(content)
+        except CLIENT_DISCONNECT_ERRORS:
+            return
 
     # ---------------------------------------------------------------- GET routes
 
@@ -1579,8 +1597,12 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             },
             ensure_ascii=False,
         )
-        self.wfile.write(f"event: project_changed\ndata: {data}\n\n".encode("utf-8"))
-        self.wfile.flush()
+        payload = f"event: project_changed\ndata: {data}\n\n".encode("utf-8")
+        try:
+            self.wfile.write(payload)
+            self.wfile.flush()
+        except CLIENT_DISCONNECT_ERRORS:
+            return
 
     def _handle_sse(self, query: str) -> None:
         qs = urllib.parse.parse_qs(query)
@@ -1631,7 +1653,10 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                     if ev.type != "project_changed":
                         self._write_project_changed(self.server.hub.repo_root)
                     return
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except CLIENT_DISCONNECT_ERRORS:
+            # The client closed the SSE stream: stop and release the subscription below.
+            pass
+        except OSError:
             pass
         finally:
             if sub is not None:
