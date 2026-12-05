@@ -1191,6 +1191,75 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 
 /* ==========================================================================
+   Live Agent Activity Bubbles
+   ========================================================================== */
+.agent-activity-list {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 8px;
+  padding: 0 24px 8px;
+  flex-shrink: 0;
+}
+.agent-activity-list:empty { display: none; }
+
+.agent-activity-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 34ch;
+  padding: 4px 11px 4px 9px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.3;
+  animation: agentActivityIn 180ms var(--ease-ui);
+}
+.agent-activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex-shrink: 0;
+}
+.agent-activity-item[data-state="working"] .agent-activity-dot { background: var(--text-primary); }
+.agent-activity-item[data-state="done"] .agent-activity-dot { background: var(--green); }
+.agent-activity-item[data-state="error"] .agent-activity-dot { background: var(--red); }
+.agent-activity-item[data-state="error"] {
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: var(--red);
+}
+.agent-activity-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-activity-item[data-state="thinking"] .agent-activity-dot,
+  .agent-activity-item[data-state="working"] .agent-activity-dot {
+    animation: agent-pulse 1.4s ease-in-out infinite;
+  }
+}
+@keyframes agent-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 var(--amber-soft); }
+  50% { opacity: 0.62; transform: scale(0.82); box-shadow: 0 0 0 4px var(--amber-soft); }
+}
+@keyframes agentActivityIn {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-activity-item,
+  .agent-activity-item .agent-activity-dot {
+    animation: none !important;
+  }
+}
+
+/* ==========================================================================
    Floating Minimal Composer & Mention Popover
    ========================================================================== */
 .composer-wrap {

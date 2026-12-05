@@ -7,6 +7,7 @@ import os
 import queue
 import threading
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,12 @@ from typing import Any
 from agent_team.models import utc_now_iso
 
 DEFAULT_MAX_LOG_BYTES = 5_000_000
+AGENT_ACTIVITY_STATES = frozenset({"thinking", "working", "done", "error"})
+
+# Live buses are tracked weakly so module-level helpers can broadcast without
+# keeping abandoned hubs (or test instances) alive.
+_event_buses: weakref.WeakSet["EventBus"] = weakref.WeakSet()
+_event_buses_lock = threading.Lock()
 
 
 @dataclass
@@ -58,6 +65,8 @@ class EventBus:
         self._log_path = log_path
         if self._log_path is not None:
             self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        with _event_buses_lock:
+            _event_buses.add(self)
 
     def set_log_path(self, log_path: Path | None) -> None:
         with self._lock:
@@ -139,3 +148,43 @@ def load_events_jsonl(path: Path) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             continue
     return out
+
+
+def emit_agent_activity(
+    agent: str,
+    role: str,
+    state: str,
+    detail: str | None = None,
+) -> None:
+    """Broadcast one agent lifecycle transition to every live event bus.
+
+    The emitted SSE event is always ``agent_activity`` and its payload has
+    exactly ``agent``, ``role``, ``state``, ``detail`` and ``ts`` keys. The
+    helper is thread-safe, tolerates buses with no SSE subscribers, and never
+    propagates delivery failures to the caller.
+    """
+    normalized_state = str(state or "").strip().lower()
+    if normalized_state not in AGENT_ACTIVITY_STATES:
+        raise ValueError(
+            f"Estado de actividad inválido: {state!r}. "
+            f"Válidos: {', '.join(sorted(AGENT_ACTIVITY_STATES))}."
+        )
+
+    payload = {
+        "agent": str(agent),
+        "role": str(role),
+        "state": normalized_state,
+        "detail": detail,
+        "ts": utc_now_iso(),
+    }
+
+    with _event_buses_lock:
+        buses = list(_event_buses)
+
+    for bus in buses:
+        try:
+            bus.emit("agent_activity", payload)
+        except Exception:
+            # Activity telemetry is best-effort: a broken/closed bus must never
+            # interrupt the agent response that triggered the transition.
+            continue
