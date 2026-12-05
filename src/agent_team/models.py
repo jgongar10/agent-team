@@ -54,6 +54,8 @@ class TeamConfig:
     team_name: str = "equipo"
     lead_name: str = "Líder"
     escalator_name: str = "Escalador"
+    # Per-agent display overrides (team.toml: [names.agents], agent_id = name).
+    agent_names: dict[str, str] = field(default_factory=dict)
     base_ref: str = "HEAD"
     max_parallel: int = 6
     max_attempts: int = 5

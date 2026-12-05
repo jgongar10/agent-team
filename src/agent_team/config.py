@@ -281,6 +281,18 @@ def load_config(config_path: Path) -> TeamConfig:
     names_sec = data.get("names", {})
     if names_sec and not isinstance(names_sec, dict):
         raise ConfigError(f"[names] in {config_path} must be a TOML table.")
+    raw_agent_names = names_sec.get("agents", {})
+    if raw_agent_names and not isinstance(raw_agent_names, dict):
+        raise ConfigError(f"[names.agents] in {config_path} must be a TOML table.")
+    agent_names: dict[str, str] = {}
+    if isinstance(raw_agent_names, dict):
+        for agent_id, raw_name in raw_agent_names.items():
+            key = str(agent_id).strip()
+            if not key:
+                continue
+            name = normalize_display_name(raw_name, "")
+            if name:
+                agent_names[key] = name
     raw_relay_sec = data.get("opencode_relay", {})
     if raw_relay_sec and not isinstance(raw_relay_sec, dict):
         raise ConfigError(f"[opencode_relay] in {config_path} must be a TOML table.")
@@ -350,6 +362,7 @@ def load_config(config_path: Path) -> TeamConfig:
         team_name=normalize_display_name(names_sec.get("team"), TeamConfig.team_name),
         lead_name=normalize_display_name(names_sec.get("lead"), TeamConfig.lead_name),
         escalator_name=normalize_display_name(names_sec.get("escalator"), TeamConfig.escalator_name),
+        agent_names=agent_names,
         base_ref=str(team_sec.get("base_ref", "HEAD")),
         max_parallel=max_parallel,
         max_attempts=max_attempts,
@@ -433,11 +446,28 @@ def render_config_toml(config: TeamConfig) -> str:
     changed_names = {
         key: value for key, value in name_values.items() if value != name_defaults[key]
     }
-    if changed_names:
+    agent_name_values: dict[str, str] = {}
+    for raw_agent_id, raw_agent_name in (getattr(config, "agent_names", {}) or {}).items():
+        agent_id = str(raw_agent_id).strip()
+        if not agent_id:
+            continue
+        agent_name = normalize_display_name(raw_agent_name, "")
+        if agent_name:
+            agent_name_values[agent_id] = agent_name
+    if changed_names or agent_name_values:
         lines.extend(["", "[names]"])
         for key in ("team", "lead", "escalator"):
             if key in changed_names:
                 lines.append(f"{key} = {_toml_str(changed_names[key])}")
+        if agent_name_values:
+            lines.extend(["", "[names.agents]"])
+            for agent_id in sorted(agent_name_values):
+                safe_key = (
+                    agent_id
+                    if all(ch.isalnum() or ch in ("_", "-") for ch in agent_id)
+                    else _toml_str(agent_id)
+                )
+                lines.append(f"{safe_key} = {_toml_str(agent_name_values[agent_id])}")
 
     lines.extend(
         [

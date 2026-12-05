@@ -72,7 +72,7 @@ def _normalize_display_name(value: str) -> str:
         from agent_team.config import normalize_display_name
     except ImportError:
         return text
-    return str(normalize_display_name(text))
+    return str(normalize_display_name(text, ""))
 
 
 @dataclass
@@ -744,6 +744,13 @@ class ChatHub:
                 branch=branch,
                 worktree=str(self.repo_root),
             )
+
+        # Individual per-agent names win over the role-level display names.
+        for raw_agent_id, raw_name in (getattr(self.config, "agent_names", {}) or {}).items():
+            agent_id = str(raw_agent_id).strip()
+            display_name = _normalize_display_name(raw_name)
+            if agent_id and display_name and agent_id in self.agents:
+                self.agents[agent_id].label = display_name
 
     def _save_persisted_chat(self) -> None:
         with self._lock:
@@ -3620,16 +3627,19 @@ class ChatHub:
 
     def _copy_team_names(self, target: TeamConfig, *sources: TeamConfig) -> None:
         """Carry display-name attributes onto a rebuilt config when available."""
-        for attr in ("team_name", "lead_name", "escalator_name"):
+        for attr in ("team_name", "lead_name", "escalator_name", "agent_names"):
             for source in sources:
                 if hasattr(source, attr):
-                    setattr(target, attr, getattr(source, attr))
+                    value = getattr(source, attr)
+                    if attr == "agent_names":
+                        value = dict(value or {})
+                    setattr(target, attr, value)
                     break
 
-    def get_team_names(self) -> dict[str, str]:
+    def get_team_names(self) -> dict[str, Any]:
         """Return the configurable display names for the team, lead, and escalator."""
         with self._lock:
-            return {
+            names: dict[str, Any] = {
                 "team": str(
                     getattr(self.config, "team_name", "") or DEFAULT_TEAM_NAME
                 ),
@@ -3640,6 +3650,14 @@ class ChatHub:
                     getattr(self.config, "escalator_name", "") or DEFAULT_ESCALATOR_NAME
                 ),
             }
+            agent_names = {
+                str(agent_id).strip(): str(name).strip()
+                for agent_id, name in (getattr(self.config, "agent_names", {}) or {}).items()
+                if str(agent_id).strip() and str(name).strip()
+            }
+            if agent_names:
+                names["agents"] = agent_names
+            return names
 
     def get_models_config_view(self) -> dict[str, Any]:
         """Return active 3-tier model configuration, policies, save targets, and providers."""
@@ -4012,7 +4030,7 @@ class ChatHub:
         lead: str | None = None,
         escalator: str | None = None,
         save_scope: str = "project",
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         """Rename team/lead/escalator display labels, update members, and persist."""
         names = self.get_team_names()
         if team is not None:
@@ -4080,6 +4098,61 @@ class ChatHub:
                 self.bus.emit("agent_registered", agent.to_public_dict())
         self.bus.emit("team_names_updated", dict(names))
         return dict(names)
+
+    def update_agent_names(
+        self,
+        names: dict[str, str],
+        save_scope: str = "memory",
+    ) -> dict[str, Any]:
+        """Rename individual agents by id, update live labels, and persist by scope."""
+        if not isinstance(names, dict):
+            raise ValueError("Los nombres de agentes deben ser un objeto {agent_id: nombre}.")
+
+        scope = str(save_scope or "memory").strip().lower()
+        if scope not in ("memory", "project", "global"):
+            raise ValueError(f"save_scope inválido: {scope!r}")
+
+        updated_members: list[str] = []
+        with self._lock:
+            agent_names = {
+                str(agent_id).strip(): str(name).strip()
+                for agent_id, name in (getattr(self.config, "agent_names", {}) or {}).items()
+                if str(agent_id).strip() and str(name).strip()
+            }
+
+            for raw_agent_id, raw_name in names.items():
+                agent_id = str(raw_agent_id or "").strip()
+                if not agent_id:
+                    raise ValueError("El identificador de agente no puede estar vacío.")
+                display_name = _normalize_display_name(raw_name)
+                if not display_name:
+                    continue
+                agent_names[agent_id] = display_name
+                agent = self.agents.get(agent_id)
+                if agent is not None:
+                    agent.label = display_name
+                    updated_members.append(agent_id)
+
+            self.config.agent_names = agent_names
+
+            if scope == "project":
+                target = (self.repo_root / ".agent-team" / "team.toml").resolve()
+                save_config(self.config, target)
+                self.config_path = target
+            elif scope == "global":
+                target = global_config_path()
+                save_config(self.config, target)
+                self.config_path = target
+
+            names_view = self.get_team_names()
+            names_view["agents"] = dict(agent_names)
+
+        for member_id in updated_members:
+            agent = self.agents.get(member_id)
+            if agent is not None:
+                self.bus.emit("agent_registered", agent.to_public_dict())
+        self.bus.emit("team_names_updated", dict(names_view))
+        return dict(names_view)
 
     def snapshot(self) -> dict[str, Any]:
         """Return full serializable state for initial UI load (`GET /api/state`)."""
