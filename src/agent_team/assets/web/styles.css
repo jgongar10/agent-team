@@ -978,6 +978,180 @@ input[type="search"]::-webkit-search-cancel-button {
 .streaming-card { color: var(--text-secondary); }
 
 /* ==========================================================================
+   Typed chat cards · plan, task updates & run summary
+   ========================================================================== */
+.msg-card {
+  width: min(100%, 70ch);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 15px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow-wrap: anywhere;
+}
+.msg-card--plan { border-left-color: var(--accent-border); }
+.msg-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.msg-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+}
+.plan-progress {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.plan-progress.is-complete {
+  border-color: transparent;
+  background: var(--green-soft);
+  color: var(--green);
+}
+.msg-card-summary {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.plan-tasks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.task-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.task-chip-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+.task-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-chip--pending {
+  border-color: var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+}
+.task-chip--running {
+  border-color: transparent;
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.task-chip--done {
+  border-color: transparent;
+  background: var(--green-soft);
+  color: var(--green);
+}
+.task-chip--failed {
+  border-color: transparent;
+  background: var(--red-soft);
+  color: var(--red);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .task-chip--running .task-chip-dot { animation: pulse 1.6s ease-in-out infinite; }
+}
+.msg-card-body {
+  font-size: 13.5px;
+  line-height: 1.62;
+}
+.msg-table-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.msg-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.msg-table th,
+.msg-table td {
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+.msg-table th {
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.msg-table td { color: var(--text-secondary); }
+.msg-table tr:last-child td { border-bottom: none; }
+.msg-card--summary {
+  padding: 16px 18px;
+  background: var(--bg-elevated-sub);
+}
+.msg-card--summary.is-ok { border-left-color: var(--green); }
+.msg-card--summary.is-warn { border-left-color: var(--amber); }
+.msg-card--summary .msg-card-body { font-size: 13.5px; }
+.msg-row--compact {
+  gap: 3px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.msg-row--compact[data-outcome="done"] { border-left-color: var(--green); }
+.msg-row--compact[data-outcome="failed"] { border-left-color: var(--red); }
+.msg-row--compact[data-outcome="escalated"] { border-left-color: var(--amber); }
+.msg-compact-line {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+.msg-compact-line code { font-size: 11.5px; }
+.msg-row--compact .msg-details { font-size: 11.5px; }
+.msg-row--compact .msg-details-content {
+  margin-top: 6px;
+  padding: 8px 10px;
+  max-height: 180px;
+}
+.msg-row--status { gap: 0; }
+.msg-row--status .msg-body { padding: 0 10px; opacity: 0.85; }
+
+@media (max-width: 760px) {
+  .msg-card { padding: 12px 13px; gap: 8px; }
+  .msg-card-head { gap: 4px 8px; }
+  .task-chip-label { max-width: 22ch; }
+}
+
+/* ==========================================================================
    Floating Minimal Composer & Mention Popover
    ========================================================================== */
 .composer-wrap {
