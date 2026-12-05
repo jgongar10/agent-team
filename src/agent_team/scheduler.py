@@ -102,6 +102,67 @@ def _string_items(value: Any) -> list[str]:
     return items
 
 
+def _first_meaningful_line(text: Any, max_chars: int = 200) -> str:
+    """Return the first non-empty, non-decorative line of `text`, capped at `max_chars`."""
+    limit = max(0, int(max_chars))
+    if limit == 0:
+        return ""
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or not any(char.isalnum() for char in line):
+            continue
+        return line[:limit]
+    return ""
+
+
+def _files_from_diff(diff_text: str) -> list[str]:
+    """Extract unique relative paths from an already-computed unified diff."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for raw_line in str(diff_text or "").splitlines():
+        line = raw_line.rstrip()
+        candidate = ""
+        if line.startswith("+++ b/"):
+            candidate = line[len("+++ b/") :]
+        elif line.startswith("diff --git "):
+            payload = line[len("diff --git ") :]
+            marker = payload.rfind(" b/")
+            if marker >= 0:
+                candidate = payload[marker + len(" b/") :]
+        candidate = candidate.strip()
+        if not candidate or candidate == "/dev/null" or candidate in seen:
+            continue
+        seen.add(candidate)
+        paths.append(candidate)
+    return paths
+
+
+def _task_note_fields(
+    *,
+    task_id: str,
+    task_title: str,
+    worker_role: str,
+    outcome: str,
+    attempt: int,
+    sha: str = "",
+    summary: str = "",
+    files_changed: list[str] | None = None,
+    verify_passed: bool | None = None,
+) -> dict[str, Any]:
+    """Build the structured identity/outcome fields shared by scheduler team notes."""
+    return {
+        "task_id": str(task_id),
+        "task_title": str(task_title or ""),
+        "worker_role": str(worker_role or ""),
+        "outcome": str(outcome),
+        "attempt": int(attempt),
+        "sha": str(sha or ""),
+        "summary": _first_meaningful_line(summary),
+        "files_changed": list(files_changed or []),
+        "verify_passed": verify_passed,
+    }
+
+
 def render_task_prompt(
     role_text: str,
     task,
@@ -445,12 +506,39 @@ class TaskExecutor:
                     "brief": brief,
                 },
             )
+            self._emit(
+                "team_note",
+                {
+                    "sender_id": task_aid,
+                    "kind": "task_started",
+                    "content": "",
+                    **_task_note_fields(
+                        task_id=task_id,
+                        task_title=task_spec.title,
+                        worker_role=task_spec.worker_role,
+                        outcome="started",
+                        attempt=attempt,
+                    ),
+                },
+            )
             if role == "escalator" and attempt == self.config.escalate_after + 1:
+                last_attempt = task_state.attempts[-1] if task_state.attempts else None
                 self._emit(
                     "team_note",
                     {
                         "sender_id": task_aid,
                         "content": f"Escalando `{task_id}` a `{agent_spec.name}` tras {self.config.escalate_after} intento(s) fallido(s).",
+                        **_task_note_fields(
+                            task_id=task_id,
+                            task_title=task_spec.title,
+                            worker_role=task_spec.worker_role,
+                            outcome="escalated",
+                            attempt=attempt,
+                            sha=task_state.commit_sha,
+                            summary=last_attempt.summary if last_attempt else "",
+                            files_changed=_files_from_diff(prev_diff),
+                            verify_passed=last_attempt.verify_passed if last_attempt else None,
+                        ),
                     },
                 )
             req = AgentRequest(
@@ -912,6 +1000,17 @@ class TaskExecutor:
                     "reasoning": resp.reasoning,
                     "tools": resp.tools,
                     "usage": resp.usage,
+                    **_task_note_fields(
+                        task_id=task_id,
+                        task_title=task_spec.title,
+                        worker_role=task_spec.worker_role,
+                        outcome="done",
+                        attempt=attempt,
+                        sha=commit_sha,
+                        summary=resp.summary,
+                        files_changed=_files_from_diff(diff_text),
+                        verify_passed=True,
+                    ),
                 },
             )
             self.log(f"[{task_id}] Completed on attempt {attempt} ({commit_sha[:8]}).")
@@ -931,11 +1030,23 @@ class TaskExecutor:
                 "duration_seconds": total_dur,
             },
         )
+        last_attempt = task_state.attempts[-1] if task_state.attempts else None
         self._emit(
             "team_note",
             {
                 "sender_id": task_aid,
                 "content": f"Tarea `{task_id}` falló tras {self.config.max_attempts} intento(s): {task_state.last_error[:240]}",
+                **_task_note_fields(
+                    task_id=task_id,
+                    task_title=task_spec.title,
+                    worker_role=task_spec.worker_role,
+                    outcome="failed",
+                    attempt=last_attempt.attempt if last_attempt else self.config.max_attempts,
+                    sha=task_state.commit_sha,
+                    summary=last_attempt.summary if last_attempt else task_state.last_error,
+                    files_changed=[],
+                    verify_passed=last_attempt.verify_passed if last_attempt else None,
+                ),
             },
         )
         self.log(f"[{task_id}] Exhausted {self.config.max_attempts} attempt(s) -> FAILED.")
