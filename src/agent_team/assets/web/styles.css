@@ -1358,6 +1358,137 @@ input[type="search"]::-webkit-search-cancel-button {
   color: var(--text-primary);
 }
 
+/* ==========================================================================
+   Agent Context Menu & Rename Dialog
+   ========================================================================== */
+.context-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 65;
+  min-width: 190px;
+  max-width: min(260px, calc(100vw - 16px));
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+  animation: popoverIn 120ms var(--ease-ui);
+}
+.context-menu[hidden],
+.rename-overlay[hidden] {
+  display: none;
+}
+.context-menu-item {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms var(--ease-ui), color 120ms var(--ease-ui);
+}
+.context-menu-item:hover,
+.context-menu-item:focus-visible {
+  background: var(--bg-elevated-hover);
+  outline: none;
+}
+.context-menu-item:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.rename-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg-canvas) 76%, transparent);
+}
+.rename-overlay form {
+  width: min(380px, 100%);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 18px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  animation: modalIn 160ms var(--ease-ui);
+}
+.rename-overlay input {
+  flex: 1 1 100%;
+  width: 100%;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+.rename-overlay input:focus {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.rename-overlay input[aria-invalid="true"] {
+  border-color: var(--red);
+}
+.rename-overlay .rename-error {
+  flex: 1 1 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--red);
+}
+.rename-overlay button {
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms var(--ease-ui), border-color 120ms var(--ease-ui);
+}
+.rename-overlay button:hover {
+  background: var(--bg-elevated-hover);
+  border-color: var(--border-strong);
+}
+.rename-overlay button:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
+}
+.rename-overlay button[type="submit"] {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  border-color: transparent;
+}
+.rename-overlay button[type="submit"]:hover {
+  background: var(--accent-hover);
+}
+.rename-overlay button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .composer-form {
   display: flex;
   align-items: flex-end;

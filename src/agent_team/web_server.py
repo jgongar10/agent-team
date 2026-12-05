@@ -34,10 +34,12 @@ from agent_team.attachments import (
 from agent_team.chat_hub import ChatHub
 from agent_team.config import (
     HTTP_PRESETS,
+    MAX_DISPLAY_NAME_LENGTH,
     build_mock_config,
     find_config_path,
     global_config_path,
     load_config,
+    normalize_display_name,
 )
 from agent_team.model_discovery import ModelOption, discover_models, group_models_for_picker
 from agent_team.models import utc_now_iso
@@ -1490,6 +1492,55 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"error": f"El campo '{field}' debe ser texto."})
                 return True
             updates[field] = value
+
+        agents_provided = "agents" in body
+        agent_updates: dict[str, str] = {}
+        if agents_provided:
+            raw_agents = body["agents"]
+            if not isinstance(raw_agents, dict):
+                self._send_json(
+                    400,
+                    {"error": "El campo 'agents' debe ser un objeto {agent_id: nombre}."},
+                )
+                return True
+            for raw_agent_id, raw_name in raw_agents.items():
+                agent_id = str(raw_agent_id or "").strip()
+                if not agent_id:
+                    self._send_json(
+                        400,
+                        {"error": "El identificador de agente ('agent_id') no puede estar vacío."},
+                    )
+                    return True
+                if not isinstance(raw_name, str):
+                    self._send_json(
+                        400,
+                        {"error": f"El nombre del agente '{agent_id}' debe ser texto."},
+                    )
+                    return True
+                cleaned = " ".join(raw_name.strip().lstrip("#@").strip().split())
+                if not cleaned:
+                    self._send_json(
+                        400,
+                        {"error": f"El nombre del agente '{agent_id}' no puede estar vacío."},
+                    )
+                    return True
+                if len(cleaned) > MAX_DISPLAY_NAME_LENGTH:
+                    self._send_json(
+                        400,
+                        {
+                            "error": (
+                                f"El nombre del agente '{agent_id}' supera los "
+                                f"{MAX_DISPLAY_NAME_LENGTH} caracteres."
+                            )
+                        },
+                    )
+                    return True
+                agent_updates[agent_id] = normalize_display_name(raw_name, "")
+
+        if not updates and not agent_updates:
+            self._send_json(400, {"error": "Debes indicar al menos un nombre para actualizar."})
+            return True
+
         raw_scope = body.get("save_scope", "project")
         if not isinstance(raw_scope, str):
             self._send_json(400, {"error": "save_scope debe ser texto."})
@@ -1498,12 +1549,22 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         if save_scope not in ("memory", "project", "global"):
             self._send_json(400, {"error": f"save_scope inválido: {save_scope!r}."})
             return True
-        result = self.server.hub.update_team_names(
-            team=updates.get("team"),
-            lead=updates.get("lead"),
-            escalator=updates.get("escalator"),
-            save_scope=save_scope,
-        )
+
+        result: dict[str, Any] = self.server.hub.get_team_names()
+        if updates:
+            result = self.server.hub.update_team_names(
+                team=updates.get("team"),
+                lead=updates.get("lead"),
+                escalator=updates.get("escalator"),
+                save_scope=save_scope,
+            )
+        if agent_updates:
+            result = self.server.hub.update_agent_names(agent_updates, save_scope)
+        elif agents_provided:
+            result = dict(result)
+            result["agents"] = dict(
+                getattr(self.server.hub.config, "agent_names", {}) or {}
+            )
         if save_scope == "global":
             self.server._sync_global_config_across_hubs(self.server.hub)
         self._send_json(200, result)
